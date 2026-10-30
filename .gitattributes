@@ -1,0 +1,6 @@
+# Collapse generated Protobuf code in GitHub diffs. The hand-written manifests
+# under gen/ are left out on purpose so changes to them stay visible in review.
+gen/go/** linguist-generated=true
+gen/ts/src/** linguist-generated=true
+gen/dart/lib/src/** linguist-generated=true
+gen/python/src/** linguist-generated=true

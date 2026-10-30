@@ -4,7 +4,7 @@
 !go.sum
 !cmd/
 !internal/
-!gen/
+!gen/go/
 cmd/*/Dockerfile
 **/*_test.go
 # Never send secrets, even from inside the allowed directories.

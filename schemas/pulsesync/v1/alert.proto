@@ -1,0 +1,58 @@
+syntax = "proto3";
+
+package pulsesync.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+// Metric identifies which vital an alert is about.
+enum Metric {
+  METRIC_UNSPECIFIED = 0;
+  METRIC_HEART_RATE = 1;
+  METRIC_SPO2 = 2;
+  METRIC_TEMPERATURE = 3;
+}
+
+// Severity of an alert.
+enum Severity {
+  SEVERITY_UNSPECIFIED = 0;
+  SEVERITY_WARNING = 1;
+  SEVERITY_CRITICAL = 2;
+}
+
+// Alert is raised by the rules engine when a patient's vitals cross a
+// threshold, and delivered to caregivers by the alert service.
+message Alert {
+  string alert_id = 1;
+  string patient_id = 2;
+  Metric metric = 3;
+  // The observed value that triggered the alert, in the metric's unit (see the
+  // TelemetryFrame field names). For windowed rules this is the aggregate over
+  // the window.
+  double value = 4;
+  // The threshold that was crossed, in the same unit as value.
+  double threshold = 5;
+  Severity severity = 6;
+  // Length of the evaluation window for windowed rules (e.g. average heart
+  // rate over 30 s). Unset for instant threshold rules.
+  google.protobuf.Duration window = 7;
+  // Timeline of the frame that triggered the alert, for per-hop latency.
+  HopTimestamps hops = 8;
+}
+
+// HopTimestamps records when a triggering frame and its alert passed each hop
+// between the simulator and the caregiver's phone. Each hop sets its own field.
+message HopTimestamps {
+  // The device sent the frame (simulator clock).
+  google.protobuf.Timestamp sent_at = 1;
+  // The ingest service accepted the frame.
+  google.protobuf.Timestamp ingested_at = 2;
+  // A stream worker consumed the frame from Kafka.
+  google.protobuf.Timestamp consumed_at = 3;
+  // The rules engine detected the condition and created the alert.
+  google.protobuf.Timestamp detected_at = 4;
+  // The alert service handed the alert to FCM.
+  google.protobuf.Timestamp dispatched_at = 5;
+  // The caregiver's phone received the push notification (device clock).
+  google.protobuf.Timestamp received_at = 6;
+}

@@ -41,3 +41,11 @@ go.work.sum
 *.pem
 *.key
 *credentials*.json
+
+# Local build output from the generated packages in gen/
+gen/**/node_modules/
+gen/python/build/
+gen/**/*.egg-info/
+gen/**/__pycache__/
+gen/dart/.dart_tool/
+gen/dart/pubspec.lock
