@@ -66,13 +66,17 @@ proto-breaking:
 		echo "proto-breaking: $${BREAKING_AGAINST} has no .proto files yet, nothing to compare"; \
 	fi
 
-## up: start local infrastructure
+## up: start local infrastructure and wait until every health check passes
 up:
-	$(COMPOSE) up -d
+	@sh infra/init-env.sh
+	$(COMPOSE) up -d --wait --wait-timeout 180
+	$(COMPOSE) run --rm kafka-init
+	$(COMPOSE) run --rm migrate
 
-## down: stop local infrastructure
+## down: stop local infrastructure (data volumes are kept; see infra/README.md to wipe them).
+## Uses the project name only, so it works even if infra/.env is missing.
 down:
-	$(COMPOSE) down
+	docker compose -p pulsesync down --remove-orphans
 
 ## docker: build a container image for every service
 docker:

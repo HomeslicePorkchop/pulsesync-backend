@@ -66,6 +66,45 @@ jobs:
           BREAKING_AGAINST: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: make proto-breaking BREAKING_AGAINST="$BREAKING_AGAINST"
 
+  infra:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Starts every service, waits for all health checks, then creates the
+      # Kafka topics and applies the migrations; fails if any step fails.
+      - name: make up
+        run: make up
+
+      - name: check topics and migrations
+        run: |
+          topics() {
+            docker compose -f infra/docker-compose.yml exec -T kafka \
+              /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 "$@"
+          }
+          topics --list --exclude-internal | sort | tr '\n' ' ' | tee /dev/stderr \
+            | grep -qx 'alerts device-status telemetry '
+          for t in telemetry:12 alerts:3 device-status:3; do
+            # Not grep -q: it stops reading at the first match, which breaks the
+            # pipe and would fail this step if pipefail were ever enabled.
+            topics --describe --topic "${t%:*}" | grep "PartitionCount: ${t#*:}" >/dev/null \
+              || { echo "topic ${t%:*} should have ${t#*:} partitions"; exit 1; }
+          done
+          docker compose -f infra/docker-compose.yml exec -T timescaledb \
+            sh -c 'psql -v ON_ERROR_STOP=1 -qAt -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT dirty FROM schema_migrations"' \
+            | grep -qx f
+
+      - name: service logs
+        if: failure()
+        run: docker compose -f infra/docker-compose.yml --profile init logs --no-color --tail 100
+
+      - name: make down
+        if: always()
+        run: make down
+
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 15

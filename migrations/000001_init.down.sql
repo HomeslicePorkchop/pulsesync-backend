@@ -1,0 +1,5 @@
+DROP TABLE IF EXISTS telemetry;
+DROP TABLE IF EXISTS fcm_tokens;
+DROP TABLE IF EXISTS thresholds;
+DROP TABLE IF EXISTS devices;
+DROP TABLE IF EXISTS patients;
