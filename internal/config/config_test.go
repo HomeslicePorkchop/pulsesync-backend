@@ -2,8 +2,25 @@ package config
 
 import (
 	"log/slog"
+	"os"
 	"testing"
 )
+
+func TestLoadUnset(t *testing.T) {
+	// t.Setenv first so the original value is restored after the test.
+	t.Setenv("LOG_LEVEL", "")
+	if err := os.Unsetenv("LOG_LEVEL"); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load("api")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.LogLevel != slog.LevelInfo {
+		t.Errorf("LogLevel = %v, want %v", cfg.LogLevel, slog.LevelInfo)
+	}
+}
 
 func TestLoad(t *testing.T) {
 	tests := []struct {

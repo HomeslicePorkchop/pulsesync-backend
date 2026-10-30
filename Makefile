@@ -1,6 +1,9 @@
+# Keep in sync with the docker job's matrix in .github/workflows/ci.yml.
 SERVICES := ingest workers alerts api
 BIN_DIR  := bin
 COMPOSE  := docker compose -f infra/docker-compose.yml
+
+GOTESTFLAGS ?= -race
 
 PROTO_FILES := $(shell find schemas -name '*.proto' 2>/dev/null)
 
@@ -14,9 +17,9 @@ build: $(SERVICES)
 $(SERVICES):
 	CGO_ENABLED=0 go build -trimpath -o $(BIN_DIR)/$@ ./cmd/$@
 
-## test: run all tests with the race detector
+## test: run all tests (race detector on by default; GOTESTFLAGS= to disable)
 test:
-	go test -race ./...
+	go test $(GOTESTFLAGS) ./...
 
 ## vet: run go vet
 vet:
