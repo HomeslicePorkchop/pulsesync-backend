@@ -1,0 +1,10 @@
+# buf workspace: Protobuf sources live under schemas/ (see issue #2).
+version: v2
+modules:
+  - path: schemas
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE
