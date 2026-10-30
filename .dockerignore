@@ -1,7 +1,14 @@
-.git
-.github
-bin
-infra
+# Allowlist: only what the Go build needs goes into the build context.
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/
+!gen/
+cmd/*/Dockerfile
 **/*_test.go
-*.md
-.env
+# Never send secrets, even from inside the allowed directories.
+**/.env*
+**/*.pem
+**/*.key
+**/*credentials*.json

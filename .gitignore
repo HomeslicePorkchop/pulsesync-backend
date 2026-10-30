@@ -34,3 +34,10 @@ go.work.sum
 
 # Service binaries from `make build`
 /bin/
+
+# Secrets and credentials
+.env.*
+!.env.example
+*.pem
+*.key
+*credentials*.json

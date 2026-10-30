@@ -21,7 +21,7 @@ Requires Go 1.27+, [golangci-lint](https://golangci-lint.run) v2, [buf](https://
 
 ```sh
 make build   # build all four services into bin/
-make test    # go test -race ./...
+make test    # go test -race ./... (GOTESTFLAGS= make test to skip -race)
 make lint    # golangci-lint
 make proto   # lint and generate Protobuf code
 make up      # start local infrastructure
