@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package pulsesync.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// TelemetryFrame is one reading from a patient-worn device, produced by the
+// simulator and accepted by the ingest service.
+message TelemetryFrame {
+  string device_id = 1;
+  string patient_id = 2;
+  // Per-device sequence number, increasing by one for each frame sent. Used to
+  // detect gaps and duplicates. uint32 allows ~4.3 billion frames per device
+  // (~136 years at 1 Hz, ~13.6 years at 10 Hz) and stays a plain number in
+  // TypeScript, Dart and JSON.
+  uint32 seq = 3;
+
+  // Vitals are optional so a missing reading (e.g. a sensor dropout) is
+  // distinguishable from a reading of zero, and double so they copy exactly
+  // into Alert.value.
+
+  // Heart rate in beats per minute.
+  optional double heart_rate_bpm = 4;
+  // Blood oxygen saturation as a percentage, 0-100.
+  optional double spo2_percent = 5;
+  // Body temperature in degrees Celsius.
+  optional double temperature_celsius = 6;
+
+  // When the device sent the frame, by the simulator's clock.
+  google.protobuf.Timestamp sent_at = 7;
+  // When the ingest service accepted the frame. Set by ingest, not the device.
+  google.protobuf.Timestamp ingested_at = 8;
+}

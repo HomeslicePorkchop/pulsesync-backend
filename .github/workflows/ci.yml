@@ -41,6 +41,31 @@ jobs:
       - name: make build
         run: make build
 
+  proto:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history, so the breaking check can compare against the base commit.
+          fetch-depth: 0
+
+      - uses: bufbuild/buf-action@85aebf73123b5c15fd5528aaecbf9129cddf7fa7 # v1.6.0
+        with:
+          setup_only: true
+          version: 1.75.0
+          checksum: fad1e38d6909bbb583a4da81d8c02a01046e2cd663bde7e337dd24277393764b
+
+      - name: format, lint and check gen/ is up to date
+        run: make proto-check
+
+      - name: check for breaking schema changes
+        env:
+          # PRs compare against their base commit; pushes to main against the previous main.
+          BREAKING_AGAINST: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: make proto-breaking BREAKING_AGAINST="$BREAKING_AGAINST"
+
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 15

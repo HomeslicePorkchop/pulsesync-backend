@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package pulsesync.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// DeviceState is whether a device is currently sending telemetry.
+enum DeviceState {
+  DEVICE_STATE_UNSPECIFIED = 0;
+  DEVICE_STATE_ONLINE = 1;
+  // No frame has arrived within the heartbeat timeout.
+  DEVICE_STATE_DISCONNECTED = 2;
+}
+
+// DeviceStatus is published by the heartbeat detector when a device's state
+// changes.
+message DeviceStatus {
+  string device_id = 1;
+  // When the last frame from the device was ingested.
+  google.protobuf.Timestamp last_seen_at = 2;
+  DeviceState state = 3;
+}
