@@ -15,4 +15,6 @@ COPY --from=build /out/ingest /ingest
 USER nonroot:nonroot
 # Redaction applies at every level, but production stays at info (docs/logging.md).
 ENV LOG_LEVEL=info
+# POST /v1/telemetry on 8081; /metrics and /healthz on 9101.
+EXPOSE 8081 9101
 ENTRYPOINT ["/ingest"]

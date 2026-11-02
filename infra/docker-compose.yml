@@ -118,6 +118,38 @@ services:
       - up
     restart: "no"
 
+  # The PulseSync services (profile "app") are built from cmd/*/Dockerfile and
+  # started by `make up` after the topics and migrations exist.
+  ingest:
+    profiles: [app]
+    build:
+      context: ..
+      dockerfile: cmd/ingest/Dockerfile
+    image: pulsesync/ingest:dev
+    depends_on:
+      kafka:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    environment:
+      LOG_LEVEL: ${INGEST_LOG_LEVEL:-info}
+      # Empty means a random key per process (a warning is logged).
+      LOG_HASH_KEY: ${LOG_HASH_KEY:-}
+      KAFKA_BROKERS: kafka:9092
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
+    ports:
+      # Direct access for tests and the simulator until Kong routes to it (#5).
+      - "127.0.0.1:${INGEST_HOST_PORT:-8081}:8081"
+      - "127.0.0.1:${INGEST_METRICS_HOST_PORT:-9101}:9101"
+    healthcheck:
+      test: ["CMD", "/ingest", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    # Longer than ingest's 10 s shutdown timeout, so in-flight requests can drain.
+    stop_grace_period: 15s
+    restart: on-failure
+
   kong:
     image: kong:3.9.4@sha256:c1f5fbb80cd666b4b29b4e97875ecd64d93b01b23fb3083bc3e424b3bad5fdd5
     environment:

@@ -25,9 +25,24 @@ make build   # build all four services into bin/
 make test    # go test -race ./... (GOTESTFLAGS= make test to skip -race)
 make lint    # golangci-lint
 make proto   # format, lint and regenerate Protobuf code into gen/
-make up      # start local infrastructure
+make up      # start local infrastructure and the services built so far (see infra/README.md)
 make down    # stop it
+make test-integration  # tests against the running stack from make up
 make docker  # build a container image per service
 ```
 
 Services read `LOG_LEVEL` (`debug`, `info`, `warn`, `error`; default `info`) and log JSON to stdout. Logs redact secrets, vitals and personal details and hash patient/device IDs, but they're still sensitive: read the rules in [docs/logging.md](docs/logging.md) before logging anything about patients. Set `LOG_HASH_KEY` (32+ characters, the same for every service) so ID hashes match across services.
+
+### Ingest
+
+`POST /v1/telemetry` accepts one `pulsesync.v1.TelemetryFrame`, as `application/x-protobuf` (or `application/protobuf`) or as `application/json` for debugging. The body may be at most 4 KiB in either format. Replies:
+
+| Status | Body | Meaning |
+| --- | --- | --- |
+| `202` | | Kafka acknowledged the frame on the `telemetry` topic, keyed by `device_id`. |
+| `400` | a fixed reason, e.g. `invalid_spo2` | Invalid frame: undecodable, IDs over 64 characters or not `[A-Za-z0-9._-]` starting with a letter or digit, vitals outside plausible ranges, or `sent_at` more than 5 minutes from the server clock. |
+| `403` | `forbidden` | The device isn't registered with a patient in the `devices` table, or `patient_id` isn't its assigned patient. The reason is in the metrics only. |
+| `405`, `413`, `415` | a fixed reason | Not a POST, body over 4 KiB, or another content type. |
+| `503` | `unavailable` | Kafka didn't acknowledge within 4 s, or too many frames are waiting for it. Retry with the same frame: storage (#8) deduplicates on `(device_id, seq, sent_at)`, so a frame that arrives twice is stored once. |
+
+Ingest overwrites `ingested_at`. Settings: `DATABASE_URL` (required), `KAFKA_BROKERS` (default `kafka:9092`), `INGEST_ADDR` (`:8081`), `INGEST_METRICS_ADDR` (`:9101`, serves `/metrics` and `/healthz`), `INGEST_MAX_SKEW` (`5m`), `INGEST_REGISTRY_REFRESH` (`30s`).
