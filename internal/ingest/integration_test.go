@@ -19,12 +19,25 @@ import (
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
 )
 
-// The integration tests run against the stack from `make up`: the ingest
-// container, Kafka and Postgres with the simulated devices registered. Run
-// them with `make test-integration`; they're skipped otherwise.
+// The integration tests run against the stack from `make up`: requests go
+// through Kong to the ingest container, with Kafka and Postgres and the
+// simulated devices registered. Run them with `make test-integration`; they're
+// skipped otherwise.
 type stack struct {
 	url, metricsURL string
 	brokers         []string
+	// env holds infra/.env, which has the fleet's API key. It's read from the
+	// file so the key never appears on a command line or in CI logs.
+	env map[string]string
+}
+
+// setting returns a setting the way compose resolves it: from the
+// environment if set there, otherwise from infra/.env.
+func (s stack) setting(key string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		return v
+	}
+	return s.env[key]
 }
 
 func integrationStack(t *testing.T) stack {
@@ -34,8 +47,18 @@ func integrationStack(t *testing.T) stack {
 		metricsURL: os.Getenv("INGEST_TEST_METRICS_URL"),
 		brokers:    strings.Split(os.Getenv("KAFKA_TEST_BROKERS"), ","),
 	}
-	if s.url == "" || s.metricsURL == "" || s.brokers[0] == "" {
-		t.Skip("needs the stack from `make up`; run `make test-integration`")
+	envFile := os.Getenv("INGEST_TEST_ENV_FILE")
+	for name, v := range map[string]string{
+		"INGEST_TEST_URL": s.url, "INGEST_TEST_METRICS_URL": s.metricsURL,
+		"KAFKA_TEST_BROKERS": s.brokers[0], "INGEST_TEST_ENV_FILE": envFile,
+	} {
+		if v == "" {
+			t.Skipf("%s isn't set: these tests need the stack from `make up`; run `make test-integration`", name)
+		}
+	}
+	s.env = readEnvFile(t, envFile)
+	if s.setting("SIM_FLEET_API_KEY") == "" {
+		t.Fatalf("%s has no SIM_FLEET_API_KEY; run `make up`", envFile)
 	}
 	deadline := time.Now().Add(60 * time.Second)
 	for {
@@ -53,16 +76,56 @@ func integrationStack(t *testing.T) stack {
 	}
 }
 
+// readEnvFile parses KEY=value lines, ignoring comments and blank lines.
+func readEnvFile(t *testing.T, path string) map[string]string {
+	t.Helper()
+	b, err := os.ReadFile(path) //nolint:gosec // path from the environment
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{}
+	for line := range strings.Lines(string(b)) {
+		line = strings.TrimSpace(line)
+		if k, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "#") {
+			env[k] = v
+		}
+	}
+	return env
+}
+
+// post sends a frame with the fleet's API key.
 func (s stack) post(t *testing.T, contentType string, body []byte) (int, string) {
 	t.Helper()
-	resp, err := http.Post(s.url+"/v1/telemetry", contentType, bytes.NewReader(body)) //nolint:gosec,noctx // test URL from the environment
+	code, reply, _ := s.postWithKey(t, s.setting("SIM_FLEET_API_KEY"), contentType, body)
+	return code, reply
+}
+
+// postWithKey sends a frame with the given API key, or none if key is empty.
+func (s stack) postWithKey(t *testing.T, key, contentType string, body []byte) (int, string, http.Header) {
+	t.Helper()
+	return s.postTo(t, "/v1/telemetry", key, contentType, body)
+}
+
+// postTo sends body to path (which may include a query string), with the
+// given API key in the header, or none if key is empty.
+func (s stack) postTo(t *testing.T, path, key, contentType string, body []byte) (int, string, http.Header) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, s.url+path, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", contentType)
+	if key != "" {
+		req.Header.Set("apikey", key)
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	var reply bytes.Buffer
 	_, _ = reply.ReadFrom(resp.Body)
-	return resp.StatusCode, strings.TrimSpace(reply.String())
+	return resp.StatusCode, strings.TrimSpace(reply.String()), resp.Header
 }
 
 // metric returns the value of one sample line from /metrics, or 0 if absent.
@@ -183,5 +246,66 @@ func TestIntegrationInvalidFramesAreRejectedAndCounted(t *testing.T) {
 				t.Errorf("%s went from %v to %v, want +1", sample, before, after)
 			}
 		})
+	}
+}
+
+func TestIntegrationKongRequiresTheFleetKey(t *testing.T) {
+	s := integrationStack(t)
+	before := s.metric(t, "ingest_frames_accepted_total")
+	for name, key := range map[string]string{"no key": "", "wrong key": strings.Repeat("x", 32)} {
+		t.Run(name, func(t *testing.T) {
+			if code, reply, _ := s.postWithKey(t, key, "application/x-protobuf", marshal(t, liveFrame())); code != http.StatusUnauthorized {
+				t.Errorf("got %d %q, want 401 from Kong", code, reply)
+			}
+		})
+	}
+	// A key in the URL must be ignored, because Kong's access log records the
+	// URL. A made-up key is used, so no real one is ever logged: Kong replies
+	// "No API key found" only if it didn't read the query parameter at all
+	// (a key it read but didn't recognise gets "Unauthorized").
+	t.Run("key in the query string", func(t *testing.T) {
+		code, reply, _ := s.postTo(t, "/v1/telemetry?apikey="+strings.Repeat("q", 32), "", "application/x-protobuf", marshal(t, liveFrame()))
+		if code != http.StatusUnauthorized || !strings.Contains(reply, "No API key found") {
+			t.Errorf("got %d %q, want 401 with the query parameter ignored", code, reply)
+		}
+	})
+	if after := s.metric(t, "ingest_frames_accepted_total"); after != before {
+		t.Errorf("frames without a valid key reached ingest: accepted went from %v to %v", before, after)
+	}
+}
+
+// TestIntegrationKongCountsTheFleetRateLimit checks that the fleet's limit is
+// configured and counted. Exceeding it (429 with Retry-After) was checked by
+// hand with a low limit; reaching 20,000 requests per second here isn't
+// practical.
+func TestIntegrationKongCountsTheFleetRateLimit(t *testing.T) {
+	s := integrationStack(t)
+	want := s.setting("SIM_FLEET_RATE_LIMIT")
+	if want == "" {
+		want = "20000" // the compose default
+	}
+	code, reply, h := s.postWithKey(t, s.setting("SIM_FLEET_API_KEY"), "application/x-protobuf", marshal(t, liveFrame()))
+	if code != http.StatusAccepted {
+		t.Fatalf("got %d %q, want 202", code, reply)
+	}
+	if got := h.Get("X-RateLimit-Limit-Second"); got != want {
+		t.Errorf("X-RateLimit-Limit-Second = %q, want the fleet's limit %s", got, want)
+	}
+	limit, _ := strconv.Atoi(want)
+	if remaining, err := strconv.Atoi(h.Get("X-RateLimit-Remaining-Second")); err != nil || remaining >= limit {
+		t.Errorf("X-RateLimit-Remaining-Second = %q, want a count below the limit %d", h.Get("X-RateLimit-Remaining-Second"), limit)
+	}
+}
+
+func TestIntegrationKongRejectsLargeBodies(t *testing.T) {
+	s := integrationStack(t)
+	sample := `ingest_frames_rejected_total{reason="too_large"}`
+	before := s.metric(t, sample)
+	body := make([]byte, 16<<10)
+	if code, reply, _ := s.postWithKey(t, s.setting("SIM_FLEET_API_KEY"), "application/x-protobuf", body); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("got %d %q, want 413", code, reply)
+	}
+	if after := s.metric(t, sample); after != before {
+		t.Errorf("the body reached ingest (%s went from %v to %v); Kong should reject it first", sample, before, after)
 	}
 }

@@ -138,8 +138,8 @@ services:
       KAFKA_BROKERS: kafka:9092
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
     ports:
-      # Direct access for tests and the simulator until Kong routes to it (#5).
-      - "127.0.0.1:${INGEST_HOST_PORT:-8081}:8081"
+      # Only the metrics port is published: devices reach the API (8081)
+      # through Kong, which checks their fleet's API key (#5).
       - "127.0.0.1:${INGEST_METRICS_HOST_PORT:-9101}:9101"
     healthcheck:
       test: ["CMD", "/ingest", "healthcheck"]
@@ -152,10 +152,16 @@ services:
 
   kong:
     image: kong:3.9.4@sha256:c1f5fbb80cd666b4b29b4e97875ecd64d93b01b23fb3083bc3e424b3bad5fdd5
+    # Renders kong.yml with the API keys from infra/.env, then starts Kong.
+    entrypoint: ["/bin/sh", "/kong/render.sh"]
     environment:
-      # DB-less: all routes and plugins come from kong.yml.
+      # DB-less: all routes and plugins come from kong.yml (rendered by render.sh).
       KONG_DATABASE: "off"
-      KONG_DECLARATIVE_CONFIG: /kong/kong.yml
+      SIM_FLEET_API_KEY: ${SIM_FLEET_API_KEY:?}
+      SIM_FLEET_RATE_LIMIT: ${SIM_FLEET_RATE_LIMIT:-20000}
+      # Reject large bodies with 413 before Kong buffers them (to disk). Ingest
+      # accepts at most 4 KiB; Kong's default is unlimited.
+      KONG_NGINX_HTTP_CLIENT_MAX_BODY_SIZE: 8k
       KONG_PROXY_LISTEN: 0.0.0.0:8000
       # The admin API only listens inside the container: it has no auth and
       # answers cross-origin requests, so publishing it would let any web page
@@ -174,7 +180,7 @@ services:
     ports:
       - "127.0.0.1:${KONG_PROXY_HOST_PORT:-8000}:8000"
     volumes:
-      - ./kong/kong.yml:/kong/kong.yml:ro
+      - ./kong:/kong:ro
     healthcheck:
       test: ["CMD", "kong", "health"]
       interval: 5s

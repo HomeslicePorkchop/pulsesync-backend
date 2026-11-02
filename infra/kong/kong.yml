@@ -1,6 +1,51 @@
-# Kong declarative configuration (DB-less). Routes, consumers and auth for
-# ingestion are added in #5.
+# Kong declarative configuration (DB-less).
+#
+# This file is a template: render.sh fills in the SIM_FLEET_* placeholders
+# from the environment (infra/.env) when the container starts, because Kong can't
+# read key-auth credentials from environment references. Never put a real key
+# in this file.
 _format_version: "3.0"
+
+services:
+  # Device telemetry, routed to the ingest service (#4).
+  - name: ingest
+    url: http://ingest:8081
+    # Ingest answers within its 4 s Kafka wait; fail fast if it's unreachable.
+    connect_timeout: 2000
+    read_timeout: 10000
+    write_timeout: 10000
+    routes:
+      - name: telemetry
+        # Exact match: Kong paths are prefixes otherwise (/v1/telemetryX).
+        paths: ["~/v1/telemetry$"]
+        strip_path: false
+        methods: [POST]
+        plugins:
+          # Devices authenticate with their fleet's API key in the `apikey`
+          # header, and only there: a key in the URL would be written to
+          # Kong's access log. hide_credentials keeps it from reaching ingest.
+          - name: key-auth
+            config:
+              key_names: [apikey]
+              key_in_header: true
+              key_in_query: false
+              key_in_body: false
+              hide_credentials: true
+          # Per-fleet limit, counted per Kong node. It returns 429 with
+          # Retry-After when exceeded.
+          - name: rate-limiting
+            config:
+              second: ${SIM_FLEET_RATE_LIMIT}
+              limit_by: consumer
+              policy: local
+
+# One consumer per device fleet. To add a fleet, add a consumer with its own
+# key variable here and in render.sh, .env.example and docker-compose.yml.
+consumers:
+  - username: sim
+    custom_id: pulsesync-sim-bench
+    keyauth_credentials:
+      - key: ${SIM_FLEET_API_KEY}
 
 plugins:
   # Exposes request metrics on the status listener (:8100/metrics) for Prometheus.
