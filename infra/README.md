@@ -3,11 +3,11 @@
 Local infrastructure for the PulseSync services, defined in `docker-compose.yml`.
 
 ```sh
-make up     # start everything and wait until all health checks pass
+make up     # start everything, then build and start the services
 make down   # stop and remove the containers (data volumes are kept)
 ```
 
-`make up` is safe to re-run. On the first run it creates `infra/.env` from `.env.example` with random passwords (the file is gitignored and readable only by you). After the services are healthy it runs two one-shot jobs: `kafka-init` creates the Kafka topics, and `migrate` applies the SQL migrations in `../migrations`.
+`make up` is safe to re-run. On the first run it creates `infra/.env` from `.env.example` with random passwords (the file is gitignored and readable only by you). After the services are healthy it runs two one-shot jobs: `kafka-init` creates the Kafka topics, and `migrate` applies the SQL migrations in `../migrations`. It then registers the simulator's devices (`make seed-sim`, below) and builds and starts the PulseSync services (compose profile `app`).
 
 ## Services
 
@@ -22,6 +22,7 @@ All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash wi
 | Prometheus | `prom/prometheus` | 9090 | Scrape config in `prometheus/prometheus.yml`; 7-day retention. |
 | Grafana | `grafana/grafana` | 3000 | Log in as `admin` / `GRAFANA_ADMIN_PASSWORD`. The "PulseSync stack overview" dashboard is provisioned from `grafana/dashboards/`. |
 | Kafka UI (Redpanda Console) | `redpandadata/console` | 8080 | Browse topics and messages. No authentication: only use it with synthetic data (#17). |
+| Ingest | built from `cmd/ingest` | 8081 API, 9101 metrics | `POST /v1/telemetry`. Published directly until Kong routes to it (#5). `/metrics` and `/healthz` on 9101; Prometheus scrapes it as job `ingest`. |
 
 Images are pinned by tag and digest in `docker-compose.yml`.
 
@@ -31,6 +32,16 @@ The Kong image has no `curl`, so query its admin API with OpenResty, e.g. to lis
 docker compose -f infra/docker-compose.yml exec kong resty -e \
   'print(require("resty.http").new():request_uri("http://127.0.0.1:8001/routes").body)'
 ```
+
+## Simulated devices
+
+Ingest only accepts frames from devices registered in the `devices` table, with the patient they're assigned to. `make up` registers 100 simulated devices matching [pulsesync-sim-bench](https://github.com/HomeslicePorkchop/pulsesync-sim-bench)'s defaults: `sim-dev-00001` is assigned to `sim-pat-00001`, and so on. For more devices or another `--device-prefix`:
+
+```sh
+make seed-sim SIM_DEVICES=10000 SIM_PREFIX=sim
+```
+
+It only adds rows, so it's safe to re-run. Ingest reloads the registry every 30 s, so new devices are accepted within that time.
 
 ## Kafka topics
 

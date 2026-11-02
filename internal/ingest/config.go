@@ -1,0 +1,71 @@
+package ingest
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
+)
+
+// Config holds the ingest service's own settings, read from the environment.
+// The defaults suit the docker-compose stack in infra/.
+type Config struct {
+	// Addr is where POST /v1/telemetry is served (INGEST_ADDR).
+	Addr string
+	// MetricsAddr is where /metrics and /healthz are served
+	// (INGEST_METRICS_ADDR), separately so the gateway never routes to them.
+	MetricsAddr string
+	// KafkaBrokers are the seed brokers (KAFKA_BROKERS, comma-separated).
+	KafkaBrokers []string
+	// DatabaseURL is the Postgres connection string for the device registry
+	// (DATABASE_URL). It carries a password, so it never prints.
+	DatabaseURL config.Secret
+	// MaxSkew is how far sent_at may be from the server clock (INGEST_MAX_SKEW).
+	MaxSkew time.Duration
+	// RegistryRefresh is how often the device registry is reloaded
+	// (INGEST_REGISTRY_REFRESH).
+	RegistryRefresh time.Duration
+}
+
+// LoadConfig reads the ingest settings.
+func LoadConfig() (Config, error) {
+	cfg := Config{
+		Addr:         env("INGEST_ADDR", ":8081"),
+		MetricsAddr:  env("INGEST_METRICS_ADDR", ":9101"),
+		KafkaBrokers: strings.Split(env("KAFKA_BROKERS", "kafka:9092"), ","),
+		DatabaseURL:  config.Secret(os.Getenv("DATABASE_URL")),
+	}
+	if len(cfg.DatabaseURL) == 0 {
+		return Config{}, errors.New("ingest: DATABASE_URL is required")
+	}
+	var err error
+	if cfg.MaxSkew, err = duration("INGEST_MAX_SKEW", 5*time.Minute); err != nil {
+		return Config{}, err
+	}
+	if cfg.RegistryRefresh, err = duration("INGEST_REGISTRY_REFRESH", 30*time.Second); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func env(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func duration(key string, def time.Duration) (time.Duration, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("ingest: %s must be a positive duration such as 30s, got %q", key, v)
+	}
+	return d, nil
+}

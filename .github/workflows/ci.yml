@@ -74,8 +74,13 @@ jobs:
         with:
           persist-credentials: false
 
-      # Starts every service, waits for all health checks, then creates the
-      # Kafka topics and applies the migrations; fails if any step fails.
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      # Starts every service, waits for all health checks, creates the Kafka
+      # topics, applies the migrations, registers the simulated devices, then
+      # builds and starts the PulseSync services; fails if any step fails.
       - name: make up
         run: make up
 
@@ -97,9 +102,13 @@ jobs:
             sh -c 'psql -v ON_ERROR_STOP=1 -qAt -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT dirty FROM schema_migrations"' \
             | grep -qx f
 
+      # Tests that drive the running services (ingest against real Kafka and Postgres).
+      - name: integration tests
+        run: make test-integration
+
       - name: service logs
         if: failure()
-        run: docker compose -f infra/docker-compose.yml --profile init logs --no-color --tail 100
+        run: docker compose -f infra/docker-compose.yml --profile init --profile app logs --no-color --tail 100
 
       - name: make down
         if: always()

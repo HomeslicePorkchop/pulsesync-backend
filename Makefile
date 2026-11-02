@@ -5,10 +5,19 @@ COMPOSE  := docker compose -f infra/docker-compose.yml
 
 GOTESTFLAGS ?= -race
 
+# Simulated devices registered by seed-sim (see infra/seed-sim.sql).
+SIM_DEVICES ?= 100
+SIM_PREFIX  ?= sim
+
+# Where test-integration finds the stack started by `make up`.
+INGEST_TEST_URL         ?= http://127.0.0.1:8081
+INGEST_TEST_METRICS_URL ?= http://127.0.0.1:9101
+KAFKA_TEST_BROKERS      ?= 127.0.0.1:9094
+
 # Git ref that proto-breaking compares the schemas against.
 BREAKING_AGAINST ?= main
 
-.PHONY: all build $(SERVICES) test lint vet proto proto-generate proto-check proto-breaking up down docker clean
+.PHONY: all build $(SERVICES) test test-integration lint vet proto proto-generate proto-check proto-breaking up down seed-sim docker clean
 
 all: build
 
@@ -21,6 +30,11 @@ $(SERVICES):
 ## test: run all tests (race detector on by default; GOTESTFLAGS= to disable)
 test:
 	go test $(GOTESTFLAGS) ./...
+
+## test-integration: run the tests that need the stack from `make up` (real Kafka, Postgres and ingest)
+test-integration:
+	INGEST_TEST_URL=$(INGEST_TEST_URL) INGEST_TEST_METRICS_URL=$(INGEST_TEST_METRICS_URL) \
+		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) go test -count=1 -run Integration ./...
 
 ## vet: run go vet
 vet:
@@ -66,12 +80,19 @@ proto-breaking:
 		echo "proto-breaking: $${BREAKING_AGAINST} has no .proto files yet, nothing to compare"; \
 	fi
 
-## up: start local infrastructure and wait until every health check passes
+## up: start local infrastructure, create topics, migrate, register the simulated devices, then build and start the services
 up:
 	@sh infra/init-env.sh
 	$(COMPOSE) up -d --wait --wait-timeout 180
 	$(COMPOSE) run --rm kafka-init
 	$(COMPOSE) run --rm migrate
+	$(MAKE) seed-sim
+	$(COMPOSE) --profile app up -d --build --wait --wait-timeout 120
+
+## seed-sim: register SIM_DEVICES simulated devices and patients (default 100); ingest sees new ones within 30 s
+seed-sim:
+	$(COMPOSE) exec -T -e "SIM_DEVICES=$(SIM_DEVICES)" -e "SIM_PREFIX=$(SIM_PREFIX)" timescaledb \
+		sh -c 'psql -q -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v n="$$SIM_DEVICES" -v prefix="$$SIM_PREFIX"' < infra/seed-sim.sql
 
 ## down: stop local infrastructure (data volumes are kept; see infra/README.md to wipe them).
 ## Uses the project name only, so it works even if infra/.env is missing.
