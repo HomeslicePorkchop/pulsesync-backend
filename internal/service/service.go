@@ -73,7 +73,10 @@ func run(ctx context.Context, w io.Writer, name string, fn RunFunc) error {
 		return err
 	}
 
-	log := logging.New(w, name, cfg.LogLevel)
+	log := logging.New(w, name, cfg.LogLevel, cfg.LogHashKey)
+	// Route slog's default logger and the standard log package (used by many
+	// libraries) through the same redacting handler.
+	slog.SetDefault(log)
 	log.Info("starting")
 
 	if err := fn(ctx, cfg, log); err != nil && !isShutdown(ctx, err) {

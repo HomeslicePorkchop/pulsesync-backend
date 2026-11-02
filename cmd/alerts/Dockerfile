@@ -13,4 +13,6 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/alerts /alerts
 USER nonroot:nonroot
+# Redaction applies at every level, but production stays at info (docs/logging.md).
+ENV LOG_LEVEL=info
 ENTRYPOINT ["/alerts"]

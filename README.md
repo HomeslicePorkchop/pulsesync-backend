@@ -30,4 +30,4 @@ make down    # stop it
 make docker  # build a container image per service
 ```
 
-Services read `LOG_LEVEL` (`debug`, `info`, `warn`, `error`; default `info`) and log JSON to stdout.
+Services read `LOG_LEVEL` (`debug`, `info`, `warn`, `error`; default `info`) and log JSON to stdout. Logs redact secrets, vitals and personal details and hash patient/device IDs, but they're still sensitive: read the rules in [docs/logging.md](docs/logging.md) before logging anything about patients. Set `LOG_HASH_KEY` (32+ characters, the same for every service) so ID hashes match across services.
