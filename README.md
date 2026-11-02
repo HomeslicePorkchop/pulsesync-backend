@@ -35,7 +35,7 @@ Services read `LOG_LEVEL` (`debug`, `info`, `warn`, `error`; default `info`) and
 
 ### Ingest
 
-`POST /v1/telemetry` accepts one `pulsesync.v1.TelemetryFrame`, as `application/x-protobuf` (or `application/protobuf`) or as `application/json` for debugging. The body may be at most 4 KiB in either format. Replies:
+Devices reach ingest through Kong (`http://localhost:8000/v1/telemetry`) with their fleet's API key in the `apikey` header; a missing or wrong key gets `401`, and a fleet over its rate limit gets `429` (see [infra/README.md](infra/README.md#kong)). `POST /v1/telemetry` accepts one `pulsesync.v1.TelemetryFrame`, as `application/x-protobuf` (or `application/protobuf`) or as `application/json` for debugging. The body may be at most 4 KiB in either format. Replies:
 
 | Status | Body | Meaning |
 | --- | --- | --- |

@@ -18,11 +18,11 @@ All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash wi
 | Kafka (KRaft, no ZooKeeper) | `apache/kafka` | 9094 | Containers use `kafka:9092`; host processes use `localhost:9094`. Auto topic creation is off. |
 | Redis | `redis` | 6379 | Password `REDIS_PASSWORD`; append-only persistence. |
 | TimescaleDB (PostgreSQL 18) | `timescale/timescaledb` | 5432 | User/password/database from `infra/.env`. |
-| Kong (DB-less) | `kong` | 8000 proxy | Declarative config in `kong/kong.yml`; routes arrive with #5. The admin API isn't published (it has no auth and accepts cross-origin requests); inspect it from inside the container (see below). |
+| Kong (DB-less) | `kong` | 8000 proxy | Routes `POST /v1/telemetry` to ingest, with fleet API keys and rate limiting (see [Kong](#kong) below). The admin API isn't published (it has no auth and accepts cross-origin requests); inspect it from inside the container (see below). |
 | Prometheus | `prom/prometheus` | 9090 | Scrape config in `prometheus/prometheus.yml`; 7-day retention. |
 | Grafana | `grafana/grafana` | 3000 | Log in as `admin` / `GRAFANA_ADMIN_PASSWORD`. The "PulseSync stack overview" dashboard is provisioned from `grafana/dashboards/`. |
 | Kafka UI (Redpanda Console) | `redpandadata/console` | 8080 | Browse topics and messages. No authentication: only use it with synthetic data (#17). |
-| Ingest | built from `cmd/ingest` | 8081 API, 9101 metrics | `POST /v1/telemetry`. Published directly until Kong routes to it (#5). `/metrics` and `/healthz` on 9101; Prometheus scrapes it as job `ingest`. |
+| Ingest | built from `cmd/ingest` | 9101 metrics | `POST /v1/telemetry` on 8081, reachable only through Kong. `/metrics` and `/healthz` on 9101; Prometheus scrapes it as job `ingest`. |
 
 Images are pinned by tag and digest in `docker-compose.yml`.
 
@@ -31,6 +31,31 @@ The Kong image has no `curl`, so query its admin API with OpenResty, e.g. to lis
 ```sh
 docker compose -f infra/docker-compose.yml exec kong resty -e \
   'print(require("resty.http").new():request_uri("http://127.0.0.1:8001/routes").body)'
+```
+
+## Kong
+
+Kong's config is `kong/kong.yml`. It's a template: `kong/render.sh` fills in the `SIM_FLEET_*` placeholders from `infra/.env` when the container starts, then starts Kong. Kong can't read key-auth credentials from environment references, and the keys must stay out of git.
+
+- **Devices authenticate per fleet.** Each fleet is a Kong consumer with one API key, sent in the `apikey` header (Kong ignores a key in the URL, since its access log records URLs). A request with no key or a wrong one gets `401` and never reaches ingest. Kong strips the key before forwarding, and passes the fleet's name to ingest in `X-Consumer-Username`.
+- **The simulator's fleet** is the consumer `sim`, with the key `SIM_FLEET_API_KEY` that `make up` generates in `infra/.env`. Give it to [pulsesync-sim-bench](https://github.com/HomeslicePorkchop/pulsesync-sim-bench) as `PULSESYNC_API_KEY`; its default URL, `http://localhost:8000/v1/telemetry`, is Kong. If your `infra/.env` predates the key, `make up` adds it.
+- **Only `POST /v1/telemetry` is routed.** Any other method or path gets `404` from Kong, and a body over 8 KiB gets `413` before it is forwarded.
+- **Each fleet is rate-limited** to `SIM_FLEET_RATE_LIMIT` requests per second (default 20,000, twice Experiment 2's peak), counted per Kong node. Over the limit, Kong replies `429` with `Retry-After`. Responses carry `X-RateLimit-Limit-Second` and `X-RateLimit-Remaining-Second`.
+- **To add a fleet** (for example one per load generator), add a consumer with its own key placeholder in `kong.yml`, check and substitute it in `render.sh`, pass it in `docker-compose.yml` and add it to `.env.example` with the value `generate`.
+
+### Latency Kong adds
+
+Measured on the local stack (WSL 2, Docker Desktop), with a load client inside the compose network sending 200 frames/s from 100 devices for 20 s, once directly to ingest and once through Kong. These are round-trip times of accepted requests, two runs each. This is latency at light load (2% of Experiment 2's 10,000 frames/s), not under load:
+
+| Path | p50 | p90 | p99 |
+| --- | --- | --- | --- |
+| Directly to ingest | 3.1–3.3 ms | 3.3–3.7 ms | 3.6–4.1 ms |
+| Through Kong | 3.6–3.7 ms | 3.9 ms | 4.2–4.3 ms |
+
+So Kong adds about 0.5 ms at the median (0.3–0.6 ms across runs) and under 1 ms at p99. Kong's own Prometheus metric agrees: at least 99% of `kong_kong_latency_ms` observations (time spent in Kong, excluding ingest) fall in its first bucket, 1 ms or less. The histogram can't resolve anything finer, so the query below returns a value under 1 ms whenever that holds. The first request after Kong starts takes seconds (warm-up), which showed up as one 3.6 s outlier in the first run. To see Kong's processing time during an experiment:
+
+```promql
+histogram_quantile(0.99, sum by (le) (rate(kong_kong_latency_ms_bucket{service="ingest"}[1m])))
 ```
 
 ## Simulated devices
