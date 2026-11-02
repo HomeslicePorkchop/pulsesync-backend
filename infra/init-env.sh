@@ -12,7 +12,8 @@ if [ -f .env ]; then
 	exit 0
 fi
 
-secret() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24; }
+# 32 characters: LOG_HASH_KEY requires at least that many.
+secret() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32; }
 # KRaft cluster IDs are 16 random bytes, base64url-encoded without padding.
 cluster_id() { head -c 16 /dev/urandom | base64 | tr '+/' '-_' | tr -d '='; }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -18,7 +19,20 @@ import (
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 )
 
+// isolateDefaultLogger restores slog's default logger and the log package's
+// output after the test, since run replaces both through slog.SetDefault.
+func isolateDefaultLogger(t *testing.T) {
+	t.Helper()
+	prev, prevOut, prevFlags := slog.Default(), log.Writer(), log.Flags()
+	t.Cleanup(func() {
+		slog.SetDefault(prev)
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	})
+}
+
 func TestRunPassesConfigAndStopsOnCancel(t *testing.T) {
+	isolateDefaultLogger(t)
 	t.Setenv("LOG_LEVEL", "info")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -47,6 +61,7 @@ func TestRunPassesConfigAndStopsOnCancel(t *testing.T) {
 }
 
 func TestRunTreatsCancellationErrorAsCleanStop(t *testing.T) {
+	isolateDefaultLogger(t)
 	t.Setenv("LOG_LEVEL", "info")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -68,6 +83,7 @@ func TestRunTreatsCancellationErrorAsCleanStop(t *testing.T) {
 }
 
 func TestRunReportsFailureJoinedWithCancellation(t *testing.T) {
+	isolateDefaultLogger(t)
 	t.Setenv("LOG_LEVEL", "error")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -136,6 +152,7 @@ func TestMainForceQuitsOnSecondSignal(t *testing.T) {
 }
 
 func TestRunReturnsRunFuncError(t *testing.T) {
+	isolateDefaultLogger(t)
 	t.Setenv("LOG_LEVEL", "info")
 	want := errors.New("boom")
 
@@ -152,6 +169,7 @@ func TestRunReturnsRunFuncError(t *testing.T) {
 }
 
 func TestRunReportsCanceledWithoutShutdown(t *testing.T) {
+	isolateDefaultLogger(t)
 	t.Setenv("LOG_LEVEL", "error")
 
 	// context.Canceled from somewhere other than our own ctx is a real failure.
@@ -165,6 +183,7 @@ func TestRunReportsCanceledWithoutShutdown(t *testing.T) {
 }
 
 func TestRunRejectsBadConfig(t *testing.T) {
+	isolateDefaultLogger(t)
 	t.Setenv("LOG_LEVEL", "loud")
 
 	called := false
@@ -177,5 +196,21 @@ func TestRunRejectsBadConfig(t *testing.T) {
 	}
 	if called {
 		t.Error("RunFunc was called despite invalid config")
+	}
+}
+
+func TestRunMakesDefaultLoggerRedact(t *testing.T) {
+	isolateDefaultLogger(t)
+	t.Setenv("LOG_LEVEL", "info")
+	var buf bytes.Buffer
+	err := run(context.Background(), &buf, "ingest", func(context.Context, config.Config, *slog.Logger) error {
+		slog.Info("via default logger", slog.String("api_key", "CANARY"))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	if strings.Contains(buf.String(), "CANARY") || !strings.Contains(buf.String(), "via default logger") {
+		t.Errorf("default logger should write through the redacting handler: %s", buf.String())
 	}
 }
