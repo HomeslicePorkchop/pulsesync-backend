@@ -1,0 +1,205 @@
+package persist
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"math"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/telemetry"
+)
+
+var testTime = time.Date(2026, 11, 2, 12, 0, 0, 123456789, time.UTC)
+
+const testSkew = 5 * time.Minute
+
+func frame() *pulsesyncv1.TelemetryFrame {
+	return &pulsesyncv1.TelemetryFrame{
+		DeviceId:     "sim-dev-00001",
+		PatientId:    "sim-pat-00001",
+		Seq:          4294967295,
+		HeartRateBpm: proto.Float64(72),
+		SentAt:       timestamppb.New(testTime),
+		IngestedAt:   timestamppb.New(testTime.Add(time.Millisecond)),
+	}
+}
+
+func marshal(t *testing.T, f *pulsesyncv1.TelemetryFrame) []byte {
+	t.Helper()
+	b, err := proto.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func with(modify func(*pulsesyncv1.TelemetryFrame)) *pulsesyncv1.TelemetryFrame {
+	f := frame()
+	modify(f)
+	return f
+}
+
+func TestBatchAddKeepsEveryColumn(t *testing.T) {
+	var b batch
+	if reason := b.add(marshal(t, frame()), testTime, testSkew); reason != "" {
+		t.Fatalf("a valid frame was rejected: %s", reason)
+	}
+	if b.len() != 1 || b.deviceID[0] != "sim-dev-00001" || b.patientID[0] != "sim-pat-00001" ||
+		b.seq[0] != 4294967295 || !b.sentAt[0].Equal(testTime) || !b.ingestedAt[0].Equal(testTime.Add(time.Millisecond)) {
+		t.Errorf("columns don't match the frame: %+v", b)
+	}
+	// A missing reading must stay NULL, not become 0.
+	if b.heartRate[0] == nil || *b.heartRate[0] != 72 || b.spo2[0] != nil || b.temp[0] != nil {
+		t.Errorf("vitals = %v, %v, %v; want 72, NULL, NULL", b.heartRate[0], b.spo2[0], b.temp[0])
+	}
+}
+
+func TestBatchAddAcceptsABacklog(t *testing.T) {
+	// Stored a week after it arrived: sent_at is judged against ingested_at.
+	var b batch
+	if reason := b.add(marshal(t, frame()), testTime.Add(7*24*time.Hour), testSkew); reason != "" {
+		t.Errorf("a week-old frame was rejected: %s", reason)
+	}
+}
+
+func TestBatchAddRejectsUnstorableRecords(t *testing.T) {
+	tests := map[string]struct {
+		value []byte
+		want  string
+	}{
+		"not protobuf":   {[]byte{0xff, 0xff, 0xff}, reasonMalformed},
+		"no ingested_at": {marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) { f.IngestedAt = nil })), reasonMissingIngestedAt},
+		"ingested in the future": {marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) {
+			f.IngestedAt = timestamppb.New(testTime.Add(time.Hour))
+			f.SentAt = f.IngestedAt
+		})), reasonIngestedAtOutRange},
+		"ingested before retention": {marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) {
+			f.IngestedAt = timestamppb.New(testTime.Add(-31 * 24 * time.Hour))
+			f.SentAt = f.IngestedAt
+		})), reasonIngestedAtOutRange},
+		"sent_at far from ingested_at": {marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) {
+			f.SentAt = timestamppb.New(time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC))
+		})), telemetry.ReasonSentAtSkew},
+		"no device":     {marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) { f.DeviceId = "" })), telemetry.ReasonDeviceID},
+		"NUL in device": {marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) { f.DeviceId = "dev\x00" })), telemetry.ReasonDeviceID},
+		"huge patient":  {marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) { f.PatientId = strings.Repeat("p", 3000) })), telemetry.ReasonPatientID},
+		"NaN vital":     {marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) { f.HeartRateBpm = proto.Float64(math.NaN()) })), telemetry.ReasonHeartRate},
+		"no sent_at":    {marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) { f.SentAt = nil })), telemetry.ReasonMissingSentAt},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			var b batch
+			if got := b.add(tt.value, testTime, testSkew); got != tt.want || b.len() != 0 {
+				t.Errorf("add() = %q with %d rows, want %q and none", got, b.len(), tt.want)
+			}
+		})
+	}
+}
+
+func TestIsDataError(t *testing.T) {
+	for code, want := range map[string]bool{
+		"22021": true,  // invalid byte sequence
+		"23505": true,  // unique violation
+		"54000": true,  // index row too large
+		"08006": false, // connection failure
+		"57P03": false, // database starting up
+		"53200": false, // out of memory
+		"42501": false, // insufficient privilege: an operator can fix it
+	} {
+		if got := isDataError(&pgconn.PgError{Code: code}); got != want {
+			t.Errorf("isDataError(%s) = %v, want %v", code, got, want)
+		}
+	}
+	if isDataError(errors.New("connection refused")) || isDataError(context.DeadlineExceeded) {
+		t.Error("errors from outside the database aren't data errors")
+	}
+}
+
+// newTestConsumer returns a consumer whose inserts go to insert.
+func newTestConsumer(insert insertFunc) *consumer {
+	return &consumer{insert: insert, maxSkew: testSkew, now: func() time.Time { return testTime }, m: newMetrics(), log: slog.New(slog.DiscardHandler)}
+}
+
+func threeFrames(t *testing.T) *batch {
+	t.Helper()
+	var b batch
+	for _, d := range []string{"dev-a", "dev-bad", "dev-c"} {
+		if reason := b.add(marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) { f.DeviceId = d })), testTime, testSkew); reason != "" {
+			t.Fatal(reason)
+		}
+	}
+	return &b
+}
+
+func TestStoreSkipsOnlyTheRowsTheDatabaseRejects(t *testing.T) {
+	var stored []string
+	c := newTestConsumer(func(_ context.Context, b *batch) (int64, error) {
+		for _, d := range b.deviceID {
+			if d == "dev-bad" {
+				return 0, &pgconn.PgError{Code: "54000"} // fails every time it's included
+			}
+		}
+		stored = append(stored, b.deviceID...)
+		return int64(b.len()), nil
+	})
+	if !c.store(t.Context(), threeFrames(t)) {
+		t.Fatal("store() = false, want the batch handled")
+	}
+	if strings.Join(stored, ",") != "dev-a,dev-c" {
+		t.Errorf("stored %v, want the two good frames", stored)
+	}
+	if testutil.ToFloat64(c.m.invalid.WithLabelValues(reasonRejectedByDatabase)) != 1 || testutil.ToFloat64(c.m.inserted) != 2 {
+		t.Error("want 1 rejected and 2 inserted")
+	}
+}
+
+func TestStoreRetriesTransientErrors(t *testing.T) {
+	calls := 0
+	c := newTestConsumer(func(_ context.Context, b *batch) (int64, error) {
+		calls++
+		if calls < 3 {
+			return 0, &pgconn.PgError{Code: "08006"} // connection lost
+		}
+		return int64(b.len()), nil
+	})
+	if !c.store(t.Context(), threeFrames(t)) || calls != 3 {
+		t.Errorf("store() after %d calls, want success on the third", calls)
+	}
+	if testutil.ToFloat64(c.m.insertErrors) != 2 || testutil.ToFloat64(c.m.inserted) != 3 {
+		t.Error("want 2 retried errors and all 3 frames inserted")
+	}
+}
+
+func TestStoreGivesUpOnlyAtShutdown(t *testing.T) {
+	c := newTestConsumer(func(context.Context, *batch) (int64, error) { return 0, errors.New("database down") })
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	if c.store(ctx, threeFrames(t)) {
+		t.Error("store() = true while the database was down, want false at shutdown")
+	}
+}
+
+func TestStoreFallbackStopsAtShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	rows := 0
+	c := newTestConsumer(func(_ context.Context, b *batch) (int64, error) {
+		if b.len() > 1 {
+			return 0, &pgconn.PgError{Code: "54000"} // send the batch to the fallback
+		}
+		rows++
+		cancel() // shutdown arrives while the first row is being stored
+		return 1, nil
+	})
+	if c.store(ctx, threeFrames(t)) || rows != 1 {
+		t.Errorf("stored %d rows after shutdown began, want store() = false after the first", rows)
+	}
+}

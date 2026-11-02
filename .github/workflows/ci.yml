@@ -102,7 +102,7 @@ jobs:
             sh -c 'psql -v ON_ERROR_STOP=1 -qAt -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT dirty FROM schema_migrations"' \
             | grep -qx f
 
-      # Tests that drive the running services (ingest against real Kafka and Postgres).
+      # Tests that drive the running services (ingest through Kong, and persist) against real Kafka and Postgres.
       - name: integration tests
         run: make test-integration
 
@@ -121,7 +121,7 @@ jobs:
       fail-fast: false
       matrix:
         # Keep in sync with SERVICES in the Makefile.
-        service: [ingest, workers, alerts, api]
+        service: [ingest, persist, workers, alerts, api]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
