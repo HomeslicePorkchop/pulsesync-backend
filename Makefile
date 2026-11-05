@@ -1,5 +1,5 @@
 # Keep in sync with the docker job's matrix in .github/workflows/ci.yml.
-SERVICES := ingest workers alerts api
+SERVICES := ingest persist workers alerts api
 BIN_DIR  := bin
 COMPOSE  := docker compose -f infra/docker-compose.yml
 
@@ -13,6 +13,7 @@ SIM_PREFIX  ?= sim
 # through Kong; the fleet's API key is read from infra/.env by the tests.
 INGEST_TEST_URL         ?= http://127.0.0.1:8000
 INGEST_TEST_METRICS_URL ?= http://127.0.0.1:9101
+PERSIST_TEST_METRICS_URL ?= http://127.0.0.1:9102
 KAFKA_TEST_BROKERS      ?= 127.0.0.1:9094
 
 # Git ref that proto-breaking compares the schemas against.
@@ -32,9 +33,10 @@ $(SERVICES):
 test:
 	go test $(GOTESTFLAGS) ./...
 
-## test-integration: run the tests that need the stack from `make up` (real Kong, Kafka, Postgres and ingest)
+## test-integration: run the tests that need the stack from `make up` (real Kong, Kafka, Postgres, ingest and persist)
 test-integration:
 	INGEST_TEST_URL=$(INGEST_TEST_URL) INGEST_TEST_METRICS_URL=$(INGEST_TEST_METRICS_URL) \
+		PERSIST_TEST_METRICS_URL=$(PERSIST_TEST_METRICS_URL) \
 		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
 		go test -count=1 -run Integration ./...
 

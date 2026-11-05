@@ -3,7 +3,7 @@
 Local infrastructure for the PulseSync services, defined in `docker-compose.yml`.
 
 ```sh
-make up     # start everything, then build and start the services
+make up     # start everything, then build and start the services (ingest, persist)
 make down   # stop and remove the containers (data volumes are kept)
 ```
 
@@ -23,6 +23,7 @@ All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash wi
 | Grafana | `grafana/grafana` | 3000 | Log in as `admin` / `GRAFANA_ADMIN_PASSWORD`. The "PulseSync stack overview" dashboard is provisioned from `grafana/dashboards/`. |
 | Kafka UI (Redpanda Console) | `redpandadata/console` | 8080 | Browse topics and messages. No authentication: only use it with synthetic data (#17). |
 | Ingest | built from `cmd/ingest` | 9101 metrics | `POST /v1/telemetry` on 8081, reachable only through Kong. `/metrics` and `/healthz` on 9101; Prometheus scrapes it as job `ingest`. |
+| Persist | built from `cmd/persist` | 9102 metrics | Stores every frame from `telemetry` in TimescaleDB (consumer group `persist`). `/metrics` and `/healthz` on 9102; Prometheus scrapes it as job `persist`. |
 
 Images are pinned by tag and digest in `docker-compose.yml`.
 
@@ -57,6 +58,17 @@ So Kong adds about 0.5 ms at the median (0.3–0.6 ms across runs) and under 1 m
 ```promql
 histogram_quantile(0.99, sum by (le) (rate(kong_kong_latency_ms_bucket{service="ingest"}[1m])))
 ```
+
+## Stored telemetry
+
+`persist` consumes the `telemetry` topic in its own consumer group, so a slow database or a backlog never delays the stream workers (#6). It writes frames to the `telemetry` hypertable in batches of up to `PERSIST_BATCH_SIZE` (default 1,000), one multi-row insert each.
+
+- **No frame is lost or stored twice.** Offsets are committed only after a batch is stored, so a crash or restart redelivers the uncommitted frames. A redelivered frame matches an existing row on `(device_id, seq, sent_at)` and is skipped (counted in `persist_rows_duplicate_total`). `sent_at` is stored to the microsecond.
+- **A database outage pauses storage, not ingest.** Failed inserts are retried with backoff, up to 5 s apart, until they succeed, and the backlog grows meanwhile (`persist_backlog_records`, the consumer group's lag).
+- **One bad record can't stop storage.** Anything that can produce to the topic is checked, not only ingest: every record gets ingest's frame validation (IDs, vitals ranges, `sent_at` within 5 minutes of its `ingested_at`), and `ingested_at` must be within the last 30 days. Invalid records are skipped and counted by reason (`persist_records_invalid_total`). If the database still rejects a batch's data, its frames are inserted one at a time and only the rejected ones are skipped (`reason="rejected_by_database"`).
+- **Scaling:** `docker compose --profile app up -d --scale persist=N`. Instances share the 12 partitions. Remove the published metrics port first, since instances would clash on it; Prometheus discovers every instance through DNS. Each instance reports the whole group's backlog, so read it with `max(persist_backlog_records)`, not `sum()`.
+- **Compression and retention** (migration `000002`): a day-long chunk moves to TimescaleDB's columnstore (compressed, segmented by `patient_id`) one day after it ends, and raw telemetry is dropped after **30 days**.
+- **Metrics:** `persist_rows_inserted_total` (insert rate), `persist_batch_duration_seconds` (insert plus offset commit), `persist_batch_size` and `persist_backlog_records`.
 
 ## Simulated devices
 

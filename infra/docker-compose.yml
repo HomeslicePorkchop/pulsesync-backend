@@ -133,6 +133,8 @@ services:
         condition: service_healthy
     environment:
       LOG_LEVEL: ${INGEST_LOG_LEVEL:-info}
+      # Shared with persist, which must judge frames the same way.
+      INGEST_MAX_SKEW: ${TELEMETRY_MAX_SKEW:-5m}
       # Empty means a random key per process (a warning is logged).
       LOG_HASH_KEY: ${LOG_HASH_KEY:-}
       KAFKA_BROKERS: kafka:9092
@@ -148,6 +150,41 @@ services:
       retries: 12
     # Longer than ingest's 10 s shutdown timeout, so in-flight requests can drain.
     stop_grace_period: 15s
+    restart: on-failure
+
+  # Stores every frame from the telemetry topic in TimescaleDB (#8), in its
+  # own consumer group so it never slows the stream workers. Scale with
+  # `docker compose --profile app up -d --scale persist=N`; instances share
+  # the 12 partitions. Scaled instances would clash on the published metrics
+  # port, so remove it first; Prometheus finds every instance through DNS.
+  persist:
+    profiles: [app]
+    build:
+      context: ..
+      dockerfile: cmd/persist/Dockerfile
+    image: pulsesync/persist:dev
+    depends_on:
+      kafka:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    environment:
+      LOG_LEVEL: ${PERSIST_LOG_LEVEL:-info}
+      # Must match ingest's, or persist drops frames ingest accepted.
+      PERSIST_MAX_SKEW: ${TELEMETRY_MAX_SKEW:-5m}
+      LOG_HASH_KEY: ${LOG_HASH_KEY:-}
+      KAFKA_BROKERS: kafka:9092
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
+    ports:
+      - "127.0.0.1:${PERSIST_METRICS_HOST_PORT:-9102}:9102"
+    healthcheck:
+      test: ["CMD", "/persist", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    # On shutdown an insert (10 s), an offset commit (5 s) and the metrics
+    # server (5 s) may still finish, then the instance leaves the group.
+    stop_grace_period: 30s
     restart: on-failure
 
   kong:

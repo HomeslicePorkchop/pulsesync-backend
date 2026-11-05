@@ -21,7 +21,7 @@ Each service has a multi-stage `Dockerfile` in its `cmd/<service>/` directory.
 Requires Go 1.27+, [golangci-lint](https://golangci-lint.run) v2, [buf](https://buf.build) and Docker.
 
 ```sh
-make build   # build all four services into bin/
+make build   # build every service into bin/
 make test    # go test -race ./... (GOTESTFLAGS= make test to skip -race)
 make lint    # golangci-lint
 make proto   # format, lint and regenerate Protobuf code into gen/
@@ -46,3 +46,7 @@ Devices reach ingest through Kong (`http://localhost:8000/v1/telemetry`) with th
 | `503` | `unavailable` | Kafka didn't acknowledge within 4 s, or too many frames are waiting for it. Retry with the same frame: storage (#8) deduplicates on `(device_id, seq, sent_at)`, so a frame that arrives twice is stored once. |
 
 Ingest overwrites `ingested_at`. Settings: `DATABASE_URL` (required), `KAFKA_BROKERS` (default `kafka:9092`), `INGEST_ADDR` (`:8081`), `INGEST_METRICS_ADDR` (`:9101`, serves `/metrics` and `/healthz`), `INGEST_MAX_SKEW` (`5m`), `INGEST_REGISTRY_REFRESH` (`30s`).
+
+### Persist
+
+`persist` stores every frame from the `telemetry` topic in the TimescaleDB `telemetry` hypertable, in batches, in its own Kafka consumer group so storage never slows alerting. Offsets are committed only after a batch is stored and redelivered frames are skipped, so a restart neither loses nor duplicates a frame. Telemetry is compressed after a day and kept for 30 days. Settings: `DATABASE_URL` (required), `KAFKA_BROKERS` (default `kafka:9092`), `PERSIST_GROUP` (`persist`), `PERSIST_BATCH_SIZE` (`1000`), `PERSIST_MAX_SKEW` (`5m`, at most `1h`; must match `INGEST_MAX_SKEW`, and compose sets both from `TELEMETRY_MAX_SKEW` in `infra/.env`), `PERSIST_METRICS_ADDR` (`:9102`, serves `/metrics` and `/healthz`). See [infra/README.md](infra/README.md#stored-telemetry).

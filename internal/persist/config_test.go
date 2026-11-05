@@ -1,0 +1,47 @@
+package persist
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func TestLoadConfig(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://u:SECRETPW@db/x")
+	for _, k := range []string{"PERSIST_METRICS_ADDR", "KAFKA_BROKERS", "PERSIST_GROUP", "PERSIST_BATCH_SIZE", "PERSIST_MAX_SKEW"} {
+		t.Setenv(k, "")
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MetricsAddr != ":9102" || fmt.Sprint(cfg.KafkaBrokers) != "[kafka:9092]" || cfg.Group != "persist" || cfg.BatchSize != 1000 || cfg.MaxSkew.String() != "5m0s" {
+		t.Errorf("unexpected defaults: %+v", cfg)
+	}
+	if s := fmt.Sprintf("%v %+v", cfg, cfg); strings.Contains(s, "SECRETPW") {
+		t.Errorf("formatting the config prints the database password: %s", s)
+	}
+}
+
+func TestLoadConfigErrors(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"no database":      {"DATABASE_URL": ""},
+		"batch not number": {"PERSIST_BATCH_SIZE": "lots"},
+		"batch zero":       {"PERSIST_BATCH_SIZE": "0"},
+		"batch too large":  {"PERSIST_BATCH_SIZE": "10001"},
+		"bad skew":         {"PERSIST_MAX_SKEW": "5"},
+		"skew too large":   {"PERSIST_MAX_SKEW": "87600h"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("DATABASE_URL", "postgres://db/x")
+			t.Setenv("PERSIST_BATCH_SIZE", "")
+			t.Setenv("PERSIST_MAX_SKEW", "")
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			if _, err := LoadConfig(); err == nil {
+				t.Error("LoadConfig() error = nil, want error")
+			}
+		})
+	}
+}
