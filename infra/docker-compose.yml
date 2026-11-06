@@ -187,6 +187,41 @@ services:
     stop_grace_period: 30s
     restart: on-failure
 
+  # Stream workers (#6): keep each patient's sliding window of vitals in
+  # Redis, in their own consumer group. Scale with
+  # `docker compose --profile app up -d --scale workers=N`; instances share
+  # the 12 partitions. No port is published, so scaled instances don't clash;
+  # Prometheus finds every instance through DNS.
+  workers:
+    profiles: [app]
+    build:
+      context: ..
+      dockerfile: cmd/workers/Dockerfile
+    image: pulsesync/workers:dev
+    depends_on:
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      LOG_LEVEL: ${WORKERS_LOG_LEVEL:-info}
+      # Must match ingest's, or the workers drop frames ingest accepted.
+      WORKERS_MAX_SKEW: ${TELEMETRY_MAX_SKEW:-5m}
+      WORKERS_WINDOW: ${WORKERS_WINDOW:-60s}
+      LOG_HASH_KEY: ${LOG_HASH_KEY:-}
+      KAFKA_BROKERS: kafka:9092
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+    healthcheck:
+      test: ["CMD", "/workers", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    # On shutdown a window write (5 s), an offset commit (5 s) and the metrics
+    # server (5 s) may still finish, leaving time to leave the group.
+    stop_grace_period: 20s
+    restart: on-failure
+
   kong:
     image: kong:3.9.4@sha256:c1f5fbb80cd666b4b29b4e97875ecd64d93b01b23fb3083bc3e424b3bad5fdd5
     # Renders kong.yml with the API keys from infra/.env, then starts Kong.

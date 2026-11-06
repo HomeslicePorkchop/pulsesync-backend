@@ -76,16 +76,16 @@ func TestBatchAddRejectsUnstorableRecords(t *testing.T) {
 		value []byte
 		want  string
 	}{
-		"not protobuf":   {[]byte{0xff, 0xff, 0xff}, reasonMalformed},
-		"no ingested_at": {marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) { f.IngestedAt = nil })), reasonMissingIngestedAt},
+		"not protobuf":   {[]byte{0xff, 0xff, 0xff}, telemetry.ReasonMalformed},
+		"no ingested_at": {marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) { f.IngestedAt = nil })), telemetry.ReasonMissingIngestedAt},
 		"ingested in the future": {marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) {
 			f.IngestedAt = timestamppb.New(testTime.Add(time.Hour))
 			f.SentAt = f.IngestedAt
-		})), reasonIngestedAtOutRange},
+		})), telemetry.ReasonIngestedAtOutRange},
 		"ingested before retention": {marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) {
 			f.IngestedAt = timestamppb.New(testTime.Add(-31 * 24 * time.Hour))
 			f.SentAt = f.IngestedAt
-		})), reasonIngestedAtOutRange},
+		})), telemetry.ReasonIngestedAtOutRange},
 		"sent_at far from ingested_at": {marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) {
 			f.SentAt = timestamppb.New(time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC))
 		})), telemetry.ReasonSentAtSkew},

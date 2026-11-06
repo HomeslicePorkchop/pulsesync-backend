@@ -7,20 +7,13 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"google.golang.org/protobuf/proto"
 
-	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/telemetry"
 )
 
-// Reasons a record is skipped, besides telemetry's validation reasons. They
-// label persist_records_invalid_total.
-const (
-	reasonMalformed          = "malformed"
-	reasonMissingIngestedAt  = "missing_ingested_at"
-	reasonIngestedAtOutRange = "ingested_at_out_of_range"
-	reasonRejectedByDatabase = "rejected_by_database"
-)
+// reasonRejectedByDatabase labels persist_records_invalid_total, along with
+// telemetry's decoding and validation reasons.
+const reasonRejectedByDatabase = "rejected_by_database"
 
 // retention matches the telemetry hypertable's retention policy (migration
 // 000002). A frame ingested longer ago would be dropped at once, and accepting
@@ -47,31 +40,17 @@ func (b *batch) row(i int) *batch {
 	}
 }
 
-// add decodes and validates one record and appends it, or returns why it
-// can't be stored. Anything that can produce to the topic is checked here,
-// not only ingest: a record the database would reject on every attempt would
-// otherwise stop the consumer. Frames get ingest's checks (internal/telemetry),
-// with sent_at judged against the frame's ingested_at rather than now, since
-// a backlog can be stored days later. ingested_at itself must fall within the
-// retention period and not be in the future, which bounds the chunks one
-// record can create.
+// add decodes and validates one record (telemetry.Decode) and appends it, or
+// returns why it can't be stored. A record the database would reject on every
+// attempt would otherwise stop the consumer. ingested_at must fall within the
+// retention period, which bounds the chunks one record can create.
 func (b *batch) add(value []byte, now time.Time, maxSkew time.Duration) string {
-	var f pulsesyncv1.TelemetryFrame
-	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(value, &f); err != nil {
-		return reasonMalformed
-	}
-	if f.GetIngestedAt().CheckValid() != nil {
-		return reasonMissingIngestedAt
-	}
-	ingestedAt := f.GetIngestedAt().AsTime()
-	if ingestedAt.After(now.Add(maxSkew)) || ingestedAt.Before(now.Add(-retention)) {
-		return reasonIngestedAtOutRange
-	}
-	if reason := telemetry.Validate(&f, ingestedAt, maxSkew); reason != "" {
+	f, reason := telemetry.Decode(value, now, maxSkew, retention)
+	if reason != "" {
 		return reason
 	}
 	b.sentAt = append(b.sentAt, f.GetSentAt().AsTime())
-	b.ingestedAt = append(b.ingestedAt, ingestedAt)
+	b.ingestedAt = append(b.ingestedAt, f.GetIngestedAt().AsTime())
 	b.deviceID = append(b.deviceID, f.GetDeviceId())
 	b.patientID = append(b.patientID, f.GetPatientId())
 	b.seq = append(b.seq, int64(f.GetSeq()))
