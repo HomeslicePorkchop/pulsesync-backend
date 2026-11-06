@@ -14,6 +14,8 @@ SIM_PREFIX  ?= sim
 INGEST_TEST_URL         ?= http://127.0.0.1:8000
 INGEST_TEST_METRICS_URL ?= http://127.0.0.1:9101
 PERSIST_TEST_METRICS_URL ?= http://127.0.0.1:9102
+WORKERS_TEST_REDIS_ADDR ?= 127.0.0.1:6379
+WORKERS_TEST_PROMETHEUS_URL ?= http://127.0.0.1:9090
 KAFKA_TEST_BROKERS      ?= 127.0.0.1:9094
 
 # Git ref that proto-breaking compares the schemas against.
@@ -33,10 +35,11 @@ $(SERVICES):
 test:
 	go test $(GOTESTFLAGS) ./...
 
-## test-integration: run the tests that need the stack from `make up` (real Kong, Kafka, Postgres, ingest and persist)
+## test-integration: run the tests that need the stack from `make up` (real Kong, Kafka, Postgres, Redis, ingest, persist and workers)
 test-integration:
 	INGEST_TEST_URL=$(INGEST_TEST_URL) INGEST_TEST_METRICS_URL=$(INGEST_TEST_METRICS_URL) \
-		PERSIST_TEST_METRICS_URL=$(PERSIST_TEST_METRICS_URL) \
+		PERSIST_TEST_METRICS_URL=$(PERSIST_TEST_METRICS_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) \
+		WORKERS_TEST_PROMETHEUS_URL=$(WORKERS_TEST_PROMETHEUS_URL) \
 		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
 		go test -count=1 -run Integration ./...
 

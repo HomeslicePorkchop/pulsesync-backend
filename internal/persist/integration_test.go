@@ -18,6 +18,8 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
 )
 
 // The integration tests run against the stack from `make up`: they produce
@@ -196,7 +198,7 @@ func TestIntegrationInvalidRecordsDontBlockTheTopic(t *testing.T) {
 func TestIntegrationShutdownLeavesTheGroup(t *testing.T) {
 	s := integrationStack(t)
 	group := fmt.Sprintf("it-persist-shutdown-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
-	cl, err := newConsumerClient(s.brokers, group, kgo.NewOffset().AtEnd())
+	cl, err := kafkagroup.NewClient(s.brokers, group, Topic, kgo.NewOffset().AtEnd(), kgo.NewOffset().AtStart())
 	if err != nil {
 		t.Fatal(err)
 	}

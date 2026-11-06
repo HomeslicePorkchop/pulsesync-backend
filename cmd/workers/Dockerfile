@@ -15,4 +15,6 @@ COPY --from=build /out/workers /workers
 USER nonroot:nonroot
 # Redaction applies at every level, but production stays at info (docs/logging.md).
 ENV LOG_LEVEL=info
+# /metrics and /healthz on 9103.
+EXPOSE 9103
 ENTRYPOINT ["/workers"]

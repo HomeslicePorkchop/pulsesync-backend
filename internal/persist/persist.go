@@ -20,6 +20,7 @@ import (
 
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/health"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
 )
 
 // Topic is the Kafka topic frames are consumed from.
@@ -34,7 +35,8 @@ const (
 	commitTimeout = 5 * time.Second
 	// maxBackoff caps the wait between retries of a failed insert.
 	maxBackoff = 5 * time.Second
-	// backlogInterval is how often the consumer group's lag is measured.
+	// backlogInterval is how often the consumer group's lag is measured. Every
+	// instance reports the whole group's lag, so read it with max().
 	backlogInterval = 5 * time.Second
 )
 
@@ -72,9 +74,11 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 
 	// A new group starts from the oldest frame Kafka still has, so nothing
 	// produced before the first start is skipped.
-	kafka, err := newConsumerClient(cfg.KafkaBrokers, cfg.Group, kgo.NewOffset().AtStart())
+	// After data loss it re-reads from the oldest frame: storing is
+	// idempotent, so that costs time but never duplicates a row.
+	kafka, err := kafkagroup.NewClient(cfg.KafkaBrokers, cfg.Group, Topic, kgo.NewOffset().AtStart(), kgo.NewOffset().AtStart())
 	if err != nil {
-		return err
+		return fmt.Errorf("persist: %w", err)
 	}
 	defer kafka.Close()
 	pingCtx, cancel = context.WithTimeout(ctx, 30*time.Second)
@@ -101,7 +105,7 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	go measureBacklog(runCtx, kadm.NewClient(kafka), cfg.Group, m)
+	go kafkagroup.MeasureLag(runCtx, kadm.NewClient(kafka), cfg.Group, backlogInterval, m.backlog.Set, m.backlogErrors.Inc)
 
 	log.Info("consuming", slog.String("topic", Topic), slog.String("group", cfg.Group),
 		slog.Int("batch_size", cfg.BatchSize), slog.String("metrics_addr", cfg.MetricsAddr))
@@ -121,31 +125,6 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 		err = errors.Join(err, serr)
 	}
 	return err
-}
-
-// newConsumerClient returns a Kafka client in the consumer group, starting
-// at reset if the group has no committed offsets. Offsets are committed only
-// after a batch is stored (at-least-once), and partitions aren't reassigned
-// while a batch is in flight, so a rebalance can't commit frames that weren't
-// stored.
-func newConsumerClient(brokers []string, group string, reset kgo.Offset) (*kgo.Client, error) {
-	cl, err := kgo.NewClient(
-		kgo.SeedBrokers(brokers...),
-		kgo.ConsumerGroup(group),
-		kgo.ConsumeTopics(Topic),
-		kgo.DisableAutoCommit(),
-		kgo.BlockRebalanceOnPoll(),
-		kgo.ConsumeResetOffset(reset),
-		// After an instance crashes, its partitions wait this long before
-		// another instance takes them, and a new instance can't join (or shut
-		// down cleanly) until then. The default is 45 s; #14 tunes this for
-		// the stream workers.
-		kgo.SessionTimeout(10*time.Second),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("persist: kafka client: %w", err)
-	}
-	return cl, nil
 }
 
 // consumer polls batches of frames, stores each batch and then commits its
@@ -273,41 +252,4 @@ func (c *consumer) insertRetrying(ctx context.Context, b *batch) (inserted int64
 func (c *consumer) count(b *batch, inserted int64) {
 	c.m.inserted.Add(float64(inserted))
 	c.m.duplicates.Add(float64(int64(b.len()) - inserted))
-}
-
-// measureBacklog sets the backlog gauge to the consumer group's lag every
-// backlogInterval until ctx is cancelled. Every instance reports the whole
-// group's lag, so with several instances read it with max(), not sum(). A
-// measurement with any partition's offsets missing is counted as an error and
-// leaves the gauge as it was, rather than reporting a lag that's too low.
-func measureBacklog(ctx context.Context, adm *kadm.Client, group string, m *metrics) {
-	t := time.NewTicker(backlogInterval)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-		lagCtx, cancel := context.WithTimeout(ctx, backlogInterval)
-		lags, err := adm.Lag(lagCtx, group)
-		cancel()
-		partial := false
-		lags.Each(func(l kadm.DescribedGroupLag) {
-			for _, partitions := range l.Lag {
-				for _, p := range partitions {
-					if p.Err != nil {
-						partial = true
-					}
-				}
-			}
-		})
-		if err != nil || lags.Error() != nil || partial {
-			if ctx.Err() == nil {
-				m.backlogErrors.Inc()
-			}
-			continue
-		}
-		lags.Each(func(l kadm.DescribedGroupLag) { m.backlog.Set(float64(l.Lag.Total())) })
-	}
 }

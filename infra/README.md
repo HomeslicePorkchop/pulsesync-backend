@@ -3,7 +3,7 @@
 Local infrastructure for the PulseSync services, defined in `docker-compose.yml`.
 
 ```sh
-make up     # start everything, then build and start the services (ingest, persist)
+make up     # start everything, then build and start the services (ingest, persist, workers)
 make down   # stop and remove the containers (data volumes are kept)
 ```
 
@@ -24,6 +24,7 @@ All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash wi
 | Kafka UI (Redpanda Console) | `redpandadata/console` | 8080 | Browse topics and messages. No authentication: only use it with synthetic data (#17). |
 | Ingest | built from `cmd/ingest` | 9101 metrics | `POST /v1/telemetry` on 8081, reachable only through Kong. `/metrics` and `/healthz` on 9101; Prometheus scrapes it as job `ingest`. |
 | Persist | built from `cmd/persist` | 9102 metrics | Stores every frame from `telemetry` in TimescaleDB (consumer group `persist`). `/metrics` and `/healthz` on 9102; Prometheus scrapes it as job `persist`. |
+| Stream workers | built from `cmd/workers` | none | Keep each patient's sliding windows of vitals in Redis (consumer group `workers`). `/metrics` and `/healthz` on 9103 inside the compose network only, so the workers can be scaled; Prometheus scrapes every instance as job `workers`. |
 
 Images are pinned by tag and digest in `docker-compose.yml`.
 
@@ -69,6 +70,24 @@ histogram_quantile(0.99, sum by (le) (rate(kong_kong_latency_ms_bucket{service="
 - **Scaling:** `docker compose --profile app up -d --scale persist=N`. Instances share the 12 partitions. Remove the published metrics port first, since instances would clash on it; Prometheus discovers every instance through DNS. Each instance reports the whole group's backlog, so read it with `max(persist_backlog_records)`, not `sum()`.
 - **Compression and retention** (migration `000002`): a day-long chunk moves to TimescaleDB's columnstore (compressed, segmented by `patient_id`) one day after it ends, and raw telemetry is dropped after **30 days**.
 - **Metrics:** `persist_rows_inserted_total` (insert rate), `persist_batch_duration_seconds` (insert plus offset commit), `persist_batch_size` and `persist_backlog_records`.
+
+## Sliding windows
+
+The stream workers consume the `telemetry` topic in the `workers` consumer group and add every vital of each frame to its patient's window in Redis: one sorted set per patient and vital, `window:{<patient_id>}:<heart_rate|spo2|temperature>`. A member is `<device_id>|<seq>|<sent_at in ns>|<value>`, scored by when the frame arrived in microseconds.
+
+- **Windows follow ingest's clock, not the device's.** A reading's arrival time is the frame's `ingested_at`, capped at the worker's clock. `sent_at` may be up to 5 minutes off, so ordering by it would let one device with a wrong clock trim its patient's real readings. Each write drops readings that arrived more than `WORKERS_WINDOW` (default 60 s, at most 10 m) before it. A window holds at most 20 readings per second of its length (1,200 at 60 s), keeping the newest; a patient sending faster than that per vital gets a shorter window, counted in `workers_window_cap_trimmed_total`. Keys expire after twice the window length without a write.
+- **No frame is skipped.** Offsets are committed only after a batch is in Redis, so a crash or restart redelivers the uncommitted frames. A redelivered frame writes the same members again and changes nothing (counted in `workers_frames_duplicate_total`; the count is approximate, since a retried write also counts as duplicates). `sent_at` is part of a frame's identity, as in storage, because the simulator restarts `seq` at 1.
+- **Windows survive restarts.** They live only in Redis (append-only persistence), so a restarted or rescheduled worker carries on where another left off. If no worker writes for longer than twice the window, idle keys expire, and windows refill from the frames replayed after the outage.
+- **A new consumer group starts at the newest frame.** Windows are about live vitals, so a first start doesn't replay the topic; after that, workers resume from the group's committed offsets. If a committed offset has fallen out of the log, they resume at the oldest frame left. If the broker lost data at a point the client can't locate, they rewind one minute rather than re-reading the whole topic (persist re-reads it, since storage deduplicates).
+- **A Redis outage pauses the windows.** Failed writes are retried with backoff, up to 5 s apart, and the backlog grows meanwhile (`workers_backlog_records`, `workers_redis_errors_total`). A worker retrying a batch also holds up rebalancing, so a worker that joins or leaves during the outage waits up to a minute for its partitions. Invalid records are skipped and counted by reason (`workers_records_invalid_total`), with the same checks as persist except that `ingested_at` must be within the topic's 7-day retention.
+- **Scaling:** `docker compose --profile app up -d --scale workers=N`. Instances share the 12 partitions. Read the backlog with `max(workers_backlog_records)`.
+- **Metrics:** `workers_frames_windowed_total`, `workers_frames_duplicate_total`, `workers_records_invalid_total`, `workers_redis_errors_total`, `workers_window_cap_trimmed_total`, `workers_consume_delay_seconds` (from `ingested_at` until a worker polls the frame), `workers_batch_duration_seconds` (Redis write plus offset commit), `workers_batch_size`, `workers_backlog_records` and `workers_backlog_errors_total`.
+
+To look at a patient's heart-rate window:
+
+```sh
+docker compose -f infra/docker-compose.yml exec redis redis-cli ZRANGE 'window:{sim-pat-00001}:heart_rate' 0 -1 WITHSCORES
+```
 
 ## Simulated devices
 
