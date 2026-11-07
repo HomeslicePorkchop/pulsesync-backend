@@ -198,14 +198,40 @@ func (w *Windows) Add(ctx context.Context, frames []*pulsesyncv1.TelemetryFrame,
 // it shorter, plus a late frame's reading until a newer write trims it, so
 // bound the read by time rather than taking the whole window.
 func (w *Windows) Read(ctx context.Context, patientID string, m Metric, from, to time.Time) ([]Sample, error) {
-	zs, err := w.rdb.ZRevRangeByScoreWithScores(ctx, key(patientID, m), &redis.ZRangeBy{
-		Min:   formatScore(from),
-		Max:   formatScore(to),
-		Count: w.maxReadings,
-	}).Result()
+	r, err := w.readMany(ctx, []windowQuery{{patientID, m, from, to}})
 	if err != nil {
+		return nil, err
+	}
+	return r[0], nil
+}
+
+// readMany runs several reads like Read in one pipeline.
+func (w *Windows) readMany(ctx context.Context, queries []windowQuery) ([][]Sample, error) {
+	pipe := w.rdb.Pipeline()
+	cmds := make([]*redis.ZSliceCmd, len(queries))
+	for i, q := range queries {
+		cmds[i] = pipe.ZRevRangeByScoreWithScores(ctx, key(q.PatientID, q.Metric), &redis.ZRangeBy{
+			Min:   formatScore(q.From),
+			Max:   formatScore(q.To),
+			Count: w.maxReadings,
+		})
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
 		return nil, fmt.Errorf("window: %w", err)
 	}
+	results := make([][]Sample, len(queries))
+	for i, cmd := range cmds {
+		samples, err := samplesOf(cmd.Val())
+		if err != nil {
+			return nil, err
+		}
+		results[i] = samples
+	}
+	return results, nil
+}
+
+// samplesOf parses readings returned newest first, oldest first.
+func samplesOf(zs []redis.Z) ([]Sample, error) {
 	samples := make([]Sample, 0, len(zs))
 	for _, z := range slices.Backward(zs) {
 		s, ok := z.Member.(string)
@@ -220,4 +246,91 @@ func (w *Windows) Read(ctx context.Context, patientID string, m Metric, from, to
 		samples = append(samples, sample)
 	}
 	return samples, nil
+}
+
+// claimScript decides one claim atomically. The condition key holds
+// "<pending|sent>:<alert_id>:<claimed at, ms>". A claim is granted, and the
+// key set to "pending:<its alert_id>:<now>", if no condition is open, if the
+// open condition's alert is still unpublished after takeOver ms (its worker
+// died or shut down before Kafka acknowledged it), or if its alert was
+// claimed more than renotify ms ago (the condition is still going on, so it
+// alerts again). It's also granted, leaving the key as it is, if the key
+// holds the claim's own alert ID: the triggering frame redelivered, whose
+// alert must be published again in case the first attempt never was. Every
+// claim refreshes the key's TTL to clearAfter ms, so a condition stays open
+// while breaches keep arriving.
+//
+// Ages are measured on Redis's clock, not the workers', since a patient's
+// devices can land on different workers and their clocks can disagree by
+// more than takeOver. A claim time in the future (Redis's clock stepped
+// back) counts as expired, so a condition can't stay silent.
+//
+// KEYS[1] = condition key; ARGV = alert ID, clearAfter ms, takeOver ms,
+// renotify ms.
+var claimScript = redis.NewScript(`
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local cur = redis.call('GET', KEYS[1])
+local function grant()
+  redis.call('SET', KEYS[1], 'pending:' .. ARGV[1] .. ':' .. now, 'PX', ARGV[2])
+  return 1
+end
+if not cur then return grant() end
+local state, id, at = string.match(cur, '^(%a+):(%x+):(%d+)$')
+if not state then return grant() end
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
+if id == ARGV[1] then return 1 end
+local age = now - tonumber(at)
+if age < 0 or (state == 'pending' and age > tonumber(ARGV[3])) or (state == 'sent' and age > tonumber(ARGV[4])) then
+  return grant()
+end
+return 0
+`)
+
+// sentScript marks a claimed alert as published, if the condition still holds
+// that claim. KEYS[1] = condition key; ARGV[1] = alert ID.
+var sentScript = redis.NewScript(`
+local cur = redis.call('GET', KEYS[1])
+if not cur then return 0 end
+local id, at = string.match(cur, '^pending:(%x+):(%d+)$')
+if id ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], 'sent:' .. id .. ':' .. at, 'KEEPTTL')
+return 1
+`)
+
+// claimConditions applies claims in order, in one pipeline (see claimScript),
+// and reports which were granted. A later breach of
+// the same condition in the batch is suppressed by an earlier one.
+func (w *Windows) claimConditions(ctx context.Context, claims []claim, p claimPolicy) ([]bool, error) {
+	pipe := w.rdb.Pipeline()
+	cmds := make([]*redis.Cmd, len(claims))
+	for i, c := range claims {
+		cmds[i] = claimScript.Eval(ctx, pipe, []string{c.key}, c.alertID,
+			p.clearAfter.Milliseconds(), p.takeOver.Milliseconds(), p.renotify.Milliseconds())
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, fmt.Errorf("alert condition: %w", err)
+	}
+	send := make([]bool, len(claims))
+	for i, cmd := range cmds {
+		n, err := cmd.Int()
+		if err != nil {
+			return nil, fmt.Errorf("alert condition: %w", err)
+		}
+		send[i] = n == 1
+	}
+	return send, nil
+}
+
+// markSent records that the claims' alerts were published, so later breaches
+// don't take their conditions over.
+func (w *Windows) markSent(ctx context.Context, claims []claim) error {
+	pipe := w.rdb.Pipeline()
+	for _, c := range claims {
+		sentScript.Eval(ctx, pipe, []string{c.key}, c.alertID)
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return fmt.Errorf("alert condition: %w", err)
+	}
+	return nil
 }

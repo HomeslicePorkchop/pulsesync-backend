@@ -1,0 +1,471 @@
+package workers
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
+)
+
+// minCoverage is how much of its window a windowed rule needs readings for:
+// the oldest reading must be at least this fraction of the window before the
+// frame being evaluated. Otherwise a patient who has just connected, or whose
+// device has been silent, would be judged on one or two readings.
+const minCoverage = 0.8
+
+// Rule is one alert threshold: alert when a vital (instant rules) or its
+// average over Window (windowed rules) goes below Min or above Max.
+type Rule struct {
+	Metric   Metric
+	Severity pulsesyncv1.Severity
+	// Min and Max are the bounds; either may be nil, but not both.
+	Min, Max *float64
+	// Window is 0 for an instant rule.
+	Window time.Duration
+}
+
+// id names the rule within a patient's rules, as the thresholds table's
+// unique key does: a patient's row replaces the default with the same id.
+func (r Rule) id() string {
+	return string(r.Metric) + ":" + strings.ToLower(strings.TrimPrefix(r.Severity.String(), "SEVERITY_")) + ":" +
+		strconv.FormatInt(int64(r.Window/time.Second), 10) + "s"
+}
+
+// breach returns the bound v crosses, if any. Bounds are exclusive: a value
+// equal to a bound doesn't alert.
+func (r Rule) breach(v float64) (float64, bool) {
+	switch {
+	case r.Min != nil && v < *r.Min:
+		return *r.Min, true
+	case r.Max != nil && v > *r.Max:
+		return *r.Max, true
+	}
+	return 0, false
+}
+
+// ruleSet holds the default rules and each overriding patient's merged rules.
+type ruleSet struct {
+	defaults []Rule
+	patients map[string][]Rule
+}
+
+// newRuleSet merges per-patient rows over the defaults: a patient's rule
+// replaces the default with the same metric, severity and window, and adds to
+// them otherwise.
+func newRuleSet(defaults []Rule, overrides map[string][]Rule) *ruleSet {
+	rs := &ruleSet{defaults: defaults, patients: make(map[string][]Rule, len(overrides))}
+	for patient, own := range overrides {
+		merged := make([]Rule, 0, len(defaults)+len(own))
+		replaced := make(map[string]bool, len(own))
+		for _, r := range own {
+			replaced[r.id()] = true
+		}
+		for _, r := range defaults {
+			if !replaced[r.id()] {
+				merged = append(merged, r)
+			}
+		}
+		rs.patients[patient] = append(merged, own...)
+	}
+	return rs
+}
+
+func (rs *ruleSet) forPatient(patientID string) []Rule {
+	if rules, ok := rs.patients[patientID]; ok {
+		return rules
+	}
+	return rs.defaults
+}
+
+func (rs *ruleSet) len() int {
+	n := len(rs.defaults)
+	for _, rules := range rs.patients {
+		n += len(rules)
+	}
+	return n
+}
+
+// thresholds caches the rules from the thresholds table, so evaluating a
+// frame needs no database query.
+type thresholds struct {
+	load  func(context.Context) (*ruleSet, error)
+	rules atomic.Pointer[ruleSet]
+	m     *metrics
+	log   *slog.Logger
+}
+
+// newThresholds loads the rules once. The workers can't judge any frame
+// without them, so a failure here stops the service.
+func newThresholds(ctx context.Context, load func(context.Context) (*ruleSet, error), m *metrics, log *slog.Logger) (*thresholds, error) {
+	t := &thresholds{load: load, m: m, log: log}
+	if err := t.refresh(ctx); err != nil {
+		return nil, fmt.Errorf("workers: load thresholds: %w", err)
+	}
+	return t, nil
+}
+
+// run reloads the rules every interval until ctx is cancelled. A failed
+// reload keeps the previous copy, so a database outage doesn't stop alerting.
+func (t *thresholds) run(ctx context.Context, interval time.Duration) {
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			if err := t.refresh(ctx); err != nil && ctx.Err() == nil {
+				t.m.thresholdErrors.Inc()
+				t.log.Warn("thresholds refresh failed; keeping the previous copy", slog.Any("error", err))
+			}
+		}
+	}
+}
+
+func (t *thresholds) refresh(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	rs, err := t.load(ctx)
+	if err != nil {
+		return err
+	}
+	t.rules.Store(rs)
+	t.m.rules.Set(float64(rs.len()))
+	return nil
+}
+
+func (t *thresholds) forPatient(patientID string) []Rule {
+	return t.rules.Load().forPatient(patientID)
+}
+
+// metricNames maps the thresholds table's metric column to window metrics.
+var metricNames = map[string]Metric{"HEART_RATE": HeartRate, "SPO2": SpO2, "TEMPERATURE": Temperature}
+
+// thresholdRow is one row of the thresholds table.
+type thresholdRow struct {
+	patientID        *string
+	metric, severity string
+	min, max         *float64
+	windowSeconds    int32
+}
+
+// loadRules reads the thresholds table into rules (see buildRules).
+func loadRules(pool *pgxpool.Pool, maxWindow time.Duration, log *slog.Logger) func(context.Context) (*ruleSet, error) {
+	return func(ctx context.Context) (*ruleSet, error) {
+		rows, err := pool.Query(ctx, `SELECT patient_id, metric, severity, min_value, max_value, window_seconds FROM thresholds`)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var table []thresholdRow
+		for rows.Next() {
+			var r thresholdRow
+			if err := rows.Scan(&r.patientID, &r.metric, &r.severity, &r.min, &r.max, &r.windowSeconds); err != nil {
+				return nil, err
+			}
+			table = append(table, r)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return buildRules(table, maxWindow, log)
+	}
+}
+
+// buildRules turns threshold rows into rules. A row that can't be evaluated
+// is skipped and logged on every load until it's fixed: an unknown metric or
+// severity, or a windowed rule longer than the windows the workers keep
+// (maxWindow). A skipped patient row leaves the default it would replace in
+// force. Every vital must keep a default CRITICAL rule, or the load fails:
+// an empty or broken table would otherwise mean no alerts at all, silently.
+func buildRules(table []thresholdRow, maxWindow time.Duration, log *slog.Logger) (*ruleSet, error) {
+	var defaults []Rule
+	overrides := map[string][]Rule{}
+	for _, row := range table {
+		metric, okMetric := metricNames[row.metric]
+		severity, okSeverity := pulsesyncv1.Severity_value["SEVERITY_"+row.severity]
+		r := Rule{
+			Metric: metric, Severity: pulsesyncv1.Severity(severity),
+			Min: row.min, Max: row.max,
+			Window: time.Duration(row.windowSeconds) * time.Second,
+		}
+		attrs := []any{slog.String("metric", row.metric), slog.String("severity", row.severity), slog.Int("window_seconds", int(row.windowSeconds))}
+		if row.patientID != nil {
+			attrs = append(attrs, slog.String("patient_id", *row.patientID), slog.String("instead", "the default applies"))
+		}
+		switch {
+		case !okMetric || !okSeverity || r.Severity == pulsesyncv1.Severity_SEVERITY_UNSPECIFIED || (r.Min == nil && r.Max == nil):
+			log.Error("threshold skipped: unknown metric or severity, or no bounds", attrs...)
+			continue
+		case r.Window > maxWindow:
+			log.Error("threshold skipped: its window is longer than WORKERS_WINDOW", append(attrs, slog.Duration("max_window", maxWindow))...)
+			continue
+		}
+		if row.patientID == nil {
+			defaults = append(defaults, r)
+		} else {
+			overrides[*row.patientID] = append(overrides[*row.patientID], r)
+		}
+	}
+	for name, m := range metricNames {
+		if !slices.ContainsFunc(defaults, func(r Rule) bool {
+			return r.Metric == m && r.Severity == pulsesyncv1.Severity_SEVERITY_CRITICAL
+		}) {
+			return nil, fmt.Errorf("thresholds: no default CRITICAL rule for %s (is migration 000003 applied?)", name)
+		}
+	}
+	return newRuleSet(defaults, overrides), nil
+}
+
+// breach is a rule a frame broke.
+type breach struct {
+	frame     *pulsesyncv1.TelemetryFrame
+	rule      Rule
+	value     float64 // the reading, or the window's average
+	threshold float64
+}
+
+// alertIDs derives alert IDs from the patient, the rule and the frame that
+// triggered the alert, with HMAC-SHA256 under a key the workers share.
+// Evaluating the same frame again (a redelivery) gives the same ID, so the
+// alert service (#10) can drop the repeat; the key keeps an ID, which is
+// logged, from being brute-forced back to the patient and device IDs.
+type alertIDs struct{ key []byte }
+
+// newAlertIDs keys alert IDs with a key derived from LOG_HASH_KEY, which
+// every worker shares, so they never share a key with the logger's hashes.
+// Rotating LOG_HASH_KEY changes the ID a redelivered frame gets. If it's
+// unset (the logger then warns and uses a random key), each worker uses a
+// random key too, so a frame redelivered to another worker gets a different
+// ID and its alert may reach caregivers twice.
+func newAlertIDs(key config.Secret) alertIDs {
+	if len(key) == 0 {
+		key = make([]byte, 32)
+		_, _ = rand.Read(key)
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("pulsesync/alert-id/v1"))
+	return alertIDs{key: mac.Sum(nil)}
+}
+
+func (k alertIDs) of(b breach) string {
+	f := b.frame
+	mac := hmac.New(sha256.New, k.key)
+	mac.Write([]byte("alert|" + f.GetPatientId() + "|" + b.rule.id() + "|" + f.GetDeviceId() + "|" +
+		strconv.FormatUint(uint64(f.GetSeq()), 10) + "|" + strconv.FormatInt(f.GetSentAt().AsTime().UnixNano(), 10)))
+	return hex.EncodeToString(mac.Sum(nil)[:16])
+}
+
+// conditionKey is the Redis key that marks a patient's open condition for a
+// rule (see Windows.claimConditions).
+func conditionKey(patientID string, r Rule) string {
+	return "alert:{" + patientID + "}:" + r.id()
+}
+
+// windowQuery asks for a patient's readings of a metric arriving from From to
+// To, inclusive.
+type windowQuery struct {
+	PatientID string
+	Metric    Metric
+	From, To  time.Time
+}
+
+// claim asks to publish an alert for a breach of the condition at key.
+type claim struct {
+	key, alertID string
+}
+
+// claimPolicy says when a claim on an open condition is granted anyway.
+type claimPolicy struct {
+	// clearAfter is how long a condition stays open without a breaching
+	// frame; until then repeat breaches are suppressed.
+	clearAfter time.Duration
+	// takeOver is how long an alert may stay claimed but unpublished before
+	// a later breach replaces it: its worker died or shut down before Kafka
+	// acknowledged it.
+	takeOver time.Duration
+	// renotify is how long after an alert a still-open condition alerts again.
+	renotify time.Duration
+}
+
+// outgoing is an alert to publish and the claim it holds.
+type outgoing struct {
+	alert *pulsesyncv1.Alert
+	claim claim
+}
+
+// rules evaluates frames against each patient's thresholds and returns the
+// alerts to publish.
+type rules struct {
+	thresholds interface{ forPatient(string) []Rule }
+	read       func(context.Context, []windowQuery) ([][]Sample, error)
+	claim      func(context.Context, []claim, claimPolicy) ([]bool, error)
+	ids        alertIDs
+	policy     claimPolicy
+	// maxAge is the oldest a frame's arrival may be, when it's evaluated, to
+	// raise an alert.
+	maxAge time.Duration
+	now    func() time.Time
+	m      *metrics
+}
+
+// evaluate checks every frame against its patient's rules; consumedAt is the
+// worker's clock when the batch was polled (consumed_at), and frames' arrival
+// times are capped at it as Windows.Add capped them. Every frame is
+// evaluated, not only new ones: a frame whose window write looked like a
+// redelivery may never have been evaluated. Frames that arrived more than
+// maxAge before evaluation (a backlog, or a batch held up by retries) raise
+// no alerts. Breaches of an open condition are suppressed (see
+// Windows.claimConditions). It's safe to repeat after an error.
+func (e *rules) evaluate(ctx context.Context, frames []*pulsesyncv1.TelemetryFrame, consumedAt time.Time) ([]outgoing, error) {
+	now := e.now()
+	var breaches []breach
+	var queries []windowQuery
+	type pending struct {
+		frame *pulsesyncv1.TelemetryFrame
+		rule  Rule
+		at    time.Time
+		query int
+	}
+	var windowed []pending
+	late := 0
+	for _, f := range frames {
+		at := arrival(f, consumedAt)
+		if now.Sub(at) > e.maxAge {
+			late++
+			continue
+		}
+		rules := e.thresholds.forPatient(f.GetPatientId())
+		for _, r := range readings(f) {
+			longest := time.Duration(0)
+			for _, rule := range rules {
+				if rule.Metric != r.metric {
+					continue
+				}
+				if rule.Window == 0 {
+					if threshold, ok := rule.breach(r.value); ok {
+						breaches = append(breaches, breach{f, rule, r.value, threshold})
+					}
+					continue
+				}
+				windowed = append(windowed, pending{f, rule, at, len(queries)})
+				longest = max(longest, rule.Window)
+			}
+			if longest > 0 {
+				queries = append(queries, windowQuery{f.GetPatientId(), r.metric, at.Add(-longest), at})
+			}
+		}
+	}
+	if len(queries) > 0 {
+		results, err := e.read(ctx, queries)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range windowed {
+			if avg, ok := average(results[p.query], p.at, p.rule.Window); ok {
+				if threshold, ok := p.rule.breach(avg); ok {
+					breaches = append(breaches, breach{p.frame, p.rule, avg, threshold})
+				}
+			}
+		}
+	}
+	if len(breaches) == 0 {
+		e.m.late.Add(float64(late))
+		return nil, nil
+	}
+
+	// A frame delivered twice in one batch breaches twice with the same
+	// claim; claim it once.
+	claims := make([]claim, 0, len(breaches))
+	unique := breaches[:0]
+	seen := make(map[claim]bool, len(breaches))
+	for _, b := range breaches {
+		c := claim{conditionKey(b.frame.GetPatientId(), b.rule), e.ids.of(b)}
+		if seen[c] {
+			continue
+		}
+		seen[c] = true
+		claims = append(claims, c)
+		unique = append(unique, b)
+	}
+	send, err := e.claim(ctx, claims, e.policy)
+	if err != nil {
+		return nil, err
+	}
+	e.m.late.Add(float64(late))
+	detectedAt := timestamppb.New(now)
+	var out []outgoing
+	for i, b := range unique {
+		if !send[i] {
+			e.m.suppressed.Inc()
+			continue
+		}
+		out = append(out, outgoing{newAlert(b, claims[i].alertID, timestamppb.New(consumedAt), detectedAt), claims[i]})
+	}
+	return out, nil
+}
+
+// average returns the mean of the readings that arrived in the window ending
+// at at, if they cover at least minCoverage of it.
+func average(samples []Sample, at time.Time, window time.Duration) (float64, bool) {
+	from := at.Add(-window)
+	var sum float64
+	n := 0
+	var oldest time.Time
+	for _, s := range samples {
+		if s.At.Before(from) || s.At.After(at) {
+			continue
+		}
+		if n == 0 || s.At.Before(oldest) {
+			oldest = s.At
+		}
+		sum += s.Value
+		n++
+	}
+	if n == 0 || at.Sub(oldest) < time.Duration(minCoverage*float64(window)) {
+		return 0, false
+	}
+	return sum / float64(n), true
+}
+
+var metricEnums = map[Metric]pulsesyncv1.Metric{
+	HeartRate:   pulsesyncv1.Metric_METRIC_HEART_RATE,
+	SpO2:        pulsesyncv1.Metric_METRIC_SPO2,
+	Temperature: pulsesyncv1.Metric_METRIC_TEMPERATURE,
+}
+
+func newAlert(b breach, id string, consumedAt, detectedAt *timestamppb.Timestamp) *pulsesyncv1.Alert {
+	a := &pulsesyncv1.Alert{
+		AlertId:   id,
+		PatientId: b.frame.GetPatientId(),
+		Metric:    metricEnums[b.rule.Metric],
+		Value:     b.value,
+		Threshold: b.threshold,
+		Severity:  b.rule.Severity,
+		Hops: &pulsesyncv1.HopTimestamps{
+			SentAt:     b.frame.GetSentAt(),
+			IngestedAt: b.frame.GetIngestedAt(),
+			ConsumedAt: consumedAt,
+			DetectedAt: detectedAt,
+		},
+	}
+	if b.rule.Window > 0 {
+		a.Window = durationpb.New(b.rule.Window)
+	}
+	return a
+}

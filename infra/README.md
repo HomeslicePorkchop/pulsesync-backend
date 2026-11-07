@@ -24,7 +24,7 @@ All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash wi
 | Kafka UI (Redpanda Console) | `redpandadata/console` | 8080 | Browse topics and messages. No authentication: only use it with synthetic data (#17). |
 | Ingest | built from `cmd/ingest` | 9101 metrics | `POST /v1/telemetry` on 8081, reachable only through Kong. `/metrics` and `/healthz` on 9101; Prometheus scrapes it as job `ingest`. |
 | Persist | built from `cmd/persist` | 9102 metrics | Stores every frame from `telemetry` in TimescaleDB (consumer group `persist`). `/metrics` and `/healthz` on 9102; Prometheus scrapes it as job `persist`. |
-| Stream workers | built from `cmd/workers` | none | Keep each patient's sliding windows of vitals in Redis (consumer group `workers`). `/metrics` and `/healthz` on 9103 inside the compose network only, so the workers can be scaled; Prometheus scrapes every instance as job `workers`. |
+| Stream workers | built from `cmd/workers` | none | Keep each patient's sliding windows of vitals in Redis and publish threshold alerts to `alerts` (consumer group `workers`). `/metrics` and `/healthz` on 9103 inside the compose network only, so the workers can be scaled; Prometheus scrapes every instance as job `workers`. |
 
 Images are pinned by tag and digest in `docker-compose.yml`.
 
@@ -88,6 +88,40 @@ To look at a patient's heart-rate window:
 ```sh
 docker compose -f infra/docker-compose.yml exec redis redis-cli ZRANGE 'window:{sim-pat-00001}:heart_rate' 0 -1 WITHSCORES
 ```
+
+## Alert rules
+
+After writing a batch to the windows, the workers evaluate every frame against its patient's thresholds and publish a `pulsesync.v1.Alert` to the `alerts` topic, keyed by `patient_id`, for each new condition. Offsets are committed only after the alerts are acknowledged by Kafka.
+
+- **Thresholds** come from the `thresholds` table, reloaded every `WORKERS_THRESHOLDS_REFRESH` (30 s). A failed reload keeps the previous rules. Every vital must have a default CRITICAL rule, or the workers won't start (and a reload is rejected); rows that can't be evaluated (an unknown metric or severity, or a window longer than `WORKERS_WINDOW`) are skipped and logged as errors. Rows with `patient_id` NULL are the defaults; a patient's row with the same metric, severity and `window_seconds` replaces the default for that patient. Migration `000003` seeds:
+
+  | Metric | Severity | Rule | Alert below | Alert above |
+  | --- | --- | --- | --- | --- |
+  | SpO2 | CRITICAL | instant | 90 % | |
+  | SpO2 | WARNING | 30 s average | 94 % | |
+  | Heart rate | CRITICAL | instant | 40 bpm | 150 bpm |
+  | Heart rate | WARNING | 30 s average | 50 bpm | 120 bpm |
+  | Temperature | CRITICAL | instant | 35 °C | 39.5 °C |
+  | Temperature | WARNING | 60 s average | 36 °C | 38 °C |
+
+- **Instant rules** check each reading; **windowed rules** check the average of the readings that arrived in the window ending at the frame, once those readings span at least 80% of it. A windowed rule longer than `WORKERS_WINDOW` can't be evaluated and is skipped with a warning. Bounds are exclusive: a reading equal to a bound doesn't alert.
+- **One alert per condition, never none.** The first breach opens the condition: Redis key `alert:{<patient_id>}:<metric>:<severity>:<window>` holds its alert ID, marked `pending` until Kafka acknowledges the alert and `sent` after. Later breaches are suppressed (`workers_alerts_suppressed_total`) and keep the condition open; it closes `WORKERS_ALERT_CLEAR_AFTER` (60 s) after the last breaching frame.
+  - **A lasting condition alerts again** every `WORKERS_ALERT_RENOTIFY` (5 min), with a new alert ID, so a stuck or worsening condition is never silent for long.
+  - **A lost alert is replaced.** If a worker dies or shuts down before Kafka acknowledges an alert, the condition stays `pending`; the next breach more than 15 s later (on Redis's clock, which every worker shares) takes it over and publishes its own alert.
+  - **A redelivered trigger repeats its alert.** The alert ID is an HMAC (keyed with a key derived from `LOG_HASH_KEY`) of the patient, rule and triggering frame, so if that frame is delivered again (a restart before the commit), the same alert is published again with the same ID, and the alert service (#10) drops the repeat. Without `LOG_HASH_KEY`, each worker uses a random key and a redelivery to another worker may reach caregivers twice; rotating it has the same effect for frames redelivered across the change.
+  - **One case still loses an alert.** If the breach is transient (a single critical reading, with no later breach to take the condition over), its worker crashes after claiming the condition but before Kafka acknowledges the alert, and the batch is redelivered more than `WORKERS_ALERT_MAX_AGE` (30 s) later, the trigger is too old to alert and the condition expires unpublished. A crashed worker's partitions normally move within the 10 s session timeout, well inside that.
+- **No alerts from a backlog.** A frame that arrived more than `WORKERS_ALERT_MAX_AGE` (30 s) before a worker evaluates it (after an outage, or while a batch's steps were retrying) still updates the windows but raises no alert (`workers_frames_late_total`).
+- **Alerts carry** the reading (or the window's average), the threshold crossed, the severity, the window for windowed rules, and the frame's `sent_at`, `ingested_at`, `consumed_at` and `detected_at`.
+- **Metrics:** `workers_alerts_total{metric,severity}`, `workers_detect_delay_seconds` (from `ingested_at` to `detected_at`), `workers_alert_produce_errors_total`, `workers_rules` and `workers_thresholds_refresh_errors_total`.
+
+To watch the alerts topic:
+
+```sh
+docker compose -f infra/docker-compose.yml exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic alerts
+```
+
+(Values are Protobuf-encoded; the Kafka UI shows them too.)
+
 
 ## Simulated devices
 

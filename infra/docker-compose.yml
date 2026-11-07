@@ -187,8 +187,9 @@ services:
     stop_grace_period: 30s
     restart: on-failure
 
-  # Stream workers (#6): keep each patient's sliding window of vitals in
-  # Redis, in their own consumer group. Scale with
+  # Stream workers (#6, #7): keep each patient's sliding window of vitals in
+  # Redis and evaluate the alert thresholds, publishing to the alerts topic,
+  # in their own consumer group. Scale with
   # `docker compose --profile app up -d --scale workers=N`; instances share
   # the 12 partitions. No port is published, so scaled instances don't clash;
   # Prometheus finds every instance through DNS.
@@ -203,6 +204,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      timescaledb:
+        condition: service_healthy
     environment:
       LOG_LEVEL: ${WORKERS_LOG_LEVEL:-info}
       # Must match ingest's, or the workers drop frames ingest accepted.
@@ -212,14 +215,20 @@ services:
       KAFKA_BROKERS: kafka:9092
       REDIS_ADDR: redis:6379
       REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+      # Thresholds are read from here (#7).
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
+      WORKERS_ALERT_MAX_AGE: ${WORKERS_ALERT_MAX_AGE:-30s}
+      WORKERS_ALERT_CLEAR_AFTER: ${WORKERS_ALERT_CLEAR_AFTER:-60s}
+      WORKERS_ALERT_RENOTIFY: ${WORKERS_ALERT_RENOTIFY:-5m}
     healthcheck:
       test: ["CMD", "/workers", "healthcheck"]
       interval: 5s
       timeout: 5s
       retries: 12
-    # On shutdown a window write (5 s), an offset commit (5 s) and the metrics
+    # On shutdown a window write, rule evaluation and alert publish (5 s
+    # each), marking alerts sent (2 s), an offset commit (5 s) and the metrics
     # server (5 s) may still finish, leaving time to leave the group.
-    stop_grace_period: 20s
+    stop_grace_period: 35s
     restart: on-failure
 
   kong:

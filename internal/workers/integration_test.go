@@ -96,7 +96,11 @@ func (s stack) testPatient(t *testing.T) string {
 	t.Helper()
 	patient := fmt.Sprintf("it-workers-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
 	t.Cleanup(func() {
-		_ = s.rdb.Del(context.Background(), key(patient, HeartRate), key(patient, SpO2), key(patient, Temperature)).Err()
+		ctx := context.Background()
+		_ = s.rdb.Del(ctx, key(patient, HeartRate), key(patient, SpO2), key(patient, Temperature)).Err()
+		if keys, err := s.rdb.Keys(ctx, "alert:{"+patient+"}:*").Result(); err == nil && len(keys) > 0 {
+			_ = s.rdb.Del(ctx, keys...).Err()
+		}
 	})
 	return patient
 }
@@ -344,7 +348,7 @@ func TestIntegrationCommitsOnlyWrittenBatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c := &consumer{kafka: cl, add: add, batchSize: 100, maxSkew: 5 * time.Minute,
+		c := &consumer{kafka: cl, add: add, batchSize: 100, maxSkew: 5 * time.Minute, stepTimeout: stepTimeout,
 			now: time.Now, m: newMetrics(), log: slog.New(slog.DiscardHandler)}
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
@@ -379,6 +383,156 @@ func TestIntegrationCommitsOnlyWrittenBatches(t *testing.T) {
 	}
 }
 
+// TestIntegrationClaimConditions runs claimScript and sentScript against
+// Redis, whose clock they use, with the policy's times scaled down.
+func TestIntegrationClaimConditions(t *testing.T) {
+	s := integrationStack(t)
+	patient := s.testPatient(t)
+	w := NewWindows(s.rdb, time.Minute)
+	k := conditionKey(patient, spo2Critical)
+	p := claimPolicy{clearAfter: time.Minute, takeOver: 500 * time.Millisecond, renotify: 1500 * time.Millisecond}
+	try := func(ids ...string) []bool {
+		t.Helper()
+		claims := make([]claim, len(ids))
+		for i, id := range ids {
+			claims[i] = claim{k, id}
+		}
+		got, err := w.claimConditions(t.Context(), claims, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	sent := func(id string) {
+		t.Helper()
+		if err := w.markSent(t.Context(), []claim{{k, id}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := func() string { return strings.SplitN(s.rdb.Get(t.Context(), k).Val(), ":", 2)[0] }
+
+	// The first breach opens the condition; a second in the same batch, and
+	// another while the first is still unpublished, are suppressed.
+	if got := try("aa", "bb"); !got[0] || got[1] {
+		t.Fatalf("claims = %v, want the first granted and the second suppressed", got)
+	}
+	if got := try("cc"); got[0] {
+		t.Error("a breach was granted within the takeover time of an unpublished claim")
+	}
+	// The triggering frame redelivered: granted again, to republish.
+	if got := try("aa"); !got[0] {
+		t.Error("the redelivered trigger wasn't granted")
+	}
+	// Its worker died before publishing: past the takeover time, a later
+	// breach takes over.
+	time.Sleep(600 * time.Millisecond)
+	if got := try("dd"); !got[0] {
+		t.Fatal("a breach couldn't take over a claim left unpublished past the takeover time")
+	}
+	sent("aa") // the old claim's late success doesn't mark the new one sent
+	if state() != "pending" {
+		t.Error("markSent for a replaced claim changed the condition")
+	}
+	sent("dd")
+	if state() != "sent" {
+		t.Errorf("state = %q after markSent, want sent", state())
+	}
+	// Published: later breaches are suppressed, even past the takeover time...
+	time.Sleep(600 * time.Millisecond)
+	if got := try("ee"); got[0] {
+		t.Error("a breach was granted after the condition's alert was published")
+	}
+	// ...until the renotify time, when the ongoing condition alerts again.
+	time.Sleep(time.Second)
+	if got := try("ff"); !got[0] {
+		t.Error("an ongoing condition didn't alert again after the renotify time")
+	}
+	if ttl := s.rdb.PTTL(t.Context(), k).Val(); ttl <= 50*time.Second || ttl > time.Minute {
+		t.Errorf("condition TTL = %v, want refreshed to the 60 s clear time", ttl)
+	}
+	// A claim time ahead of Redis's clock (it stepped back) counts as expired.
+	s.rdb.Set(t.Context(), k, fmt.Sprintf("sent:ab:%d", time.Now().Add(time.Hour).UnixMilli()), time.Minute)
+	if got := try("ac"); !got[0] {
+		t.Error("a claim from the future kept the condition silent")
+	}
+}
+
+// TestIntegrationCriticalFrameRaisesOneAlert is #7's acceptance test: a
+// critical frame produced to the telemetry topic yields exactly one alert on
+// the alerts topic from the workers container, with a second breaching frame
+// suppressed. Delivering the trigger again republishes the same alert, once.
+func TestIntegrationCriticalFrameRaisesOneAlert(t *testing.T) {
+	s := integrationStack(t)
+	patient := s.testPatient(t)
+	adm := kadm.NewClient(s.kafka)
+	ends, err := adm.ListEndOffsets(t.Context(), AlertsTopic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := map[string]map[int32]kgo.Offset{AlertsTopic: {}}
+	ends.Each(func(o kadm.ListedOffset) { from[AlertsTopic][o.Partition] = kgo.NewOffset().At(o.Offset) })
+	cl, err := kgo.NewClient(kgo.SeedBrokers(s.brokers...), kgo.ConsumePartitions(from))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cl.Close)
+	var alerts []*pulsesyncv1.Alert
+	collect := func(d time.Duration) {
+		t.Helper()
+		deadline := time.Now().Add(d)
+		for time.Now().Before(deadline) {
+			ctx, cancel := context.WithDeadline(t.Context(), deadline)
+			fetches := cl.PollFetches(ctx)
+			cancel()
+			fetches.EachRecord(func(r *kgo.Record) {
+				var a pulsesyncv1.Alert
+				if err := proto.Unmarshal(r.Value, &a); err != nil {
+					t.Fatal(err)
+				}
+				if a.GetPatientId() == patient {
+					alerts = append(alerts, &a)
+				}
+			})
+		}
+	}
+
+	critical := func(seq uint32) []byte {
+		f := liveFrame(patient, seq, 70)
+		f.Spo2Percent = proto.Float64(84)
+		b, err := proto.Marshal(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	first := critical(1)
+	s.produce(t, first, critical(2))
+	collect(8 * time.Second)
+	if len(alerts) != 1 {
+		t.Fatalf("%d alerts for the patient, want exactly 1", len(alerts))
+	}
+	a := alerts[0]
+	if a.GetMetric() != pulsesyncv1.Metric_METRIC_SPO2 || a.GetSeverity() != pulsesyncv1.Severity_SEVERITY_CRITICAL ||
+		a.GetValue() != 84 || a.GetThreshold() != 90 {
+		t.Errorf("alert = %v, want SpO2 critical, 84 below 90", a)
+	}
+	h := a.GetHops()
+	if h.GetSentAt() == nil || h.GetIngestedAt() == nil || h.GetConsumedAt() == nil || h.GetDetectedAt() == nil {
+		t.Errorf("hops = %v, want sent, ingested, consumed and detected times", h)
+	}
+
+	s.produce(t, first)
+	collect(5 * time.Second)
+	if len(alerts) != 2 {
+		t.Errorf("%d alerts after the trigger was delivered again, want its alert republished once", len(alerts))
+	}
+	for _, again := range alerts[1:] {
+		if again.GetAlertId() != a.GetAlertId() {
+			t.Errorf("a redelivered trigger raised a new alert %s, want only %s again", again.GetAlertId(), a.GetAlertId())
+		}
+	}
+}
+
 // TestIntegrationShutdownLeavesTheGroup runs the consumer loop against the real
 // broker with Run's client options, cancels it, and checks that it stops and
 // leaves its group promptly.
@@ -392,7 +546,7 @@ func TestIntegrationShutdownLeavesTheGroup(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = kadm.NewClient(s.kafka).DeleteGroup(context.Background(), group)
 	})
-	c := &consumer{kafka: cl, add: NewWindows(s.rdb, time.Minute).Add, batchSize: 100, maxSkew: 5 * time.Minute,
+	c := &consumer{kafka: cl, add: NewWindows(s.rdb, time.Minute).Add, batchSize: 100, maxSkew: 5 * time.Minute, stepTimeout: stepTimeout,
 		now: time.Now, m: newMetrics(), log: slog.New(slog.DiscardHandler)}
 
 	ctx, cancel := context.WithCancel(t.Context())
