@@ -35,6 +35,24 @@ type Config struct {
 	// (WORKERS_MAX_SKEW, at most 1h). It must match ingest's INGEST_MAX_SKEW;
 	// compose sets both from TELEMETRY_MAX_SKEW.
 	MaxSkew time.Duration
+	// DatabaseURL is the Postgres connection string the thresholds are read
+	// from (DATABASE_URL). It carries a password, so it never prints.
+	DatabaseURL config.Secret
+	// ThresholdsRefresh is how often the thresholds table is reloaded
+	// (WORKERS_THRESHOLDS_REFRESH, 1s to 10m).
+	ThresholdsRefresh time.Duration
+	// AlertMaxAge is the oldest a frame may be (since ingest accepted it) to
+	// raise an alert (WORKERS_ALERT_MAX_AGE, 1s to 1h). Older frames, from a
+	// backlog, are windowed but not alerted on.
+	AlertMaxAge time.Duration
+	// AlertClearAfter is how long a condition stays open without a breaching
+	// frame; until then repeat breaches are suppressed
+	// (WORKERS_ALERT_CLEAR_AFTER, 1s to 1h).
+	AlertClearAfter time.Duration
+	// AlertRenotify is how often a condition that stays open alerts again
+	// (WORKERS_ALERT_RENOTIFY, 1s to 24h), so a lasting or worsening
+	// condition is never silent for long.
+	AlertRenotify time.Duration
 }
 
 // LoadConfig reads the workers' settings.
@@ -45,9 +63,13 @@ func LoadConfig() (Config, error) {
 		Group:         env("WORKERS_GROUP", "workers"),
 		RedisAddr:     env("REDIS_ADDR", "redis:6379"),
 		RedisPassword: config.Secret(os.Getenv("REDIS_PASSWORD")),
+		DatabaseURL:   config.Secret(os.Getenv("DATABASE_URL")),
 	}
 	if len(cfg.RedisPassword) == 0 {
 		return Config{}, errors.New("workers: REDIS_PASSWORD is required")
+	}
+	if len(cfg.DatabaseURL) == 0 {
+		return Config{}, errors.New("workers: DATABASE_URL is required")
 	}
 	v := env("WORKERS_BATCH_SIZE", "1000")
 	n, err := strconv.Atoi(v)
@@ -61,9 +83,21 @@ func LoadConfig() (Config, error) {
 	if cfg.Window, err = time.ParseDuration(v); err != nil || cfg.Window < time.Second || cfg.Window > 10*time.Minute {
 		return Config{}, fmt.Errorf("workers: WORKERS_WINDOW must be a duration from 1s to 10m such as 60s, got %q", v)
 	}
-	v = env("WORKERS_MAX_SKEW", "5m")
-	if cfg.MaxSkew, err = time.ParseDuration(v); err != nil || cfg.MaxSkew < time.Second || cfg.MaxSkew > time.Hour {
-		return Config{}, fmt.Errorf("workers: WORKERS_MAX_SKEW must be a duration from 1s to 1h such as 5m, got %q", v)
+	for _, d := range []struct {
+		dst      *time.Duration
+		key, def string
+		max      time.Duration
+	}{
+		{&cfg.MaxSkew, "WORKERS_MAX_SKEW", "5m", time.Hour},
+		{&cfg.ThresholdsRefresh, "WORKERS_THRESHOLDS_REFRESH", "30s", 10 * time.Minute},
+		{&cfg.AlertMaxAge, "WORKERS_ALERT_MAX_AGE", "30s", time.Hour},
+		{&cfg.AlertClearAfter, "WORKERS_ALERT_CLEAR_AFTER", "60s", time.Hour},
+		{&cfg.AlertRenotify, "WORKERS_ALERT_RENOTIFY", "5m", 24 * time.Hour},
+	} {
+		v = env(d.key, d.def)
+		if *d.dst, err = time.ParseDuration(v); err != nil || *d.dst < time.Second || *d.dst > d.max {
+			return Config{}, fmt.Errorf("workers: %s must be a duration from 1s to %s such as %s, got %q", d.key, d.max, d.def, v)
+		}
 	}
 	return cfg, nil
 }

@@ -19,6 +19,14 @@ type metrics struct {
 	batchSize     prometheus.Histogram
 	backlog       prometheus.Gauge
 	backlogErrors prometheus.Counter
+
+	alerts          *prometheus.CounterVec
+	suppressed      prometheus.Counter
+	late            prometheus.Counter
+	produceErrors   prometheus.Counter
+	detectDelay     prometheus.Histogram
+	rules           prometheus.Gauge
+	thresholdErrors prometheus.Counter
 }
 
 func newMetrics() *metrics {
@@ -67,9 +75,39 @@ func newMetrics() *metrics {
 			Name: "workers_backlog_errors_total",
 			Help: "Failed backlog measurements; the gauge keeps its last value.",
 		}),
+		alerts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "workers_alerts_total",
+			Help: "Alerts published to the alerts topic, by metric and severity. A redelivered triggering frame publishes its alert again (same alert_id).",
+		}, []string{"metric", "severity"}),
+		suppressed: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "workers_alerts_suppressed_total",
+			Help: "Threshold breaches not alerted because an alert for the same ongoing condition was already sent.",
+		}),
+		late: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "workers_frames_late_total",
+			Help: "Frames that arrived longer than WORKERS_ALERT_MAX_AGE ago (a backlog): windowed, but not evaluated for alerts.",
+		}),
+		produceErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "workers_alert_produce_errors_total",
+			Help: "Failed attempts to publish a batch's alerts, retried until they succeed.",
+		}),
+		detectDelay: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "workers_detect_delay_seconds",
+			Help:    "Time from ingest accepting the triggering frame (ingested_at) to the alert being detected (detected_at).",
+			Buckets: []float64{.001, .002, .005, .01, .02, .05, .1, .2, .5, 1, 2, 5, 10, 30},
+		}),
+		rules: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "workers_rules",
+			Help: "Threshold rules loaded: the defaults plus every overriding patient's merged rules.",
+		}),
+		thresholdErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "workers_thresholds_refresh_errors_total",
+			Help: "Failed reloads of the thresholds table; the previous rules stay in use.",
+		}),
 	}
 	m.reg.MustRegister(m.windowed, m.duplicates, m.invalid, m.redisErrors, m.capTrimmed, m.consumeDelay, m.batchDuration,
 		m.batchSize, m.backlog, m.backlogErrors,
+		m.alerts, m.suppressed, m.late, m.produceErrors, m.detectDelay, m.rules, m.thresholdErrors,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }

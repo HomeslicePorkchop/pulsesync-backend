@@ -109,7 +109,7 @@ func TestReadingsSkipMissingVitals(t *testing.T) {
 }
 
 func newTestConsumer(add addFunc) *consumer {
-	return &consumer{add: add, maxSkew: testSkew, now: func() time.Time { return testTime }, m: newMetrics(), log: slog.New(slog.DiscardHandler)}
+	return &consumer{add: add, maxSkew: testSkew, stepTimeout: stepTimeout, now: func() time.Time { return testTime }, m: newMetrics(), log: slog.New(slog.DiscardHandler)}
 }
 
 func TestDecodeSkipsInvalidRecords(t *testing.T) {
@@ -149,8 +149,8 @@ func TestWriteCountsNewAndDuplicateFrames(t *testing.T) {
 	c := newTestConsumer(func(context.Context, []*pulsesyncv1.TelemetryFrame, time.Time) ([]bool, int64, error) {
 		return []bool{true, false, true}, 4, nil
 	})
-	if !c.write(t.Context(), []*pulsesyncv1.TelemetryFrame{frame(), frame(), frame()}, testTime) {
-		t.Fatal("write() = false")
+	if !c.process(t.Context(), []*pulsesyncv1.TelemetryFrame{frame(), frame(), frame()}, testTime) {
+		t.Fatal("process() = false")
 	}
 	if testutil.ToFloat64(c.m.windowed) != 2 || testutil.ToFloat64(c.m.duplicates) != 1 || testutil.ToFloat64(c.m.capTrimmed) != 4 {
 		t.Error("want 2 windowed, 1 duplicate and 4 readings trimmed by the cap")
@@ -166,8 +166,8 @@ func TestWriteRetriesUntilRedisIsBack(t *testing.T) {
 		}
 		return make([]bool, len(frames)), 0, nil
 	})
-	if !c.write(t.Context(), []*pulsesyncv1.TelemetryFrame{frame()}, testTime) || calls != 3 {
-		t.Errorf("write() after %d calls, want success on the third", calls)
+	if !c.process(t.Context(), []*pulsesyncv1.TelemetryFrame{frame()}, testTime) || calls != 3 {
+		t.Errorf("process() after %d calls, want success on the third", calls)
 	}
 	if testutil.ToFloat64(c.m.redisErrors) != 2 {
 		t.Error("want 2 retried errors counted")
@@ -180,8 +180,8 @@ func TestWriteGivesUpOnlyAtShutdown(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	time.AfterFunc(50*time.Millisecond, cancel)
-	if c.write(ctx, []*pulsesyncv1.TelemetryFrame{frame()}, testTime) {
-		t.Error("write() = true while Redis was down, want false at shutdown")
+	if c.process(ctx, []*pulsesyncv1.TelemetryFrame{frame()}, testTime) {
+		t.Error("process() = true while Redis was down, want false at shutdown")
 	}
 }
 
@@ -196,14 +196,16 @@ func TestWriteFinishesTheBatchAtShutdown(t *testing.T) {
 		}
 		return make([]bool, len(frames)), 0, nil
 	})
-	if !c.write(ctx, []*pulsesyncv1.TelemetryFrame{frame()}, testTime) {
-		t.Error("write() = false, want the in-flight write to finish")
+	if !c.process(ctx, []*pulsesyncv1.TelemetryFrame{frame()}, testTime) {
+		t.Error("process() = false, want the in-flight write to finish")
 	}
 }
 
 func TestLoadConfig(t *testing.T) {
 	t.Setenv("REDIS_PASSWORD", "secret")
-	for _, k := range []string{"WORKERS_METRICS_ADDR", "KAFKA_BROKERS", "WORKERS_GROUP", "REDIS_ADDR", "WORKERS_BATCH_SIZE", "WORKERS_WINDOW", "WORKERS_MAX_SKEW"} {
+	t.Setenv("DATABASE_URL", "postgres://u:dbsecret@db/x")
+	for _, k := range []string{"WORKERS_METRICS_ADDR", "KAFKA_BROKERS", "WORKERS_GROUP", "REDIS_ADDR", "WORKERS_BATCH_SIZE", "WORKERS_WINDOW",
+		"WORKERS_MAX_SKEW", "WORKERS_THRESHOLDS_REFRESH", "WORKERS_ALERT_MAX_AGE", "WORKERS_ALERT_CLEAR_AFTER"} {
 		t.Setenv(k, "")
 	}
 	cfg, err := LoadConfig()
@@ -212,11 +214,12 @@ func TestLoadConfig(t *testing.T) {
 	}
 	if cfg.MetricsAddr != ":9103" || cfg.Group != "workers" || cfg.RedisAddr != "redis:6379" ||
 		cfg.BatchSize != 1000 || cfg.Window != time.Minute || cfg.MaxSkew != 5*time.Minute ||
+		cfg.ThresholdsRefresh != 30*time.Second || cfg.AlertMaxAge != 30*time.Second || cfg.AlertClearAfter != time.Minute ||
 		strings.Join(cfg.KafkaBrokers, ",") != "kafka:9092" {
 		t.Errorf("defaults = %+v", cfg)
 	}
 	if strings.Contains(fmt.Sprintf("%v %+v %#v", cfg, cfg, cfg), "secret") {
-		t.Error("the Redis password printed")
+		t.Error("the Redis or database password printed")
 	}
 }
 
@@ -232,6 +235,7 @@ func TestLoadConfigRejectsBadValues(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("REDIS_PASSWORD", "secret")
+			t.Setenv("DATABASE_URL", "postgres://db")
 			t.Setenv(env[0], env[1])
 			if _, err := LoadConfig(); err == nil {
 				t.Errorf("%s=%q was accepted", env[0], env[1])

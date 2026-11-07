@@ -1,7 +1,9 @@
 // Package workers implements the stream workers: stateless consumers of the
 // telemetry Kafka topic, in one consumer group, that keep each patient's
-// sliding window of recent vitals in Redis. Because the windows live in
-// Redis, any worker can pick up any partition, and restarting or scaling the
+// sliding window of recent vitals in Redis and evaluate every frame against
+// the patient's alert thresholds (the rules engine), publishing alerts to the
+// alerts topic. Because the windows and open alert conditions live in Redis,
+// any worker can pick up any partition, and restarting or scaling the
 // workers loses no state.
 package workers
 
@@ -12,13 +14,17 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"google.golang.org/protobuf/proto"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
@@ -30,15 +36,24 @@ import (
 // Topic is the Kafka topic frames are consumed from.
 const Topic = "telemetry"
 
+// AlertsTopic is the Kafka topic alerts are published to, for the alert
+// service (#10).
+const AlertsTopic = "alerts"
+
 const (
-	// writeTimeout and commitTimeout bound one window write and one offset
-	// commit. They run without the service's context, so shutdown never
-	// abandons a batch half way; together with the metrics server's shutdown
-	// they must fit in the compose stop_grace_period (20 s) with time left to
-	// leave the group.
-	writeTimeout  = 5 * time.Second
-	commitTimeout = 5 * time.Second
-	// maxBackoff caps the wait between retries of a failed write.
+	// stepTimeout bounds one attempt at a window write, rule evaluation or
+	// alert publish, markSentTimeout one at marking alerts sent, and
+	// commitTimeout one offset commit. They run without the service's
+	// context, so shutdown never abandons a batch half way; all four steps, a
+	// commit and the metrics server's shutdown (27 s) must fit in the compose
+	// stop_grace_period (35 s) with time left to leave the group.
+	stepTimeout     = 5 * time.Second
+	markSentTimeout = 2 * time.Second
+	commitTimeout   = 5 * time.Second
+	// claimTakeOver is how long an alert may stay claimed but unpublished
+	// before a later breach replaces it: three publish attempts.
+	claimTakeOver = 3 * stepTimeout
+	// maxBackoff caps the wait between retries of a failed step.
 	maxBackoff = 5 * time.Second
 	// backlogInterval is how often the consumer group's lag is measured. Every
 	// instance reports the whole group's lag, so read it with max().
@@ -56,7 +71,7 @@ func Healthcheck() error {
 }
 
 // Run is the stream workers' service.RunFunc.
-func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
+func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 	cfg, err := LoadConfig()
 	if err != nil {
 		return err
@@ -83,6 +98,28 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 	cancel()
 	if err != nil {
 		return fmt.Errorf("workers: redis: %w", err)
+	}
+
+	poolCfg, err := pgxpool.ParseConfig(string(cfg.DatabaseURL))
+	if err != nil {
+		return fmt.Errorf("workers: database: %w", err)
+	}
+	// Only the thresholds refresh uses it.
+	poolCfg.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		return fmt.Errorf("workers: database: %w", err)
+	}
+	defer pool.Close()
+	pingCtx, cancel = context.WithTimeout(ctx, 30*time.Second)
+	err = pool.Ping(pingCtx)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("workers: database: %w", err)
+	}
+	th, err := newThresholds(ctx, loadRules(pool, cfg.Window, log), m, log)
+	if err != nil {
+		return err
 	}
 
 	// A new group starts at the newest frame: windows (and the alerts built
@@ -121,10 +158,27 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	go kafkagroup.MeasureLag(runCtx, kadm.NewClient(kafka), cfg.Group, backlogInterval, m.backlog.Set, m.backlogErrors.Inc)
+	go th.run(runCtx, cfg.ThresholdsRefresh)
 
 	log.Info("consuming", slog.String("topic", Topic), slog.String("group", cfg.Group),
-		slog.Int("batch_size", cfg.BatchSize), slog.Duration("window", cfg.Window), slog.String("metrics_addr", cfg.MetricsAddr))
-	c := &consumer{kafka: kafka, add: NewWindows(rdb, cfg.Window).Add, batchSize: cfg.BatchSize, maxSkew: cfg.MaxSkew, now: time.Now, m: m, log: log}
+		slog.Int("batch_size", cfg.BatchSize), slog.Duration("window", cfg.Window), slog.Int("rules", th.rules.Load().len()),
+		slog.String("metrics_addr", cfg.MetricsAddr))
+	windows := NewWindows(rdb, cfg.Window)
+	c := &consumer{
+		kafka: kafka,
+		add:   windows.Add,
+		rules: &rules{
+			thresholds: th, read: windows.readMany, claim: windows.claimConditions,
+			ids: newAlertIDs(common.LogHashKey),
+			policy: claimPolicy{
+				clearAfter: cfg.AlertClearAfter, takeOver: claimTakeOver, renotify: cfg.AlertRenotify,
+			},
+			maxAge: cfg.AlertMaxAge, now: time.Now, m: m,
+		},
+		publish:   publishTo(kafka.ProduceSync),
+		markSent:  windows.markSent,
+		batchSize: cfg.BatchSize, maxSkew: cfg.MaxSkew, stepTimeout: stepTimeout, now: time.Now, m: m, log: log,
+	}
 	consumeErr := make(chan error, 1)
 	go func() { consumeErr <- c.run(runCtx) }()
 
@@ -147,22 +201,32 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 // Windows.Add).
 type addFunc func(ctx context.Context, frames []*pulsesyncv1.TelemetryFrame, now time.Time) (isNew []bool, capTrimmed int64, err error)
 
-// consumer polls batches of frames, writes each batch to the windows and then
-// commits its offsets.
+// publishFunc starts publishing alerts to the alerts topic and returns a
+// channel that receives the result once Kafka acknowledges them or fails.
+type publishFunc func(alerts []*pulsesyncv1.Alert) <-chan error
+
+// consumer polls batches of frames and, for each batch, writes the frames to
+// the windows, evaluates them against the thresholds, publishes any alerts
+// and then commits the batch's offsets.
 type consumer struct {
-	kafka     *kgo.Client
-	add       addFunc
-	batchSize int
-	maxSkew   time.Duration
-	now       func() time.Time
-	m         *metrics
-	log       *slog.Logger
+	kafka       *kgo.Client
+	add         addFunc
+	rules       *rules
+	publish     publishFunc
+	markSent    func(context.Context, []claim) error
+	batchSize   int
+	maxSkew     time.Duration
+	stepTimeout time.Duration
+	now         func() time.Time
+	m           *metrics
+	log         *slog.Logger
 }
 
 // run consumes until ctx is cancelled. A batch is committed only once all of
-// it is in the windows. At shutdown the batch in hand is finished and
-// committed; if its write can't succeed before then, it's left uncommitted
-// and delivered again after a restart, which adding to a window tolerates.
+// it is in the windows and its alerts are published. At shutdown the batch
+// in hand is finished and committed; if a step can't succeed before then,
+// it's left uncommitted and delivered again after a restart, which every step
+// tolerates.
 func (c *consumer) run(ctx context.Context) error {
 	// Every poll, including the one interrupted by shutdown, blocks
 	// rebalancing until it is released. Closing the client leaves the group,
@@ -185,13 +249,13 @@ func (c *consumer) run(ctx context.Context) error {
 		start := time.Now()
 		now := c.now()
 		frames := c.decode(records, now)
-		if len(frames) > 0 && !c.write(ctx, frames, now) {
+		if len(frames) > 0 && !c.process(ctx, frames, now) {
 			return nil // shutting down; the batch is redelivered later
 		}
 		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
 		if err := c.kafka.CommitRecords(commitCtx, records...); err != nil {
-			// The batch is in the windows; it will be redelivered and
-			// skipped as duplicates.
+			// The batch is processed; it will be redelivered, which writes
+			// nothing new and publishes at most its alerts again.
 			c.log.Warn("commit offsets failed", slog.Any("error", err))
 		}
 		cancel()
@@ -216,34 +280,128 @@ func (c *consumer) decode(records []*kgo.Record, now time.Time) []*pulsesyncv1.T
 	return frames
 }
 
-// write adds frames to the windows, retrying failures with backoff until it
-// succeeds. It returns false only if ctx is cancelled first; while Redis is
-// down, nothing is committed and the backlog grows.
-func (c *consumer) write(ctx context.Context, frames []*pulsesyncv1.TelemetryFrame, now time.Time) bool {
+// process writes frames to the windows, evaluates them, publishes their
+// alerts and marks them sent, in that order, each step retried until it
+// succeeds. It returns
+// false only if ctx is cancelled first; while Redis or Kafka is down, nothing
+// is committed and the backlog grows.
+func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryFrame, now time.Time) bool {
+	ok := c.retry(ctx, "window write", c.m.redisErrors, len(frames), c.stepTimeout, func(ctx context.Context) error {
+		isNew, capTrimmed, err := c.add(ctx, frames, now)
+		if err != nil {
+			return err
+		}
+		c.m.capTrimmed.Add(float64(capTrimmed))
+		for _, n := range isNew {
+			if n {
+				c.m.windowed.Inc()
+			} else {
+				c.m.duplicates.Inc()
+			}
+		}
+		return nil
+	})
+	if !ok || c.rules == nil {
+		return ok
+	}
+	var out []outgoing
+	if !c.retry(ctx, "rule evaluation", c.m.redisErrors, len(frames), c.stepTimeout, func(ctx context.Context) error {
+		var err error
+		out, err = c.rules.evaluate(ctx, frames, now)
+		return err
+	}) {
+		return false
+	}
+	if len(out) == 0 {
+		return true
+	}
+	alerts := make([]*pulsesyncv1.Alert, len(out))
+	claims := make([]claim, len(out))
+	for i, o := range out {
+		alerts[i], claims[i] = o.alert, o.claim
+	}
+	// An attempt that times out leaves its produce running: an idempotent
+	// produce already sent can't be cancelled. The next attempt waits for it
+	// rather than starting another, so a Kafka outage holds one per batch.
+	var done <-chan error
+	if !c.retry(ctx, "alert publish", c.m.produceErrors, len(frames), c.stepTimeout, func(ctx context.Context) error {
+		if done == nil {
+			done = c.publish(alerts)
+		}
+		select {
+		case err := <-done:
+			done = nil
+			return err
+		case <-ctx.Done():
+			return fmt.Errorf("alert: %w", ctx.Err())
+		}
+	}) {
+		return false
+	}
+	// Until this succeeds a later breach may take a condition over after
+	// takeOver and publish a second alert, which beats publishing none.
+	if !c.retry(ctx, "alert mark sent", c.m.redisErrors, len(frames), markSentTimeout, func(ctx context.Context) error {
+		return c.markSent(ctx, claims)
+	}) {
+		return false
+	}
+	for _, a := range alerts {
+		c.m.alerts.WithLabelValues(metricLabel(a.GetMetric()), severityLabel(a.GetSeverity())).Inc()
+		c.m.detectDelay.Observe(a.GetHops().GetDetectedAt().AsTime().Sub(a.GetHops().GetIngestedAt().AsTime()).Seconds())
+		c.log.Info("alert published", slog.Any("alert", a))
+	}
+	return true
+}
+
+// retry runs fn until it succeeds, with backoff, counting failures in errs.
+// Each attempt runs without ctx, bounded by timeout, so shutdown never
+// abandons a step half way. It returns false only if ctx is cancelled first.
+func (c *consumer) retry(ctx context.Context, step string, errs prometheus.Counter, frames int, timeout time.Duration, fn func(context.Context) error) bool {
 	backoff := 100 * time.Millisecond
 	for attempt := 1; ; attempt++ {
-		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
-		isNew, capTrimmed, err := c.add(writeCtx, frames, now)
+		stepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		err := fn(stepCtx)
 		cancel()
 		if err == nil {
-			c.m.capTrimmed.Add(float64(capTrimmed))
-			for _, n := range isNew {
-				if n {
-					c.m.windowed.Inc()
-				} else {
-					c.m.duplicates.Inc()
-				}
-			}
 			return true
 		}
-		c.m.redisErrors.Inc()
-		c.log.Warn("window write failed; retrying", slog.Any("error", err), slog.Int("attempt", attempt), slog.Int("frames", len(frames)))
+		errs.Inc()
+		c.log.Warn(step+" failed; retrying", slog.Any("error", err), slog.Int("attempt", attempt), slog.Int("frames", frames))
 		select {
 		case <-ctx.Done():
 			return false
 		case <-time.After(backoff):
 		}
 		backoff = min(2*backoff, maxBackoff)
+	}
+}
+
+func metricLabel(m pulsesyncv1.Metric) string {
+	return strings.ToLower(strings.TrimPrefix(m.String(), "METRIC_"))
+}
+
+func severityLabel(s pulsesyncv1.Severity) string {
+	return strings.ToLower(strings.TrimPrefix(s.String(), "SEVERITY_"))
+}
+
+// publishTo returns a publishFunc that produces alerts to AlertsTopic with
+// produce (a client's ProduceSync), keyed by patient so a patient's alerts
+// stay in order. The produce isn't bound to any attempt's context, so it ends
+// only when Kafka answers or the client closes.
+func publishTo(produce func(context.Context, ...*kgo.Record) kgo.ProduceResults) publishFunc {
+	return func(alerts []*pulsesyncv1.Alert) <-chan error {
+		done := make(chan error, 1)
+		records := make([]*kgo.Record, len(alerts))
+		for i, a := range alerts {
+			b, err := proto.Marshal(a)
+			if err != nil {
+				done <- fmt.Errorf("alert: %w", err)
+				return done
+			}
+			records[i] = &kgo.Record{Topic: AlertsTopic, Key: []byte(a.GetPatientId()), Value: b}
+		}
+		go func() { done <- produce(context.Background(), records...).FirstErr() }()
+		return done
 	}
 }
 
