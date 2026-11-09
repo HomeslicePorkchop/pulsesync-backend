@@ -36,3 +36,7 @@ scrape_configs:
         type: A
         port: 9103
         refresh_interval: 15s
+
+  - job_name: api
+    static_configs:
+      - targets: ["api:9104"]

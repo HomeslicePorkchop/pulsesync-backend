@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -77,6 +78,29 @@ func TestDeviceStatusRoundTrip(t *testing.T) {
 
 	if out := roundTrip(t, in); !proto.Equal(in, out) {
 		t.Fatalf("round trip changed the status:\n in: %v\nout: %v", in, out)
+	}
+}
+
+func TestLiveMessagesRoundTrip(t *testing.T) {
+	// The live feed sends protojson, which the TypeScript and Dart clients
+	// parse with their generated types.
+	for _, in := range []proto.Message{
+		&pulsesyncv1.LiveRequest{Request: &pulsesyncv1.LiveRequest_Auth{Auth: &pulsesyncv1.LiveAuth{Token: "t"}}},
+		&pulsesyncv1.LiveRequest{Request: &pulsesyncv1.LiveRequest_Subscribe{Subscribe: &pulsesyncv1.LiveSubscribe{PatientIds: []string{"pat-1"}, Wards: []string{"ICU"}}}},
+		&pulsesyncv1.LiveEvent{Event: &pulsesyncv1.LiveEvent_Telemetry{Telemetry: &pulsesyncv1.TelemetryFrame{DeviceId: "dev-1", Seq: 7}}},
+		&pulsesyncv1.LiveEvent{Event: &pulsesyncv1.LiveEvent_Subscribed{Subscribed: &pulsesyncv1.LiveSubscribed{PatientIds: []string{"pat-1"}}}},
+	} {
+		b, err := protojson.Marshal(in)
+		if err != nil {
+			t.Fatalf("protojson.Marshal: %v", err)
+		}
+		out := in.ProtoReflect().New().Interface()
+		if err := protojson.Unmarshal(b, out); err != nil {
+			t.Fatalf("protojson.Unmarshal(%s): %v", b, err)
+		}
+		if !proto.Equal(in, out) {
+			t.Errorf("protojson round trip changed %v to %v", in, out)
+		}
 	}
 }
 

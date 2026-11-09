@@ -1,0 +1,520 @@
+openapi: 3.1.0
+info:
+  title: PulseSync read/config API
+  version: 1.0.0
+  description: |
+    The API the dashboard and the mobile app use (#12): wards, patients and
+    devices, per-patient alert thresholds, telemetry history, and a live
+    WebSocket feed.
+
+    **Authentication.** Every request needs a Firebase ID token from the
+    PulseSync Firebase project, as `Authorization: Bearer <token>`, from a
+    user on the staff list (`make seed-staff`). No token, or an invalid or
+    expired one, gets 401; a valid token from someone not on staff gets 403.
+    503 means the token couldn't be checked (Google's signing keys are
+    unreachable): retry, rather than signing the user out.
+    Viewers can read everything; clinicians can also edit thresholds.
+
+    **Query strings.** Times are RFC 3339; URL-encode them, since a `+` in an
+    offset otherwise reads as a space (`2026-11-07T12:00:00%2B01:00`).
+
+    **Live feed.** `GET /v1/live` upgrades to a WebSocket. Messages are
+    Protobuf messages encoded as protojson in text frames
+    (`schemas/pulsesync/v1/live.proto`; generated TypeScript and Dart types are
+    in `gen/`):
+
+    1. Within 5 s of connecting, send `{"auth": {"token": "<ID token>"}}`.
+       The server replies `{"subscribed": {}}`.
+    2. Send `{"subscribe": {"patientIds": [...], "wards": [...]}}` (at most
+       500 patients and 20 wards) to choose what you receive; each subscribe
+       replaces the last. The reply lists the patients now covered:
+       `{"subscribed": {"patientIds": [...]}}`.
+    3. Receive `{"telemetry": TelemetryFrame}`, `{"alert": Alert}` (once per
+       alert_id) and `{"deviceStatus": DeviceStatus}` for those patients.
+    4. Before the token expires (an hour), send a fresh `auth` for the same
+       user, or the server closes the connection.
+
+    Messages may be at most 8 KiB. The server pings every 30 s. Close codes:
+    4400 bad request (not a LiveRequest, too many subscriptions, or a
+    different user's token), 4401 invalid or expired token or no auth before
+    subscribing, 4403 not on staff (also when removed from it), 4408 no auth
+    within 5 s, 1001 server shutting down, 1009 message too big, 1013 the
+    client fell too far behind or tokens can't be checked right now:
+    reconnect.
+
+    Browsers may connect only from the origins in `API_LIVE_ORIGINS`.
+servers:
+  - url: http://localhost:8082
+    description: Local compose stack (until Kong relays the API, #25)
+security:
+  - firebase: []
+
+paths:
+  /v1/me:
+    get:
+      summary: The signed-in staff member
+      operationId: getMe
+      responses:
+        "200":
+          description: Who the token belongs to, and their role
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [uid, email, role]
+                properties:
+                  uid: { type: string, description: Firebase UID }
+                  email: { type: string, description: The token's email if Firebase verified it; otherwise empty }
+                  role: { $ref: "#/components/schemas/Role" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/wards:
+    get:
+      summary: Wards with patients in them
+      operationId: listWards
+      responses:
+        "200":
+          description: Wards, by name
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [wards]
+                properties:
+                  wards:
+                    type: array
+                    items: { $ref: "#/components/schemas/Ward" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/patients:
+    get:
+      summary: Patients
+      operationId: listPatients
+      parameters:
+        - name: ward
+          in: query
+          description: Only patients in this ward
+          schema: { type: string }
+      responses:
+        "200":
+          description: Patients, by ID
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [patients]
+                properties:
+                  patients:
+                    type: array
+                    items: { $ref: "#/components/schemas/Patient" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/patients/{id}:
+    parameters:
+      - $ref: "#/components/parameters/PatientID"
+    get:
+      summary: One patient
+      operationId: getPatient
+      responses:
+        "200":
+          description: The patient
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Patient" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/devices:
+    get:
+      summary: Devices
+      operationId: listDevices
+      parameters:
+        - name: patient
+          in: query
+          description: Only this patient's devices
+          schema: { type: string }
+      responses:
+        "200":
+          description: Devices, by ID
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [devices]
+                properties:
+                  devices:
+                    type: array
+                    items: { $ref: "#/components/schemas/Device" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/thresholds/defaults:
+    get:
+      summary: The default alert rules
+      operationId: listDefaultThresholds
+      responses:
+        "200":
+          description: The rules every patient has unless overridden
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Thresholds" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/patients/{id}/thresholds:
+    parameters:
+      - $ref: "#/components/parameters/PatientID"
+    get:
+      summary: The alert rules in force for a patient
+      description: |
+        Each default rule, unless the patient has an override with the same
+        metric, severity and window, which replaces it entirely (both
+        bounds). `source` says which.
+      operationId: listPatientThresholds
+      responses:
+        "200":
+          description: The patient's effective rules
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Thresholds" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/patients/{id}/thresholds/{metric}/{severity}:
+    parameters:
+      - $ref: "#/components/parameters/PatientID"
+      - $ref: "#/components/parameters/Metric"
+      - $ref: "#/components/parameters/Severity"
+    put:
+      summary: Override a default rule for a patient (clinicians only)
+      description: |
+        Sets the patient's own bounds for the default rule with this metric
+        and severity, keeping its window. Both bounds must be given (null for
+        none), since the override replaces the default's bounds entirely.
+        Bounds are exclusive and must be plausible for the metric (heart rate
+        0–300 bpm, SpO2 0–100 %, temperature 25–45 °C). The change is
+        audited, and the stream workers apply it within about a second.
+      operationId: setPatientThreshold
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [min_value, max_value]
+              properties:
+                min_value: { type: [number, "null"], description: Alert below this }
+                max_value: { type: [number, "null"], description: Alert above this }
+            example: { min_value: 92, max_value: null }
+      responses:
+        "200":
+          description: The rule now in force
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Threshold" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: There isn't exactly one default rule for this metric and severity
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    delete:
+      summary: Remove a patient's override (clinicians only)
+      description: The default applies again. The change is audited.
+      operationId: resetPatientThreshold
+      responses:
+        "200":
+          description: The default rule, now in force
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Threshold" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: There isn't exactly one default rule for this metric and severity
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /v1/patients/{id}/thresholds/changes:
+    parameters:
+      - $ref: "#/components/parameters/PatientID"
+    get:
+      summary: Who changed a patient's thresholds, and when
+      operationId: listThresholdChanges
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+      responses:
+        "200":
+          description: Changes, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [changes]
+                properties:
+                  changes:
+                    type: array
+                    items: { $ref: "#/components/schemas/ThresholdChange" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/patients/{id}/telemetry:
+    parameters:
+      - $ref: "#/components/parameters/PatientID"
+    get:
+      summary: A patient's vitals over time, aggregated into buckets
+      description: |
+        Average, minimum and maximum of each vital per time bucket, oldest
+        first, from `from` (inclusive) to `to` (exclusive), by the device's
+        clock (`sent_at`). Buckets start at `from` and are `bucket` wide (the
+        last may be cut short by `to`); those with no frames are left out. Without
+        `bucket`, the narrowest of 1s, 5s, 10s, 30s, 1m, 5m, 15m and 1h that
+        gives at most 1,500 buckets is used (15 min: 1s, 1 h: 5s, 24 h: 1m,
+        7 d: 15m).
+      operationId: getTelemetryHistory
+      parameters:
+        - name: from
+          in: query
+          description: Start (RFC 3339); default an hour before `to`
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          description: End (RFC 3339); default now. At most 31 days after `from`.
+          schema: { type: string, format: date-time }
+        - name: bucket
+          in: query
+          description: Bucket width as a Go duration in whole seconds (e.g. `30s`, `5m`), giving at most 1,500 buckets
+          schema: { type: string, example: 1m }
+      responses:
+        "200":
+          description: The buckets
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [from, to, bucket_seconds, points]
+                properties:
+                  from: { type: string, format: date-time }
+                  to: { type: string, format: date-time }
+                  bucket_seconds: { type: integer }
+                  points:
+                    type: array
+                    items: { $ref: "#/components/schemas/HistoryPoint" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/live:
+    get:
+      summary: Live feed (WebSocket)
+      description: |
+        Upgrades to a WebSocket; see the protocol in the API description
+        above. It authenticates with its first message rather than a header,
+        since browsers can't set headers on a WebSocket and URLs are logged.
+      operationId: live
+      security: []
+      responses:
+        "101": { description: Switching to the WebSocket protocol }
+        "403": { description: A browser origin not in API_LIVE_ORIGINS }
+        "426": { description: Not a WebSocket upgrade request }
+
+components:
+  securitySchemes:
+    firebase:
+      type: http
+      scheme: bearer
+      bearerFormat: Firebase ID token (JWT)
+
+  parameters:
+    PatientID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+    Metric:
+      name: metric
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Metric" }
+    Severity:
+      name: severity
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Severity" }
+
+  responses:
+    BadRequest:
+      description: Invalid parameters or body; `message` says why
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthenticated:
+      description: No ID token, or an invalid or expired one
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: The user isn't on staff, or isn't a clinician
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: No such patient (or override, for DELETE)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Internal:
+      description: The request failed on the server (`internal`)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unavailable:
+      description: |
+        Try again shortly (with `Retry-After`, if sent): ID tokens can't be
+        checked right now, because Google's signing keys couldn't be fetched
+        (`unavailable`; don't treat it as a bad token), or, for history, too
+        many history requests are running (`busy`)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          description: A stable code, e.g. unauthenticated, forbidden, not_found, invalid_threshold, invalid_range, internal, unavailable, busy
+        message: { type: string, description: For people; may change }
+    Role:
+      type: string
+      enum: [viewer, clinician]
+    Metric:
+      type: string
+      enum: [heart_rate, spo2, temperature]
+    Severity:
+      type: string
+      enum: [warning, critical]
+    Ward:
+      type: object
+      required: [name, patients]
+      properties:
+        name: { type: string }
+        patients: { type: integer, description: How many patients are in it }
+    Patient:
+      type: object
+      required: [id, display_name, ward, device_ids]
+      properties:
+        id: { type: string }
+        display_name: { type: string }
+        ward: { type: [string, "null"] }
+        device_ids:
+          type: array
+          items: { type: string }
+    Device:
+      type: object
+      required: [id, patient_id]
+      properties:
+        id: { type: string }
+        patient_id: { type: [string, "null"] }
+    Threshold:
+      type: object
+      required: [metric, severity, min_value, max_value, window_seconds, updated_at]
+      properties:
+        metric: { $ref: "#/components/schemas/Metric" }
+        severity: { $ref: "#/components/schemas/Severity" }
+        min_value: { type: [number, "null"], description: Alert below this (exclusive) }
+        max_value: { type: [number, "null"], description: Alert above this (exclusive) }
+        window_seconds:
+          type: integer
+          description: 0 for an instant rule; otherwise the rule checks the average over this window
+        source:
+          type: string
+          enum: [default, override]
+        updated_at: { type: string, format: date-time }
+    Thresholds:
+      type: object
+      required: [thresholds]
+      properties:
+        thresholds:
+          type: array
+          items: { $ref: "#/components/schemas/Threshold" }
+    ThresholdChange:
+      type: object
+      required: [metric, severity, window_seconds, action, old_min, old_max, new_min, new_max, changed_by, changed_by_email, changed_by_role, changed_at]
+      properties:
+        metric: { $ref: "#/components/schemas/Metric" }
+        severity: { $ref: "#/components/schemas/Severity" }
+        window_seconds: { type: integer }
+        action:
+          type: string
+          enum: [set, reset]
+        old_min: { type: [number, "null"], description: Bounds in force before }
+        old_max: { type: [number, "null"] }
+        new_min: { type: [number, "null"], description: Bounds in force after }
+        new_max: { type: [number, "null"] }
+        changed_by: { type: string, description: Firebase UID of the clinician }
+        changed_by_email: { type: string, description: "Their email when they made the change, from the ID token if Firebase verified it (otherwise empty)" }
+        changed_by_role: { $ref: "#/components/schemas/Role" }
+        changed_at: { type: string, format: date-time }
+    Aggregate:
+      type: object
+      required: [avg, min, max]
+      properties:
+        avg: { type: number }
+        min: { type: number }
+        max: { type: number }
+    HistoryPoint:
+      type: object
+      required: [t, count, heart_rate, spo2, temperature]
+      properties:
+        t: { type: string, format: date-time, description: Start of the bucket }
+        count: { type: integer, description: Frames in the bucket }
+        heart_rate:
+          oneOf: [{ $ref: "#/components/schemas/Aggregate" }, { type: "null" }]
+          description: bpm; null if no frame in the bucket had a reading
+        spo2:
+          oneOf: [{ $ref: "#/components/schemas/Aggregate" }, { type: "null" }]
+          description: "%"
+        temperature:
+          oneOf: [{ $ref: "#/components/schemas/Aggregate" }, { type: "null" }]
+          description: °C

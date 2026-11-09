@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -370,5 +371,47 @@ func TestProcessKeepsOneProduceInFlight(t *testing.T) {
 	}
 	if produced != 1 || testutil.ToFloat64(c.m.produceErrors) < 2 {
 		t.Errorf("produced %d times over %v timed-out attempts, want once", produced, testutil.ToFloat64(c.m.produceErrors))
+	}
+}
+
+func TestThresholdsReloadOnRequestOneAtATime(t *testing.T) {
+	var loads, inFlight atomic.Int32
+	release := make(chan struct{})
+	load := func(context.Context) (*ruleSet, error) {
+		if inFlight.Add(1) > 1 {
+			t.Error("two reloads at once")
+		}
+		defer inFlight.Add(-1)
+		if loads.Add(1) > 1 {
+			<-release
+		}
+		return &ruleSet{}, nil
+	}
+	th, err := newThresholds(t.Context(), load, newMetrics(), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go th.run(t.Context(), time.Hour)
+	th.reload()
+	waitFor(t, func() bool { return loads.Load() == 2 })
+	// A burst during a reload makes one more reload, not one each.
+	for range 5 {
+		th.reload()
+	}
+	close(release)
+	waitFor(t, func() bool { return loads.Load() == 3 })
+	time.Sleep(50 * time.Millisecond)
+	if n := loads.Load(); n != 3 {
+		t.Errorf("%d loads, want 3 (startup, the request, and one for the burst)", n)
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

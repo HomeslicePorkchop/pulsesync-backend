@@ -20,13 +20,14 @@ type metrics struct {
 	backlog       prometheus.Gauge
 	backlogErrors prometheus.Counter
 
-	alerts          *prometheus.CounterVec
-	suppressed      prometheus.Counter
-	late            prometheus.Counter
-	produceErrors   prometheus.Counter
-	detectDelay     prometheus.Histogram
-	rules           prometheus.Gauge
-	thresholdErrors prometheus.Counter
+	alerts             *prometheus.CounterVec
+	suppressed         prometheus.Counter
+	late               prometheus.Counter
+	produceErrors      prometheus.Counter
+	detectDelay        prometheus.Histogram
+	rules              prometheus.Gauge
+	thresholdErrors    prometheus.Counter
+	thresholdsNotified prometheus.Counter
 }
 
 func newMetrics() *metrics {
@@ -102,12 +103,16 @@ func newMetrics() *metrics {
 		}),
 		thresholdErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "workers_thresholds_refresh_errors_total",
-			Help: "Failed reloads of the thresholds table; the previous rules stay in use.",
+			Help: "Failed reloads of the thresholds table, or of listening for changes to it; the previous rules stay in use.",
+		}),
+		thresholdsNotified: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "workers_thresholds_notified_total",
+			Help: "Threshold changes announced by the API, each followed by a reload.",
 		}),
 	}
 	m.reg.MustRegister(m.windowed, m.duplicates, m.invalid, m.redisErrors, m.capTrimmed, m.consumeDelay, m.batchDuration,
 		m.batchSize, m.backlog, m.backlogErrors,
-		m.alerts, m.suppressed, m.late, m.produceErrors, m.detectDelay, m.rules, m.thresholdErrors,
+		m.alerts, m.suppressed, m.late, m.produceErrors, m.detectDelay, m.rules, m.thresholdErrors, m.thresholdsNotified,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }

@@ -9,6 +9,9 @@ GOTESTFLAGS ?= -race
 SIM_DEVICES ?= 100
 SIM_PREFIX  ?= sim
 
+# The API user added by seed-staff (see infra/seed-staff.sql).
+STAFF_ROLE ?= clinician
+
 # Where test-integration finds the stack started by `make up`. Telemetry goes
 # through Kong; the fleet's API key is read from infra/.env by the tests.
 INGEST_TEST_URL         ?= http://127.0.0.1:8000
@@ -17,11 +20,12 @@ PERSIST_TEST_METRICS_URL ?= http://127.0.0.1:9102
 WORKERS_TEST_REDIS_ADDR ?= 127.0.0.1:6379
 WORKERS_TEST_PROMETHEUS_URL ?= http://127.0.0.1:9090
 KAFKA_TEST_BROKERS      ?= 127.0.0.1:9094
+API_TEST_URL            ?= http://127.0.0.1:8082
 
 # Git ref that proto-breaking compares the schemas against.
 BREAKING_AGAINST ?= main
 
-.PHONY: all build $(SERVICES) test test-integration lint vet proto proto-generate proto-check proto-breaking up down seed-sim docker clean
+.PHONY: all build $(SERVICES) test test-integration lint vet proto proto-generate proto-check proto-breaking up down seed-sim seed-staff docker clean
 
 all: build
 
@@ -35,12 +39,12 @@ $(SERVICES):
 test:
 	go test $(GOTESTFLAGS) ./...
 
-## test-integration: run the tests that need the stack from `make up` (real Kong, Kafka, Postgres, Redis, ingest, persist and workers)
+## test-integration: run the tests that need the stack from `make up` (real Kong, Kafka, Postgres, Redis, ingest, persist, workers and api)
 test-integration:
 	INGEST_TEST_URL=$(INGEST_TEST_URL) INGEST_TEST_METRICS_URL=$(INGEST_TEST_METRICS_URL) \
 		PERSIST_TEST_METRICS_URL=$(PERSIST_TEST_METRICS_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) \
 		WORKERS_TEST_PROMETHEUS_URL=$(WORKERS_TEST_PROMETHEUS_URL) \
-		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
+		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) API_TEST_URL=$(API_TEST_URL) INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
 		go test -count=1 -run Integration ./...
 
 ## vet: run go vet
@@ -97,9 +101,22 @@ up:
 	$(COMPOSE) --profile app up -d --build --wait --wait-timeout 120
 
 ## seed-sim: register SIM_DEVICES simulated devices and patients (default 100); ingest sees new ones within 30 s
+# As in seed-staff, the shell expands the values, not make.
+seed-sim: export SIM_DEVICES := $(SIM_DEVICES)
+seed-sim: export SIM_PREFIX := $(SIM_PREFIX)
 seed-sim:
-	$(COMPOSE) exec -T -e "SIM_DEVICES=$(SIM_DEVICES)" -e "SIM_PREFIX=$(SIM_PREFIX)" timescaledb \
+	$(COMPOSE) exec -T -e SIM_DEVICES -e SIM_PREFIX timescaledb \
 		sh -c 'psql -q -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v n="$$SIM_DEVICES" -v prefix="$$SIM_PREFIX"' < infra/seed-sim.sql
+
+## seed-staff: allow a Firebase user to use the API: make seed-staff STAFF_UID=<Firebase UID> STAFF_EMAIL=<email> [STAFF_ROLE=clinician|viewer]
+# The shell, not make, expands the values, so they can't inject commands.
+seed-staff: export STAFF_UID := $(STAFF_UID)
+seed-staff: export STAFF_EMAIL := $(STAFF_EMAIL)
+seed-staff: export STAFF_ROLE := $(STAFF_ROLE)
+seed-staff:
+	@test -n "$$STAFF_UID" && test -n "$$STAFF_EMAIL" || { echo "usage: make seed-staff STAFF_UID=<Firebase UID> STAFF_EMAIL=<email> [STAFF_ROLE=clinician|viewer]"; exit 2; }
+	$(COMPOSE) exec -T -e STAFF_UID -e STAFF_EMAIL -e STAFF_ROLE timescaledb \
+		sh -c 'psql -q -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v uid="$$STAFF_UID" -v email="$$STAFF_EMAIL" -v role="$$STAFF_ROLE"' < infra/seed-staff.sql
 
 ## down: stop local infrastructure (data volumes are kept; see infra/README.md to wipe them).
 ## Uses the project name only, so it works even if infra/.env is missing.

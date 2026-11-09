@@ -104,7 +104,9 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("workers: database: %w", err)
 	}
-	// Only the thresholds refresh uses it.
+	// One connection reloads the thresholds. The one listening for changes
+	// is hijacked from the pool, which frees its slot, so the workers hold
+	// two connections in all.
 	poolCfg.MaxConns = 1
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
@@ -159,6 +161,7 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 	defer stop()
 	go kafkagroup.MeasureLag(runCtx, kadm.NewClient(kafka), cfg.Group, backlogInterval, m.backlog.Set, m.backlogErrors.Inc)
 	go th.run(runCtx, cfg.ThresholdsRefresh)
+	go th.listen(runCtx, pool)
 
 	log.Info("consuming", slog.String("topic", Topic), slog.String("group", cfg.Group),
 		slog.Int("batch_size", cfg.BatchSize), slog.Duration("window", cfg.Window), slog.Int("rules", th.rules.Load().len()),

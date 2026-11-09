@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package pulsesync.v1;
+
+import "pulsesync/v1/alert.proto";
+import "pulsesync/v1/device_status.proto";
+import "pulsesync/v1/telemetry.proto";
+
+// LiveRequest is a message from a client to the API's live feed
+// (GET /v1/live), sent as protojson in a WebSocket text message. The first
+// must be auth, within 5 seconds of connecting.
+message LiveRequest {
+  oneof request {
+    LiveAuth auth = 1;
+    LiveSubscribe subscribe = 2;
+  }
+}
+
+// LiveAuth authenticates the connection with a Firebase ID token. Send a fresh
+// one before the current token expires, or the server closes the connection.
+message LiveAuth {
+  string token = 1;
+}
+
+// LiveSubscribe replaces the connection's subscriptions: live events for these
+// patients and for every patient in these wards.
+message LiveSubscribe {
+  repeated string patient_ids = 1;
+  repeated string wards = 2;
+}
+
+// LiveEvent is a message from the API's live feed to a client.
+message LiveEvent {
+  oneof event {
+    // A validated frame from a subscribed patient's device.
+    TelemetryFrame telemetry = 1;
+    // An alert for a subscribed patient, once per alert_id.
+    Alert alert = 2;
+    // A subscribed patient's device connected or disconnected.
+    DeviceStatus device_status = 3;
+    // Acknowledges a LiveAuth or LiveSubscribe.
+    LiveSubscribed subscribed = 4;
+  }
+}
+
+// LiveSubscribed confirms the connection's subscriptions after an auth or
+// subscribe request: the patients it currently receives events for.
+message LiveSubscribed {
+  repeated string patient_ids = 1;
+}
