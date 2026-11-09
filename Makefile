@@ -8,6 +8,7 @@ GOTESTFLAGS ?= -race
 # Simulated devices registered by seed-sim (see infra/seed-sim.sql).
 SIM_DEVICES ?= 100
 SIM_PREFIX  ?= sim
+SIM_WARDS   ?= 4
 
 # The API user added by seed-staff (see infra/seed-staff.sql).
 STAFF_ROLE ?= clinician
@@ -100,16 +101,20 @@ up:
 	$(MAKE) seed-sim
 	$(COMPOSE) --profile app up -d --build --wait --wait-timeout 120
 
-## seed-sim: register SIM_DEVICES simulated devices and patients (default 100); ingest sees new ones within 30 s
-# As in seed-staff, the shell expands the values, not make.
+## seed-sim: register SIM_DEVICES simulated devices and patients (default 100) in SIM_WARDS wards (default 4); ingest sees new ones within 30 s
+# As in seed-staff, the values reach psql through the environment, so shell
+# syntax in them isn't run (make functions such as $(shell ...) in a value
+# given to make still are, as with any make variable).
 seed-sim: export SIM_DEVICES := $(SIM_DEVICES)
 seed-sim: export SIM_PREFIX := $(SIM_PREFIX)
+seed-sim: export SIM_WARDS := $(SIM_WARDS)
 seed-sim:
-	$(COMPOSE) exec -T -e SIM_DEVICES -e SIM_PREFIX timescaledb \
-		sh -c 'psql -q -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v n="$$SIM_DEVICES" -v prefix="$$SIM_PREFIX"' < infra/seed-sim.sql
+	$(COMPOSE) exec -T -e SIM_DEVICES -e SIM_PREFIX -e SIM_WARDS timescaledb \
+		sh -c 'psql -q -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v n="$$SIM_DEVICES" -v prefix="$$SIM_PREFIX" -v wards="$$SIM_WARDS"' < infra/seed-sim.sql
 
 ## seed-staff: allow a Firebase user to use the API: make seed-staff STAFF_UID=<Firebase UID> STAFF_EMAIL=<email> [STAFF_ROLE=clinician|viewer]
-# The shell, not make, expands the values, so they can't inject commands.
+# The values reach psql through the environment, so shell syntax in them
+# isn't run (make functions such as $(shell ...) still are).
 seed-staff: export STAFF_UID := $(STAFF_UID)
 seed-staff: export STAFF_EMAIL := $(STAFF_EMAIL)
 seed-staff: export STAFF_ROLE := $(STAFF_ROLE)

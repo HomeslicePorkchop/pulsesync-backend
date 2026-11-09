@@ -215,6 +215,35 @@ func TestIntegrationREST(t *testing.T) {
 	}
 }
 
+// TestIntegrationSimulatorWards checks `make seed-sim` (run by `make up`)
+// placed the default simulated patients in wards round-robin, so the ward
+// overview has something to show (#26). It assumes, as in CI, that the
+// volume was first seeded with the default SIM_WARDS and nobody has moved
+// sim-pat-00001, -00004 or -00005 since.
+func TestIntegrationSimulatorWards(t *testing.T) {
+	s := integrationStack(t)
+	srv := s.apiServer(t)
+	var wards struct{ Wards []Ward }
+	if code := call(t, srv, "uid-v", "GET", "/v1/wards", "", &wards); code != 200 {
+		t.Fatalf("GET /v1/wards = %d", code)
+	}
+	sizes := map[string]int{}
+	for _, w := range wards.Wards {
+		sizes[w.Name] = w.Patients
+	}
+	for _, w := range []string{"sim-ward-01", "sim-ward-02", "sim-ward-03", "sim-ward-04"} {
+		if sizes[w] < 25 { // more if seed-sim ran with more devices
+			t.Errorf("ward %s has %d patients, want at least 25 of the 100 simulated ones", w, sizes[w])
+		}
+	}
+	for patient, want := range map[string]string{"sim-pat-00001": "sim-ward-01", "sim-pat-00004": "sim-ward-04", "sim-pat-00005": "sim-ward-01"} {
+		var p Patient
+		if code := call(t, srv, "uid-v", "GET", "/v1/patients/"+patient, "", &p); code != 200 || p.Ward == nil || *p.Ward != want {
+			t.Errorf("GET /v1/patients/%s = %d, ward %v; want %s", patient, code, p.Ward, want)
+		}
+	}
+}
+
 func TestIntegrationThresholdEdits(t *testing.T) {
 	s := integrationStack(t)
 	patient, _, _ := s.testPatient(t)

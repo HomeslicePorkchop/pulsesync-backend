@@ -150,13 +150,15 @@ The `api` service (`http://localhost:8082`) serves the REST API and the live fee
 
 ## Simulated devices
 
-Ingest only accepts frames from devices registered in the `devices` table, with the patient they're assigned to. `make up` registers 100 simulated devices matching [pulsesync-sim-bench](https://github.com/HomeslicePorkchop/pulsesync-sim-bench)'s defaults: `sim-dev-00001` is assigned to `sim-pat-00001`, and so on. For more devices or another `--device-prefix`:
+Ingest only accepts frames from devices registered in the `devices` table, with the patient they're assigned to. `make up` registers 100 simulated devices matching [pulsesync-sim-bench](https://github.com/HomeslicePorkchop/pulsesync-sim-bench)'s defaults: `sim-dev-00001` is assigned to `sim-pat-00001`, and so on. For more devices, another `--device-prefix`, or another number of wards:
 
 ```sh
-make seed-sim SIM_DEVICES=10000 SIM_PREFIX=sim
+make seed-sim SIM_DEVICES=10000 SIM_PREFIX=sim SIM_WARDS=10
 ```
 
-It only adds rows, so it's safe to re-run. Ingest reloads the registry every 30 s, so new devices are accepted within that time.
+- **Wards.** The patients are spread round-robin over `SIM_WARDS` wards (default 4), named `<prefix>-ward-01`, `<prefix>-ward-02`, and so on: patient N goes to ward ((N − 1) mod `SIM_WARDS`) + 1, so the 100 default patients are 25 per ward. `SIM_WARDS` must be a whole number from 1 to 99, `SIM_DEVICES` from 1 to 100,000, and `SIM_PREFIX` 1 to 32 lower-case letters, digits and hyphens; anything else fails before any change.
+- **Safe to re-run.** It only adds devices and patients, and only sets the ward of a patient that has none, so it never moves a patient: not one moved by hand (the API can't change wards), and not on a re-run with a different `SIM_WARDS`. A ward cleared to NULL counts as none, though, and is filled in again on the next run. Patients registered before wards existed get one on the next run that covers them.
+- Ingest reloads the registry every 30 s, so new devices are accepted within that time.
 
 ## Kafka topics
 
