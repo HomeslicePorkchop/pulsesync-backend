@@ -12,6 +12,8 @@ PulseSync backend: ingestion, stream workers, alert service, read/config API, Pr
 | `internal/` | Packages shared by the services (config, logging, service entrypoint) |
 | `schemas/` | Protobuf definitions (see `schemas/README.md`) |
 | `gen/` | Code generated from `schemas/` for Go, TypeScript, Dart and Python; don't edit by hand |
+| `api/` | OpenAPI spec for the read/config API |
+| `scripts/` | Developer scripts (`firebase-token.sh` gets an ID token for trying the API) |
 | `infra/` | docker-compose for local infrastructure |
 
 Each service has a multi-stage `Dockerfile` in its `cmd/<service>/` directory.
@@ -54,3 +56,7 @@ Ingest overwrites `ingested_at`. Settings: `DATABASE_URL` (required), `KAFKA_BRO
 ### Stream workers
 
 The stream workers (`workers`) consume the `telemetry` topic in the `workers` consumer group and keep each patient's sliding window of each vital in Redis, so any worker can take over any partition and scaling or restarting them loses no state. Windows are ordered by ingest's clock (`ingested_at`), not the device's. Offsets are committed only after a batch is in Redis, and redelivered frames change nothing. `internal/workers.Windows` reads a window. Settings: `REDIS_PASSWORD` (required), `REDIS_ADDR` (`redis:6379`), `KAFKA_BROKERS` (`kafka:9092`), `WORKERS_GROUP` (`workers`), `WORKERS_BATCH_SIZE` (`1000`), `WORKERS_WINDOW` (`60s`, 1s to 10m), `WORKERS_MAX_SKEW` (`5m`, at most `1h`; compose sets it from `TELEMETRY_MAX_SKEW`), `WORKERS_METRICS_ADDR` (`:9103`). After writing a batch, the workers evaluate every frame against the patient's thresholds (the `thresholds` table, with defaults seeded by migration `000003`) and publish an `Alert` to the `alerts` topic for each new condition (a redelivered trigger may repeat it with the same `alert_id`); repeat breaches of an ongoing condition are suppressed, a lasting one alerts again every `WORKERS_ALERT_RENOTIFY`, and frames older than `WORKERS_ALERT_MAX_AGE` raise no alerts. Further settings: `DATABASE_URL` (required, for the thresholds), `WORKERS_THRESHOLDS_REFRESH` (`30s`), `WORKERS_ALERT_MAX_AGE` (`30s`), `WORKERS_ALERT_CLEAR_AFTER` (`60s`), `WORKERS_ALERT_RENOTIFY` (`5m`). See [infra/README.md](infra/README.md#sliding-windows) and [Alert rules](infra/README.md#alert-rules).
+
+### API
+
+`api` serves the REST API and live WebSocket feed for the dashboard and mobile app, documented in [api/openapi.yaml](api/openapi.yaml): wards, patients and devices; each patient's effective thresholds, with overrides that clinicians can set or reset (audited, and applied by the stream workers within about a second); telemetry history as time-bucketed aggregates; and live telemetry, alerts and device status by patient or ward. Every request needs a Firebase ID token from a user on the `staff` list (`make seed-staff`). Settings: `DATABASE_URL` (required), `FIREBASE_PROJECT_ID` (required; compose uses `pulsesync-48c25`), `KAFKA_BROKERS` (`kafka:9092`), `API_ADDR` (`:8082`), `API_METRICS_ADDR` (`:9104`), `API_MAX_SKEW` (`5m`; compose sets it from `TELEMETRY_MAX_SKEW`), `API_LIVE_ORIGINS` (`localhost:5173,127.0.0.1:5173`). See [infra/README.md](infra/README.md#api).

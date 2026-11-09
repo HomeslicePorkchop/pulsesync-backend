@@ -1,0 +1,345 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+const (
+	// maxHistoryRange is the longest history query: the telemetry table keeps
+	// 30 days.
+	maxHistoryRange = 31 * 24 * time.Hour
+	// maxHistoryPoints bounds a history response, whatever the bucket.
+	maxHistoryPoints = 1500
+	// queryTimeout bounds a request's database work.
+	queryTimeout = 10 * time.Second
+)
+
+// historyBuckets are the bucket widths chosen automatically, narrowest first.
+var historyBuckets = []time.Duration{
+	time.Second, 5 * time.Second, 10 * time.Second, 30 * time.Second,
+	time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour,
+}
+
+// handlers serves the REST API.
+type handlers struct {
+	store *store
+	now   func() time.Time
+	m     *metrics
+	log   *slog.Logger
+}
+
+// routes registers the REST API and the live feed on a new mux and returns
+// it with the patterns registered, which the OpenAPI spec must match.
+func routes(h *handlers, auth *authenticator, live http.Handler, m *metrics) (http.Handler, []string) {
+	mux := http.NewServeMux()
+	var patterns []string
+	handle := func(pattern string, fn http.HandlerFunc) {
+		mux.Handle(pattern, auth.requireAuth(fn))
+		patterns = append(patterns, pattern)
+	}
+	handle("GET /v1/me", h.me)
+	handle("GET /v1/wards", h.wards)
+	handle("GET /v1/patients", h.patients)
+	handle("GET /v1/patients/{id}", h.patient)
+	handle("GET /v1/devices", h.devices)
+	handle("GET /v1/thresholds/defaults", h.defaultThresholds)
+	handle("GET /v1/patients/{id}/thresholds", h.thresholds)
+	handle("PUT /v1/patients/{id}/thresholds/{metric}/{severity}", requireRole(clinician, h.setThreshold))
+	handle("DELETE /v1/patients/{id}/thresholds/{metric}/{severity}", requireRole(clinician, h.resetThreshold))
+	handle("GET /v1/patients/{id}/thresholds/changes", h.thresholdChanges)
+	handle("GET /v1/patients/{id}/telemetry", h.history)
+	// The live feed authenticates with its first message (see live.go).
+	mux.Handle(liveRoute, live)
+	patterns = append(patterns, liveRoute)
+	return instrument(mux, m), patterns
+}
+
+// liveRoute is the live feed's pattern; it authenticates in the WebSocket.
+const liveRoute = "GET /v1/live"
+
+// instrument counts requests and their durations by route pattern.
+func instrument(next http.Handler, m *metrics) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w, code: http.StatusOK}
+		next.ServeHTTP(sw, r)
+		route := r.Pattern
+		if route == "" {
+			route = "unmatched"
+		}
+		m.requests.WithLabelValues(route, strconv.Itoa(sw.code)).Inc()
+		// A live feed request lasts as long as its connection.
+		if route != liveRoute {
+			m.requestDuration.With(prometheus.Labels{"route": route}).Observe(time.Since(start).Seconds())
+		}
+	})
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	code int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.code = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+// Unwrap lets http.ResponseController reach the connection, which the
+// WebSocket upgrade needs.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// writeError replies with {"error": code, "message": message}.
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]string{"error": code, "message": message})
+}
+
+// fail replies to a failed query: 404 for errNotFound, 500 otherwise.
+func (h *handlers) fail(w http.ResponseWriter, r *http.Request, err error, what string) {
+	switch {
+	case errors.Is(err, errNotFound):
+		writeError(w, http.StatusNotFound, "not_found", what+" not found")
+	case errors.Is(err, errBusy):
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, "busy", "too many history requests at once; try again")
+	case errors.Is(err, errNoDefault):
+		writeError(w, http.StatusConflict, "no_default", "there must be exactly one default rule for this metric and severity to override")
+	default:
+		h.log.Error("request failed", slog.String("route", r.Pattern), slog.Any("error", err))
+		writeError(w, http.StatusInternalServerError, "internal", "something went wrong")
+	}
+}
+
+func queryCtx(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(r.Context(), queryTimeout)
+}
+
+func (h *handlers) me(w http.ResponseWriter, r *http.Request) {
+	p := principalFrom(r.Context())
+	writeJSON(w, http.StatusOK, map[string]string{"uid": p.uid, "email": p.email, "role": string(p.role)})
+}
+
+func (h *handlers) wards(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	wards, err := h.store.wards(ctx)
+	if err != nil {
+		h.fail(w, r, err, "")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"wards": nonNil(wards)})
+}
+
+func (h *handlers) patients(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	patients, err := h.store.patients(ctx, r.URL.Query().Get("ward"))
+	if err != nil {
+		h.fail(w, r, err, "")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"patients": nonNil(patients)})
+}
+
+func (h *handlers) patient(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	p, err := h.store.patient(ctx, r.PathValue("id"))
+	if err != nil {
+		h.fail(w, r, err, "patient")
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (h *handlers) devices(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	devices, err := h.store.devices(ctx, r.URL.Query().Get("patient"))
+	if err != nil {
+		h.fail(w, r, err, "")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": nonNil(devices)})
+}
+
+func (h *handlers) defaultThresholds(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	ts, err := h.store.defaultThresholds(ctx)
+	if err != nil {
+		h.fail(w, r, err, "")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"thresholds": nonNil(ts)})
+}
+
+func (h *handlers) thresholds(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	ts, err := h.store.effectiveThresholds(ctx, r.PathValue("id"))
+	if err != nil {
+		h.fail(w, r, err, "patient")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"thresholds": nonNil(ts)})
+}
+
+// ruleParams reads and checks the metric and severity in the path, and
+// returns their database names.
+func ruleParams(w http.ResponseWriter, r *http.Request) (metric, severity string, ok bool) {
+	metric, okMetric := metricsByName[r.PathValue("metric")]
+	severity, okSeverity := severitiesByName[r.PathValue("severity")]
+	if !okMetric || !okSeverity {
+		writeError(w, http.StatusNotFound, "not_found", "metric must be heart_rate, spo2 or temperature, and severity warning or critical")
+		return "", "", false
+	}
+	return metric, severity, true
+}
+
+func (h *handlers) setThreshold(w http.ResponseWriter, r *http.Request) {
+	metric, severity, ok := ruleParams(w, r)
+	if !ok {
+		return
+	}
+	e, err := parseEdit(r.Body, metric)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_threshold", err.Error())
+		return
+	}
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	t, err := h.store.setOverride(ctx, r.PathValue("id"), metric, severity, e.MinValue, e.MaxValue, principalFrom(r.Context()))
+	if err != nil {
+		h.fail(w, r, err, "patient")
+		return
+	}
+	h.m.thresholdEdits.WithLabelValues("set").Inc()
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (h *handlers) resetThreshold(w http.ResponseWriter, r *http.Request) {
+	metric, severity, ok := ruleParams(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	t, err := h.store.resetOverride(ctx, r.PathValue("id"), metric, severity, principalFrom(r.Context()))
+	if err != nil {
+		h.fail(w, r, err, "patient or override")
+		return
+	}
+	h.m.thresholdEdits.WithLabelValues("reset").Inc()
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (h *handlers) thresholdChanges(w http.ResponseWriter, r *http.Request) {
+	limit := 50
+	if v := r.URL.Query().Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 500 {
+			writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be a whole number from 1 to 500")
+			return
+		}
+		limit = n
+	}
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	changes, err := h.store.thresholdChanges(ctx, r.PathValue("id"), limit)
+	if err != nil {
+		h.fail(w, r, err, "patient")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"changes": nonNil(changes)})
+}
+
+func (h *handlers) history(w http.ResponseWriter, r *http.Request) {
+	from, to, bucket, msg := historyParams(r.URL.Query().Get, h.now())
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, "invalid_range", msg)
+		return
+	}
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	points, err := h.store.history(ctx, r.PathValue("id"), from, to, bucket)
+	if err != nil {
+		h.fail(w, r, err, "patient")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"from": from, "to": to, "bucket_seconds": int64(bucket / time.Second), "points": nonNil(points),
+	})
+}
+
+// historyParams reads from and to (RFC 3339; by default the hour up to now)
+// and bucket (a duration such as 1m; by default the narrowest of
+// historyBuckets that keeps the response within maxHistoryPoints). It returns
+// a message for the client if they're invalid.
+func historyParams(get func(string) string, now time.Time) (from, to time.Time, bucket time.Duration, msg string) {
+	to, from = now, now.Add(-time.Hour)
+	var err error
+	if v := get("to"); v != "" {
+		if to, err = time.Parse(time.RFC3339, v); err != nil {
+			return from, to, 0, "to must be an RFC 3339 time such as 2026-11-07T12:00:00Z"
+		}
+		if get("from") == "" {
+			from = to.Add(-time.Hour)
+		}
+	}
+	if v := get("from"); v != "" {
+		if from, err = time.Parse(time.RFC3339, v); err != nil {
+			return from, to, 0, "from must be an RFC 3339 time such as 2026-11-07T11:00:00Z"
+		}
+	}
+	span := to.Sub(from)
+	if span <= 0 || span > maxHistoryRange {
+		return from, to, 0, "from must be before to, and at most 31 days before it"
+	}
+	if v := get("bucket"); v != "" {
+		if bucket, err = time.ParseDuration(v); err != nil || bucket < time.Second || bucket%time.Second != 0 {
+			return from, to, 0, "bucket must be a whole number of seconds, at least 1s, such as 1m"
+		}
+		if bucketsIn(span, bucket) > maxHistoryPoints {
+			return from, to, 0, "bucket is too narrow for the range: at most " + strconv.Itoa(maxHistoryPoints) + " buckets"
+		}
+		return from.UTC(), to.UTC(), bucket, ""
+	}
+	bucket = historyBuckets[len(historyBuckets)-1]
+	for _, b := range historyBuckets {
+		if bucketsIn(span, b) <= maxHistoryPoints {
+			bucket = b
+			break
+		}
+	}
+	return from.UTC(), to.UTC(), bucket, ""
+}
+
+// bucketsIn is how many buckets of width b cover span, counting a partial
+// last one. Buckets start at from, so there are no others.
+func bucketsIn(span, b time.Duration) int64 {
+	return int64((span + b - 1) / b)
+}
+
+// nonNil makes an empty result encode as [] rather than null.
+func nonNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}

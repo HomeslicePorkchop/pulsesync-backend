@@ -101,26 +101,31 @@ func (rs *ruleSet) len() int {
 }
 
 // thresholds caches the rules from the thresholds table, so evaluating a
-// frame needs no database query.
+// frame needs no database query. Only run reloads them after startup, so an
+// older snapshot can never replace a newer one.
 type thresholds struct {
 	load  func(context.Context) (*ruleSet, error)
 	rules atomic.Pointer[ruleSet]
-	m     *metrics
-	log   *slog.Logger
+	// changed asks run to reload. It holds one pending request, so a burst of
+	// changes during a reload costs one more reload, not one each.
+	changed chan struct{}
+	m       *metrics
+	log     *slog.Logger
 }
 
 // newThresholds loads the rules once. The workers can't judge any frame
 // without them, so a failure here stops the service.
 func newThresholds(ctx context.Context, load func(context.Context) (*ruleSet, error), m *metrics, log *slog.Logger) (*thresholds, error) {
-	t := &thresholds{load: load, m: m, log: log}
+	t := &thresholds{load: load, changed: make(chan struct{}, 1), m: m, log: log}
 	if err := t.refresh(ctx); err != nil {
 		return nil, fmt.Errorf("workers: load thresholds: %w", err)
 	}
 	return t, nil
 }
 
-// run reloads the rules every interval until ctx is cancelled. A failed
-// reload keeps the previous copy, so a database outage doesn't stop alerting.
+// run reloads the rules every interval, and whenever listen hears of a
+// change, until ctx is cancelled. A failed reload keeps the previous copy, so
+// a database outage doesn't stop alerting.
 func (t *thresholds) run(ctx context.Context, interval time.Duration) {
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
@@ -129,11 +134,82 @@ func (t *thresholds) run(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			if err := t.refresh(ctx); err != nil && ctx.Err() == nil {
-				t.m.thresholdErrors.Inc()
-				t.log.Warn("thresholds refresh failed; keeping the previous copy", slog.Any("error", err))
-			}
+		case <-t.changed:
 		}
+		if err := t.refresh(ctx); err != nil && ctx.Err() == nil {
+			t.m.thresholdErrors.Inc()
+			t.log.Warn("thresholds refresh failed; keeping the previous copy", slog.Any("error", err))
+		}
+	}
+}
+
+// reload asks run to reload the rules, without waiting.
+func (t *thresholds) reload() {
+	select {
+	case t.changed <- struct{}{}:
+	default: // a reload is already pending
+	}
+}
+
+// thresholdsChannel is the Postgres notification channel the API announces
+// threshold changes on (#12), in the same transaction as the change.
+const thresholdsChannel = "thresholds_changed"
+
+// listen has the rules reloaded as soon as a threshold change is announced,
+// on a connection of its own, until ctx is cancelled. It reconnects after an
+// error, reloading then too in case it missed a change; the interval reload
+// in run is the fallback while it can't.
+func (t *thresholds) listen(ctx context.Context, pool *pgxpool.Pool) {
+	const firstBackoff = 100 * time.Millisecond
+	backoff := firstBackoff
+	for {
+		start := time.Now()
+		listened, err := t.listenOnce(ctx, pool)
+		if ctx.Err() != nil {
+			return
+		}
+		// Only a connection that lasted resets the backoff, so one dropped
+		// straight after LISTEN every time can't cause a reload storm.
+		if listened && time.Since(start) >= stableListen {
+			backoff = firstBackoff
+		}
+		t.m.thresholdErrors.Inc()
+		t.log.Warn("listening for threshold changes failed; reconnecting", slog.Any("error", err))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff = min(2*backoff, 5*time.Second)
+	}
+}
+
+// stableListen is how long a listening connection must last for the next
+// reconnect to start from the shortest backoff again.
+const stableListen = 30 * time.Second
+
+// listenOnce listens until the connection fails. listened reports whether it
+// got as far as listening.
+func (t *thresholds) listenOnce(ctx context.Context, pool *pgxpool.Pool) (listened bool, err error) {
+	pc, err := pool.Acquire(ctx)
+	if err != nil {
+		return false, err
+	}
+	// The connection stays subscribed, so it never goes back to the pool.
+	conn := pc.Hijack()
+	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
+	if _, err := conn.Exec(ctx, "LISTEN "+thresholdsChannel); err != nil {
+		return false, err
+	}
+	// Changes made while not listening are picked up by this reload; after
+	// that, one per notification.
+	t.reload()
+	for {
+		if _, err := conn.WaitForNotification(ctx); err != nil {
+			return true, err
+		}
+		t.m.thresholdsNotified.Inc()
+		t.reload()
 	}
 }
 

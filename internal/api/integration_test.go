@@ -1,0 +1,574 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+
+	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+)
+
+// The integration tests run the API's handlers in-process against the stack
+// from `make up` (real TimescaleDB and Kafka), with tokens signed by a test
+// key, and check the api container answers. Run them with
+// `make test-integration`; they're skipped otherwise.
+type stack struct {
+	db      *pgxpool.Pool
+	dsn     string
+	brokers []string
+	kafka   *kgo.Client
+	apiURL  string
+}
+
+func integrationStack(t *testing.T) stack {
+	t.Helper()
+	brokers, envFile := os.Getenv("KAFKA_TEST_BROKERS"), os.Getenv("INGEST_TEST_ENV_FILE")
+	for name, v := range map[string]string{"KAFKA_TEST_BROKERS": brokers, "INGEST_TEST_ENV_FILE": envFile} {
+		if v == "" {
+			t.Skipf("%s isn't set: these tests need the stack from `make up`; run `make test-integration`", name)
+		}
+	}
+	env := readEnvFile(t, envFile)
+	setting := func(k, def string) string {
+		if v, ok := os.LookupEnv(k); ok {
+			return v
+		}
+		if v := env[k]; v != "" {
+			return v
+		}
+		return def
+	}
+	// Built from the settings, never printed: it carries the password.
+	dsn := (&url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(setting("POSTGRES_USER", ""), setting("POSTGRES_PASSWORD", "")),
+		Host:     "127.0.0.1:" + setting("POSTGRES_HOST_PORT", "5432"),
+		Path:     setting("POSTGRES_DB", ""),
+		RawQuery: "sslmode=disable",
+	}).String()
+	db, err := pgxpool.New(t.Context(), dsn)
+	if err != nil {
+		t.Fatal("connect to TimescaleDB failed")
+	}
+	t.Cleanup(db.Close)
+	kafka, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(brokers, ",")...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(kafka.Close)
+	return stack{db: db, dsn: dsn, brokers: strings.Split(brokers, ","), kafka: kafka, apiURL: os.Getenv("API_TEST_URL")}
+}
+
+// readEnvFile parses KEY=value lines, ignoring comments and blank lines.
+func readEnvFile(t *testing.T, path string) map[string]string {
+	t.Helper()
+	b, err := os.ReadFile(path) //nolint:gosec // path from the environment
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{}
+	for line := range strings.Lines(string(b)) {
+		line = strings.TrimSpace(line)
+		if k, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "#") {
+			env[k] = v
+		}
+	}
+	return env
+}
+
+// testPatient adds a patient no other test or simulator uses, in a ward of its
+// own, with one device, and deletes them and their telemetry afterwards.
+func (s stack) testPatient(t *testing.T) (patient, ward, device string) {
+	t.Helper()
+	n := rand.Uint32() //nolint:gosec // not security-sensitive
+	patient, ward, device = fmt.Sprintf("it-api-pat-%08x", n), fmt.Sprintf("it-api-ward-%08x", n), fmt.Sprintf("it-api-dev-%08x", n)
+	if _, err := s.db.Exec(t.Context(), `INSERT INTO patients (id, display_name, ward) VALUES ($1, 'Integration test', $2)`, patient, ward); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(t.Context(), `INSERT INTO devices (id, patient_id) VALUES ($1, $2)`, device, patient); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = s.db.Exec(ctx, `DELETE FROM telemetry WHERE patient_id = $1`, patient)
+		_, _ = s.db.Exec(ctx, `DELETE FROM devices WHERE id = $1`, device)
+		_, _ = s.db.Exec(ctx, `DELETE FROM patients WHERE id = $1`, patient)
+	})
+	return patient, ward, device
+}
+
+// apiServer serves the API's handlers in-process. uid-c is a clinician and
+// uid-v a viewer; the feed consumes the real topics from now on.
+func (s stack) apiServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	m := newMetrics()
+	log := slog.New(slog.DiscardHandler)
+	st := newStore(s.db)
+	h := newHub(m)
+	if err := h.refreshDirectory(t.Context(), st); err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := kgo.NewClient(kgo.SeedBrokers(s.brokers...),
+		kgo.ConsumeTopics(telemetryTopic, alertsTopic, deviceStatusTopic), kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() { cancel(); consumer.Close() })
+	go newFeed(h, 5*time.Minute, m, log).run(ctx, consumer)
+	auth := testAuth(fixedStaff{"uid-c": clinician, "uid-v": viewer})
+	handler, _ := routes(&handlers{store: st, now: time.Now, m: m, log: log}, auth,
+		&live{hub: h, auth: auth, authTimeout: liveAuthTimeout, done: ctx.Done(), m: m, log: log}, m)
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func token(t *testing.T, uid string) string {
+	t.Helper()
+	return mint(t, time.Now(), func(c jwt.MapClaims, _ *jwt.Token) { c["sub"] = uid })
+}
+
+// call sends a request with uid's token (none if uid is empty) and decodes
+// the JSON reply into out, if given. It returns the status code.
+func call(t *testing.T, srv *httptest.Server, uid, method, path, body string, out any) int {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uid != "" {
+		req.Header.Set("Authorization", "Bearer "+token(t, uid))
+	}
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	if out != nil && resp.StatusCode < 300 {
+		if err := json.Unmarshal(b, out); err != nil {
+			t.Fatalf("%s %s: %v in %s", method, path, err, b)
+		}
+	}
+	return resp.StatusCode
+}
+
+func TestIntegrationREST(t *testing.T) {
+	s := integrationStack(t)
+	patient, ward, device := s.testPatient(t)
+	srv := s.apiServer(t)
+
+	var patients struct{ Patients []Patient }
+	if code := call(t, srv, "uid-v", "GET", "/v1/patients?ward="+url.QueryEscape(ward), "", &patients); code != 200 ||
+		len(patients.Patients) != 1 || patients.Patients[0].ID != patient || len(patients.Patients[0].DeviceIDs) != 1 || patients.Patients[0].DeviceIDs[0] != device {
+		t.Fatalf("GET /v1/patients?ward= = %d %+v, want the test patient with its device", code, patients)
+	}
+	var wards struct{ Wards []Ward }
+	call(t, srv, "uid-v", "GET", "/v1/wards", "", &wards)
+	found := false
+	for _, w := range wards.Wards {
+		found = found || (w.Name == ward && w.Patients == 1)
+	}
+	if !found {
+		t.Errorf("GET /v1/wards doesn't list %s with 1 patient", ward)
+	}
+	var devices struct{ Devices []Device }
+	if call(t, srv, "uid-v", "GET", "/v1/devices?patient="+patient, "", &devices); len(devices.Devices) != 1 || devices.Devices[0].ID != device {
+		t.Errorf("GET /v1/devices?patient= = %+v", devices)
+	}
+	for path, want := range map[string]int{
+		"/v1/patients/no-such-patient":            404,
+		"/v1/patients/no-such-patient/thresholds": 404,
+		"/v1/patients/no-such-patient/telemetry":  404,
+		"/v1/patients/" + patient:                 200,
+	} {
+		if code := call(t, srv, "uid-v", "GET", path, "", nil); code != want {
+			t.Errorf("GET %s = %d, want %d", path, code, want)
+		}
+	}
+	if code := call(t, srv, "", "GET", "/v1/patients", "", nil); code != 401 {
+		t.Errorf("GET /v1/patients without a token = %d, want 401", code)
+	}
+	if code := call(t, srv, "uid-nobody", "GET", "/v1/patients", "", nil); code != 403 {
+		t.Errorf("GET /v1/patients as a non-staff user = %d, want 403", code)
+	}
+}
+
+func TestIntegrationThresholdEdits(t *testing.T) {
+	s := integrationStack(t)
+	patient, _, _ := s.testPatient(t)
+	srv := s.apiServer(t)
+	listener, err := pgx.Connect(t.Context(), s.dsn)
+	if err != nil {
+		t.Fatal("connect to TimescaleDB failed")
+	}
+	t.Cleanup(func() { _ = listener.Close(context.Background()) })
+	if _, err := listener.Exec(t.Context(), "LISTEN "+thresholdsChannel); err != nil {
+		t.Fatal(err)
+	}
+	notified := func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		_, err := listener.WaitForNotification(ctx)
+		return err == nil
+	}
+	effective := func() map[string]Threshold {
+		var out struct{ Thresholds []Threshold }
+		if code := call(t, srv, "uid-v", "GET", "/v1/patients/"+patient+"/thresholds", "", &out); code != 200 {
+			t.Fatalf("GET thresholds = %d", code)
+		}
+		m := map[string]Threshold{}
+		for _, th := range out.Thresholds {
+			m[th.Metric+"/"+th.Severity] = th
+		}
+		return m
+	}
+	before := effective()
+	if len(before) != 6 || before["spo2/critical"].Source != "default" || *before["spo2/critical"].MinValue != 90 {
+		t.Fatalf("effective rules before any edit = %+v, want the six defaults", before)
+	}
+
+	path := "/v1/patients/" + patient + "/thresholds/spo2/critical"
+	if code := call(t, srv, "uid-v", "PUT", path, `{"min_value": 92, "max_value": null}`, nil); code != 403 {
+		t.Errorf("a viewer's PUT = %d, want 403", code)
+	}
+	if code := call(t, srv, "uid-c", "PUT", path, `{"min_value": 92}`, nil); code != 400 {
+		t.Errorf("a PUT without max_value = %d, want 400", code)
+	}
+	if code := call(t, srv, "uid-c", "PUT", "/v1/patients/"+patient+"/thresholds/glucose/critical", `{"min_value": 1, "max_value": null}`, nil); code != 404 {
+		t.Errorf("a PUT for an unknown metric = %d, want 404", code)
+	}
+	var set Threshold
+	if code := call(t, srv, "uid-c", "PUT", path, `{"min_value": 92, "max_value": null}`, &set); code != 200 ||
+		set.Source != "override" || *set.MinValue != 92 || set.MaxValue != nil || set.WindowSeconds != 0 {
+		t.Fatalf("PUT = %d %+v, want the override in force", code, set)
+	}
+	if !notified() {
+		t.Error("no thresholds_changed notification after the PUT")
+	}
+	after := effective()
+	if after["spo2/critical"].Source != "override" || *after["spo2/critical"].MinValue != 92 || after["spo2/warning"].Source != "default" {
+		t.Errorf("effective rules after the PUT = %+v", after)
+	}
+
+	var reset Threshold
+	if code := call(t, srv, "uid-c", "DELETE", path, "", &reset); code != 200 || reset.Source != "default" || *reset.MinValue != 90 {
+		t.Errorf("DELETE = %d %+v, want the default back", code, reset)
+	}
+	if !notified() {
+		t.Error("no thresholds_changed notification after the DELETE")
+	}
+	if code := call(t, srv, "uid-c", "DELETE", path, "", nil); code != 404 {
+		t.Errorf("a second DELETE = %d, want 404", code)
+	}
+	var changes struct{ Changes []ThresholdChange }
+	call(t, srv, "uid-v", "GET", "/v1/patients/"+patient+"/thresholds/changes", "", &changes)
+	if c := changes.Changes; len(c) != 2 || c[0].Action != "reset" || c[1].Action != "set" ||
+		*c[1].OldMin != 90 || *c[1].NewMin != 92 || *c[0].OldMin != 92 || *c[0].NewMin != 90 || c[1].ChangedBy != "uid-c" {
+		t.Errorf("changes = %+v, want the set (90 → 92) then the reset (92 → 90) by uid-c, newest first", c)
+	}
+}
+
+// TestIntegrationWorkersApplyEditsAtOnce checks that the workers container
+// applies an edit when it's announced, not at its next 30 s reload: a frame
+// that breaches only the edited bound raises an alert within seconds, and the
+// workers count the notification (so an interval reload landing in the window
+// can't make the test pass on its own).
+func TestIntegrationWorkersApplyEditsAtOnce(t *testing.T) {
+	s := integrationStack(t)
+	promURL := os.Getenv("WORKERS_TEST_PROMETHEUS_URL")
+	if promURL == "" {
+		t.Skip("WORKERS_TEST_PROMETHEUS_URL isn't set; can't check the workers were notified")
+	}
+	// A scrape taken after now includes every notification so far.
+	notifiedBefore := notifiedTotal(t, promURL, time.Now())
+	patient, _, device := s.testPatient(t)
+	srv := s.apiServer(t)
+	ends, err := kadm.NewClient(s.kafka).ListEndOffsets(t.Context(), alertsTopic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := map[string]map[int32]kgo.Offset{alertsTopic: {}}
+	ends.Each(func(o kadm.ListedOffset) { from[alertsTopic][o.Partition] = kgo.NewOffset().At(o.Offset) })
+	alerts, err := kgo.NewClient(kgo.SeedBrokers(s.brokers...), kgo.ConsumePartitions(from))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(alerts.Close)
+
+	path := "/v1/patients/" + patient + "/thresholds/spo2/critical"
+	if code := call(t, srv, "uid-c", "PUT", path, `{"min_value": 95, "max_value": null}`, nil); code != 200 {
+		t.Fatalf("PUT = %d", code)
+	}
+	edited := time.Now()
+	// Give the workers a moment to reload, well inside their 30 s interval.
+	time.Sleep(time.Second)
+	f := liveFrame(patient, 1)
+	f.DeviceId, f.Spo2Percent = device, proto.Float64(92) // above the default 90, below 95
+	b, err := proto.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.kafka.ProduceSync(t.Context(), &kgo.Record{Topic: telemetryTopic, Key: []byte(patient), Value: b}).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithDeadline(t.Context(), deadline)
+		fetches := alerts.PollFetches(ctx)
+		cancel()
+		var got *pulsesyncv1.Alert
+		fetches.EachRecord(func(r *kgo.Record) {
+			var a pulsesyncv1.Alert
+			if proto.Unmarshal(r.Value, &a) == nil && a.GetPatientId() == patient && a.GetSeverity() == pulsesyncv1.Severity_SEVERITY_CRITICAL {
+				got = &a
+			}
+		})
+		if got != nil {
+			if got.GetMetric() != pulsesyncv1.Metric_METRIC_SPO2 || got.GetThreshold() != 95 {
+				t.Errorf("alert = %v, want SpO2 92 below the edited 95", got)
+			}
+			t.Logf("alert %s after the edit", time.Since(edited).Round(time.Millisecond))
+			if n := notifiedTotal(t, promURL, time.Now()); n <= notifiedBefore {
+				t.Errorf("workers_thresholds_notified_total = %v, was %v before the edit: the alert came from an interval reload, not the notification", n, notifiedBefore)
+			}
+			return
+		}
+	}
+	t.Fatal("no critical alert under the edited bound within 9 s of the edit: the workers didn't reload on the notification")
+}
+
+// notifiedTotal waits for Prometheus to scrape the workers after since (it
+// scrapes every 5 s) and returns their workers_thresholds_notified_total.
+func notifiedTotal(t *testing.T, promURL string, since time.Time) float64 {
+	t.Helper()
+	query := func(q string) (float64, bool) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, promURL+"/api/v1/query?query="+url.QueryEscape(q), nil) //nolint:gosec // test URL from the environment
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req) //nolint:gosec // test URL from the environment
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var body struct {
+			Data struct {
+				Result []struct {
+					Value [2]any `json:"value"`
+				} `json:"result"`
+			} `json:"data"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if len(body.Data.Result) == 0 {
+			return 0, false
+		}
+		v, _ := body.Data.Result[0].Value[1].(string)
+		f, err := strconv.ParseFloat(v, 64)
+		return f, err == nil
+	}
+	const series = "sum(workers_thresholds_notified_total)"
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+		if at, ok := query("min(timestamp(workers_thresholds_notified_total))"); ok && at > float64(since.UnixMilli())/1000 {
+			if v, ok := query(series); ok {
+				return v
+			}
+		}
+	}
+	t.Fatal("Prometheus hasn't scraped the workers' workers_thresholds_notified_total in 20 s")
+	return 0
+}
+
+func TestIntegrationHistory(t *testing.T) {
+	s := integrationStack(t)
+	patient, _, device := s.testPatient(t)
+	srv := s.apiServer(t)
+	// A day of 1 Hz frames, heart rate 60 in the first half and 80 after.
+	end := time.Now().UTC().Truncate(time.Minute)
+	start := end.Add(-24 * time.Hour)
+	if _, err := s.db.Exec(t.Context(), `
+		INSERT INTO telemetry (sent_at, ingested_at, device_id, patient_id, seq, heart_rate_bpm, spo2_percent)
+		SELECT $1::timestamptz + i * interval '1 second', $1::timestamptz + i * interval '1 second', $2, $3, i,
+			CASE WHEN i < 43200 THEN 60 ELSE 80 END, 97
+		FROM generate_series(0, 86399) AS i`, start, device, patient); err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		BucketSeconds int64 `json:"bucket_seconds"`
+		Points        []HistoryPoint
+	}
+	q := "?from=" + url.QueryEscape(start.Format(time.RFC3339)) + "&to=" + url.QueryEscape(end.Format(time.RFC3339))
+	began := time.Now()
+	code := call(t, srv, "uid-v", "GET", "/v1/patients/"+patient+"/telemetry"+q, "", &out)
+	took := time.Since(began)
+	if code != 200 || out.BucketSeconds != 60 || len(out.Points) != 1440 {
+		t.Fatalf("24 h history = %d, %d s buckets, %d points; want 1-minute buckets, 1440 points", code, out.BucketSeconds, len(out.Points))
+	}
+	first, last := out.Points[0], out.Points[len(out.Points)-1]
+	if first.Count != 60 || first.HeartRate.Avg != 60 || last.HeartRate.Avg != 80 || first.SpO2.Max != 97 || first.Temperature != nil {
+		t.Errorf("first and last points = %+v, %+v", first, last)
+	}
+	// Dashboard #3: 24 hours of history loads in under a second.
+	if took > time.Second {
+		t.Errorf("24 h of history took %v, want under 1 s", took)
+	}
+	t.Logf("24 h of history (86,400 frames, 1,440 buckets) in %v", took)
+
+	// Buckets start at from, even off the minute: two full minutes, no
+	// partial buckets either side.
+	off := start.Add(30 * time.Second)
+	q = "?bucket=1m&from=" + url.QueryEscape(off.Format(time.RFC3339)) + "&to=" + url.QueryEscape(off.Add(2*time.Minute).Format(time.RFC3339))
+	if code := call(t, srv, "uid-v", "GET", "/v1/patients/"+patient+"/telemetry"+q, "", &out); code != 200 ||
+		len(out.Points) != 2 || !out.Points[0].T.Equal(off) || out.Points[0].Count != 60 || out.Points[1].Count != 60 {
+		t.Errorf("2 min from %v by 1m = %d %+v, want two full buckets starting at from", off, code, out.Points)
+	}
+}
+
+func TestIntegrationLiveFeed(t *testing.T) {
+	s := integrationStack(t)
+	patient, ward, device := s.testPatient(t)
+	srv := s.apiServer(t)
+	ws, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/live", nil)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ws.CloseNow() })
+	sendReq(t, ws, authReq(token(t, "uid-v")))
+	readEvent(t, ws)
+	sendReq(t, ws, subscribeReq(nil, []string{ward}))
+	if ev := readEvent(t, ws); len(ev.GetSubscribed().GetPatientIds()) != 1 || ev.GetSubscribed().GetPatientIds()[0] != patient {
+		t.Fatalf("subscribing to the test ward covers %v, want only the test patient", ev.GetSubscribed().GetPatientIds())
+	}
+
+	produce := func(topic string, m proto.Message) {
+		t.Helper()
+		b, err := proto.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.kafka.ProduceSync(t.Context(), &kgo.Record{Topic: topic, Key: []byte(patient), Value: b}).FirstErr(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The feed starts at the end of each partition once it has fetched, so
+	// produce until a frame comes through.
+	events := make(chan *pulsesyncv1.LiveEvent, 100)
+	go func() {
+		for {
+			_, b, err := ws.Read(t.Context())
+			if err != nil {
+				close(events)
+				return
+			}
+			var ev pulsesyncv1.LiveEvent
+			if protojson.Unmarshal(b, &ev) == nil {
+				events <- &ev
+			}
+		}
+	}()
+	next := func(d time.Duration) *pulsesyncv1.LiveEvent {
+		select {
+		case ev := <-events:
+			return ev
+		case <-time.After(d):
+			return nil
+		}
+	}
+	other, _, _ := s.testPatient(t)
+	var got *pulsesyncv1.LiveEvent
+	for seq := uint32(1); got == nil && seq <= 50; seq++ {
+		produce(telemetryTopic, liveFrame(other, seq)) // not subscribed
+		f := liveFrame(patient, seq)
+		f.DeviceId = device
+		produce(telemetryTopic, f)
+		got = next(200 * time.Millisecond)
+	}
+	if got.GetTelemetry().GetPatientId() != patient {
+		t.Fatalf("first live event = %v, want a frame for the test patient", got)
+	}
+	// Drain the frames still in flight, then an alert produced twice (a
+	// republished trigger) arrives once.
+	for drained := next(500 * time.Millisecond); drained != nil; drained = next(500 * time.Millisecond) {
+		if drained.GetTelemetry().GetPatientId() != patient {
+			t.Errorf("got a %v event, want only the test patient's frames", drained)
+		}
+	}
+	alert := &pulsesyncv1.Alert{AlertId: fmt.Sprintf("it%08x", rand.Uint32()), PatientId: patient, //nolint:gosec // not security-sensitive
+		Metric: pulsesyncv1.Metric_METRIC_SPO2, Severity: pulsesyncv1.Severity_SEVERITY_CRITICAL, Value: 84, Threshold: 90}
+	produce(alertsTopic, alert)
+	produce(alertsTopic, alert)
+	produce(deviceStatusTopic, &pulsesyncv1.DeviceStatus{DeviceId: device, State: pulsesyncv1.DeviceState_DEVICE_STATE_DISCONNECTED})
+	var kinds []string
+	for ev := next(3 * time.Second); ev != nil; ev = next(time.Second) {
+		switch {
+		case ev.GetAlert() != nil:
+			kinds = append(kinds, "alert")
+		case ev.GetDeviceStatus() != nil:
+			kinds = append(kinds, "status")
+		case ev.GetTelemetry().GetPatientId() != patient:
+			t.Errorf("got a frame for %s, which isn't subscribed", ev.GetTelemetry().GetPatientId())
+		}
+	}
+	if strings.Join(kinds, ",") != "alert,status" {
+		t.Errorf("events after the alert = %v, want one alert then the device status", kinds)
+	}
+}
+
+// TestIntegrationContainerRefusesBadTokens checks the api container (not the
+// in-process handlers) answers and checks tokens against the real Firebase
+// project's keys: a token signed by any other key gets 401.
+func TestIntegrationContainerRefusesBadTokens(t *testing.T) {
+	s := integrationStack(t)
+	if s.apiURL == "" {
+		t.Skip("API_TEST_URL isn't set")
+	}
+	for name, header := range map[string]string{
+		"no token":       "",
+		"forged token":   "Bearer " + token(t, "uid-c"),
+		"device API key": "apikey not-a-user-token",
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, s.apiURL+"/v1/me", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if header != "" {
+			req.Header.Set("Authorization", header)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s: GET /v1/me = %d, want 401", name, resp.StatusCode)
+		}
+	}
+}

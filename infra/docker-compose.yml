@@ -231,6 +231,42 @@ services:
     stop_grace_period: 35s
     restart: on-failure
 
+  # The read/config API and live WebSocket feed (#12) for the dashboard and
+  # the mobile app. Every request needs a Firebase ID token from a user on the
+  # staff list (`make seed-staff`).
+  api:
+    profiles: [app]
+    build:
+      context: ..
+      dockerfile: cmd/api/Dockerfile
+    image: pulsesync/api:dev
+    depends_on:
+      kafka:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    environment:
+      LOG_LEVEL: ${API_LOG_LEVEL:-info}
+      LOG_HASH_KEY: ${LOG_HASH_KEY:-}
+      # Must match ingest's, or the live feed drops frames ingest accepted.
+      API_MAX_SKEW: ${TELEMETRY_MAX_SKEW:-5m}
+      KAFKA_BROKERS: kafka:9092
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
+      FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-pulsesync-48c25}
+      API_LIVE_ORIGINS: ${API_LIVE_ORIGINS:-localhost:5173,127.0.0.1:5173}
+    ports:
+      # Published until Kong relays the API (#25); then only the metrics port.
+      - "127.0.0.1:${API_HOST_PORT:-8082}:8082"
+      - "127.0.0.1:${API_METRICS_HOST_PORT:-9104}:9104"
+    healthcheck:
+      test: ["CMD", "/api", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    # Longer than the API's 10 s shutdown timeout, so in-flight requests can drain.
+    stop_grace_period: 15s
+    restart: on-failure
+
   kong:
     image: kong:3.9.4@sha256:c1f5fbb80cd666b4b29b4e97875ecd64d93b01b23fb3083bc3e424b3bad5fdd5
     # Renders kong.yml with the API keys from infra/.env, then starts Kong.

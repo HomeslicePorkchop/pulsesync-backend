@@ -24,6 +24,7 @@ All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash wi
 | Kafka UI (Redpanda Console) | `redpandadata/console` | 8080 | Browse topics and messages. No authentication: only use it with synthetic data (#17). |
 | Ingest | built from `cmd/ingest` | 9101 metrics | `POST /v1/telemetry` on 8081, reachable only through Kong. `/metrics` and `/healthz` on 9101; Prometheus scrapes it as job `ingest`. |
 | Persist | built from `cmd/persist` | 9102 metrics | Stores every frame from `telemetry` in TimescaleDB (consumer group `persist`). `/metrics` and `/healthz` on 9102; Prometheus scrapes it as job `persist`. |
+| API | built from `cmd/api` | 8082, 9104 metrics | The read/config REST API and live WebSocket feed (see [API](#api) below). Published on 8082 until Kong relays it (#25). `/metrics` and `/healthz` on 9104; Prometheus scrapes it as job `api`. |
 | Stream workers | built from `cmd/workers` | none | Keep each patient's sliding windows of vitals in Redis and publish threshold alerts to `alerts` (consumer group `workers`). `/metrics` and `/healthz` on 9103 inside the compose network only, so the workers can be scaled; Prometheus scrapes every instance as job `workers`. |
 
 Images are pinned by tag and digest in `docker-compose.yml`.
@@ -93,7 +94,7 @@ docker compose -f infra/docker-compose.yml exec redis redis-cli ZRANGE 'window:{
 
 After writing a batch to the windows, the workers evaluate every frame against its patient's thresholds and publish a `pulsesync.v1.Alert` to the `alerts` topic, keyed by `patient_id`, for each new condition. Offsets are committed only after the alerts are acknowledged by Kafka.
 
-- **Thresholds** come from the `thresholds` table, reloaded every `WORKERS_THRESHOLDS_REFRESH` (30 s). A failed reload keeps the previous rules. Every vital must have a default CRITICAL rule, or the workers won't start (and a reload is rejected); rows that can't be evaluated (an unknown metric or severity, or a window longer than `WORKERS_WINDOW`) are skipped and logged as errors. Rows with `patient_id` NULL are the defaults; a patient's row with the same metric, severity and `window_seconds` replaces the default for that patient. Migration `000003` seeds:
+- **Thresholds** come from the `thresholds` table. The workers reload them as soon as the API announces a change (Postgres `NOTIFY thresholds_changed`, sent in the same transaction as the edit; `workers_thresholds_notified_total`), and every `WORKERS_THRESHOLDS_REFRESH` (30 s) in case a notification was missed. A failed reload keeps the previous rules. Every vital must have a default CRITICAL rule, or the workers won't start (and a reload is rejected); rows that can't be evaluated (an unknown metric or severity, or a window longer than `WORKERS_WINDOW`) are skipped and logged as errors. Rows with `patient_id` NULL are the defaults; a patient's row with the same metric, severity and `window_seconds` replaces the default for that patient. Migration `000003` seeds:
 
   | Metric | Severity | Rule | Alert below | Alert above |
   | --- | --- | --- | --- | --- |
@@ -122,6 +123,30 @@ docker compose -f infra/docker-compose.yml exec kafka /opt/kafka/bin/kafka-conso
 
 (Values are Protobuf-encoded; the Kafka UI shows them too.)
 
+
+## API
+
+The `api` service (`http://localhost:8082`) serves the REST API and the live feed the dashboard and mobile app use; [`api/openapi.yaml`](../api/openapi.yaml) documents every endpoint and the live feed's protocol.
+
+- **Who can use it.** Every request needs a Firebase ID token from project `FIREBASE_PROJECT_ID` (`pulsesync-48c25`), as `Authorization: Bearer <token>`, from a user in the `staff` table. No token, or an invalid or expired one, gets 401; a valid token from anyone else gets 403; 503 means Google's keys couldn't be fetched, so the token couldn't be checked (retry; don't sign the user out). Tokens are checked against Google's public keys, so the API needs no service account. **Viewers** can read everything and stream live data; **clinicians** can also edit thresholds. The staff list is reloaded every 30 s, so a removed user loses access within that (live connections are closed at their next 30 s ping).
+- **Adding a user.** Create them in the Firebase console (Authentication → Users), copy their UID, then:
+
+  ```sh
+  make seed-staff STAFF_UID=<Firebase UID> STAFF_EMAIL=nurse@example.com STAFF_ROLE=clinician  # or viewer
+  ```
+
+  To turn off public sign-up, so only accounts you create can sign in, uncheck "Enable create (sign-up)" under Authentication → Settings → User actions; the allowlist refuses anyone else anyway.
+- **Trying it with curl.** Get an ID token (valid for an hour) for a user; the script prompts for the password and the web app's API key, and prints the user's UID:
+
+  ```sh
+  scripts/firebase-token.sh nurse@example.com ~/.cache/pulsesync/token
+  curl -H "Authorization: Bearer $(cat ~/.cache/pulsesync/token)" localhost:8082/v1/patients/sim-pat-00001/thresholds
+  ```
+
+- **Thresholds.** `GET /v1/patients/{id}/thresholds` returns the rules in force for a patient, each marked `default` or `override`. `PUT /v1/patients/{id}/thresholds/{metric}/{severity}` with `{"min_value": …, "max_value": …}` overrides a default rule for that patient, keeping its window; both bounds are required (`null` for none), since an override replaces the default's bounds entirely. `DELETE` on the same path restores the default. Every change is recorded in `threshold_changes` (`GET …/thresholds/changes`), with the editor's UID, role and email (only if Firebase verified it); the records are kept even if the patient or the staff row is deleted. Changes reach the stream workers within about a second.
+- **History.** `GET /v1/patients/{id}/telemetry?from=&to=` returns each vital's average, minimum and maximum per time bucket, chosen to give at most 1,500 points (24 h: 1-minute buckets; 86,400 frames in about 65 ms). Buckets start at `from`. At most two history queries run at once, so long ranges can't take every database connection; a request that can't start one within 10 s gets 503 `busy`.
+- **Live feed.** `GET /v1/live` upgrades to a WebSocket that sends a subscriber's patients' telemetry, alerts (once per `alert_id`) and device status as protojson `pulsesync.v1.LiveEvent`s. The client authenticates with its first message, not a header or the URL: browsers can't set headers on a WebSocket, and Kong logs URLs. Browsers may connect only from `API_LIVE_ORIGINS` (the dashboard's dev server, `localhost:5173`, by default). Each API instance reads the topics itself, without a consumer group, from the newest record.
+- **Metrics:** `api_requests_total{route,code}`, `api_request_duration_seconds` (not for `/v1/live`, whose requests last as long as the connection), `api_auth_failures_total{reason}`, `api_threshold_edits_total`, `api_live_connections`, `api_live_events_sent_total{type}`, `api_live_delay_seconds` (from `ingested_at` to a live event being queued) and `api_live_closed_total{reason}`.
 
 ## Simulated devices
 
