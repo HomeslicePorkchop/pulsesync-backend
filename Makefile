@@ -13,15 +13,15 @@ SIM_WARDS   ?= 4
 # The API user added by seed-staff (see infra/seed-staff.sql).
 STAFF_ROLE ?= clinician
 
-# Where test-integration finds the stack started by `make up`. Telemetry goes
-# through Kong; the fleet's API key is read from infra/.env by the tests.
+# Where test-integration finds the stack started by `make up`. Telemetry and
+# the API go through Kong; the fleet's API key is read from infra/.env by the tests.
 INGEST_TEST_URL         ?= http://127.0.0.1:8000
 INGEST_TEST_METRICS_URL ?= http://127.0.0.1:9101
 PERSIST_TEST_METRICS_URL ?= http://127.0.0.1:9102
 WORKERS_TEST_REDIS_ADDR ?= 127.0.0.1:6379
 WORKERS_TEST_PROMETHEUS_URL ?= http://127.0.0.1:9090
 KAFKA_TEST_BROKERS      ?= 127.0.0.1:9094
-API_TEST_URL            ?= http://127.0.0.1:8082
+API_TEST_URL            ?= http://127.0.0.1:8000
 
 # Git ref that proto-breaking compares the schemas against.
 BREAKING_AGAINST ?= main

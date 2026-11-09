@@ -44,8 +44,8 @@ info:
 
     Browsers may connect only from the origins in `API_LIVE_ORIGINS`.
 servers:
-  - url: http://localhost:8082
-    description: Local compose stack (until Kong relays the API, #25)
+  - url: http://localhost:8000
+    description: Local compose stack, through Kong
 security:
   - firebase: []
 
@@ -67,6 +67,7 @@ paths:
                   email: { type: string, description: The token's email if Firebase verified it; otherwise empty }
                   role: { $ref: "#/components/schemas/Role" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -88,6 +89,7 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/Ward" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -114,6 +116,7 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/Patient" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -131,6 +134,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Patient" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -158,6 +162,7 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/Device" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -173,6 +178,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Thresholds" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -194,6 +200,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Thresholds" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -234,6 +241,7 @@ paths:
               schema: { $ref: "#/components/schemas/Threshold" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -254,6 +262,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Threshold" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -288,6 +297,7 @@ paths:
                     items: { $ref: "#/components/schemas/ThresholdChange" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -337,6 +347,7 @@ paths:
                     items: { $ref: "#/components/schemas/HistoryPoint" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -355,6 +366,7 @@ paths:
         "101": { description: Switching to the WebSocket protocol }
         "403": { description: A browser origin not in API_LIVE_ORIGINS }
         "426": { description: Not a WebSocket upgrade request }
+        "429": { description: "From Kong: the client's IP is over the live feed's per-minute upgrade limit (API_LIVE_RATE_LIMIT); wait Retry-After seconds" }
 
 components:
   securitySchemes:
@@ -391,6 +403,22 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
+    TooManyRequests:
+      description: |
+        From Kong, not the API: the client's IP is over the REST routes'
+        per-minute limit (`API_RATE_LIMIT`). Wait `Retry-After` seconds. The
+        body is Kong's, so it has `message` but no `error`.
+      headers:
+        Retry-After:
+          schema: { type: integer }
+          description: Seconds until the limit resets
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [message]
+            properties:
+              message: { type: string, example: API rate limit exceeded }
     Forbidden:
       description: The user isn't on staff, or isn't a clinician
       content:
