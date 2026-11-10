@@ -26,7 +26,7 @@ API_TEST_URL            ?= http://127.0.0.1:8000
 # Git ref that proto-breaking compares the schemas against.
 BREAKING_AGAINST ?= main
 
-.PHONY: all build $(SERVICES) test test-integration lint vet proto proto-generate proto-check proto-breaking up down seed-sim seed-staff docker clean
+.PHONY: all build $(SERVICES) test test-integration lint vet proto proto-generate proto-check proto-ts-check proto-breaking up down seed-sim seed-staff docker clean
 
 all: build
 
@@ -78,6 +78,11 @@ proto-check:
 		git status --porcelain -- gen; \
 		exit 1; \
 	fi
+
+## proto-ts-check: fail if plain Node can't import the generated TypeScript in gen/ts (needs npm)
+proto-ts-check:
+	cd gen/ts && npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/
+	node scripts/check-ts-import.mjs
 
 ## proto-breaking: fail on breaking schema changes since BREAKING_AGAINST (default: main)
 proto-breaking: export BREAKING_AGAINST := $(BREAKING_AGAINST)
