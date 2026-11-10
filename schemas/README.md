@@ -15,6 +15,7 @@ Vitals carry their unit in the field name (`heart_rate_bpm`, `spo2_percent`, `te
 
 - `make proto` formats and lints the schemas, then regenerates Go, TypeScript, Dart and Python code into `gen/` (see [gen/README.md](../gen/README.md) for how each consumer depends on it). Commit the regenerated code with the schema change.
 - CI runs `make proto-check`, which fails if the schemas are unformatted, fail `buf lint` (STANDARD rules), or `gen/` doesn't match a fresh generation.
+- CI also runs `make proto-ts-check` (needs npm), which imports the generated TypeScript with plain Node.
 - CI runs `make proto-breaking`, which fails on wire- or source-breaking changes (`buf breaking`, FILE rules) compared with the PR's base. To make a breaking change, add a new package version (`pulsesync.v2`) instead of editing `v1`.
 
 `roundtrip_test.go` checks that the generated Go code encodes and decodes each message.

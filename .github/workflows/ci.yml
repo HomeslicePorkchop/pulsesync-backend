@@ -60,6 +60,10 @@ jobs:
       - name: format, lint and check gen/ is up to date
         run: make proto-check
 
+      # The runner's preinstalled Node; the generated code needs ES modules only.
+      - name: check plain Node can import gen/ts
+        run: node --version && make proto-ts-check
+
       - name: check for breaking schema changes
         env:
           # PRs compare against their base commit; pushes to main against the previous main.
