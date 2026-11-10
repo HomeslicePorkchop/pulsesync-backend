@@ -255,8 +255,7 @@ services:
       FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-pulsesync-48c25}
       API_LIVE_ORIGINS: ${API_LIVE_ORIGINS:-localhost:5173,127.0.0.1:5173}
     ports:
-      # Published until Kong relays the API (#25); then only the metrics port.
-      - "127.0.0.1:${API_HOST_PORT:-8082}:8082"
+      # Only the metrics port: clients reach the API through Kong (#25).
       - "127.0.0.1:${API_METRICS_HOST_PORT:-9104}:9104"
     healthcheck:
       test: ["CMD", "/api", "healthcheck"]
@@ -276,6 +275,10 @@ services:
       KONG_DATABASE: "off"
       SIM_FLEET_API_KEY: ${SIM_FLEET_API_KEY:?}
       SIM_FLEET_RATE_LIMIT: ${SIM_FLEET_RATE_LIMIT:-20000}
+      # The dashboard's routes to the API (#25): CORS origins and per-IP limits.
+      DASHBOARD_ORIGINS: ${DASHBOARD_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      API_RATE_LIMIT: ${API_RATE_LIMIT:-600}
+      API_LIVE_RATE_LIMIT: ${API_LIVE_RATE_LIMIT:-30}
       # Reject large bodies with 413 before Kong buffers them (to disk). Ingest
       # accepts at most 4 KiB; Kong's default is unlimited.
       KONG_NGINX_HTTP_CLIENT_MAX_BODY_SIZE: 8k

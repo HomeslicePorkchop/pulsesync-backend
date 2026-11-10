@@ -3,7 +3,7 @@
 # token (valid for an hour) to a file, for trying the API with curl:
 #
 #   scripts/firebase-token.sh user@example.com ~/.cache/pulsesync/token
-#   curl -H "Authorization: Bearer $(cat ~/.cache/pulsesync/token)" localhost:8082/v1/me
+#   curl -H "Authorization: Bearer $(cat ~/.cache/pulsesync/token)" localhost:8000/v1/me
 #
 # It prompts for the password without echoing it, and never prints the token.
 # It prints the user's Firebase UID, which `make seed-staff` needs.

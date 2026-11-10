@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -37,7 +38,13 @@ type stack struct {
 	dsn     string
 	brokers []string
 	kafka   *kgo.Client
-	apiURL  string
+	// apiURL is the api container through Kong (#25).
+	apiURL   string
+	fleetKey string
+	// dashboardOrigins and liveOrigins are Kong's CORS origins and the API's
+	// live feed origins, as configured for the stack.
+	dashboardOrigins []string
+	liveOrigins      []string
 }
 
 func integrationStack(t *testing.T) stack {
@@ -50,7 +57,7 @@ func integrationStack(t *testing.T) stack {
 	}
 	env := readEnvFile(t, envFile)
 	setting := func(k, def string) string {
-		if v, ok := os.LookupEnv(k); ok {
+		if v := os.Getenv(k); v != "" {
 			return v
 		}
 		if v := env[k]; v != "" {
@@ -76,7 +83,10 @@ func integrationStack(t *testing.T) stack {
 		t.Fatal(err)
 	}
 	t.Cleanup(kafka.Close)
-	return stack{db: db, dsn: dsn, brokers: strings.Split(brokers, ","), kafka: kafka, apiURL: os.Getenv("API_TEST_URL")}
+	return stack{db: db, dsn: dsn, brokers: strings.Split(brokers, ","), kafka: kafka, apiURL: os.Getenv("API_TEST_URL"), fleetKey: env["SIM_FLEET_API_KEY"],
+		dashboardOrigins: strings.Split(setting("DASHBOARD_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"), ","),
+		liveOrigins:      strings.Split(setting("API_LIVE_ORIGINS", "localhost:5173,127.0.0.1:5173"), ","),
+	}
 }
 
 // readEnvFile parses KEY=value lines, ignoring comments and blank lines.
@@ -572,24 +582,29 @@ func TestIntegrationLiveFeed(t *testing.T) {
 }
 
 // TestIntegrationContainerRefusesBadTokens checks the api container (not the
-// in-process handlers) answers and checks tokens against the real Firebase
-// project's keys: a token signed by any other key gets 401.
+// in-process handlers) answers through Kong and checks tokens against the
+// real Firebase project's keys: a token signed by any other key gets 401, and
+// so does a device's fleet key, which only Kong's telemetry route accepts.
 func TestIntegrationContainerRefusesBadTokens(t *testing.T) {
 	s := integrationStack(t)
 	if s.apiURL == "" {
 		t.Skip("API_TEST_URL isn't set")
 	}
-	for name, header := range map[string]string{
-		"no token":       "",
-		"forged token":   "Bearer " + token(t, "uid-c"),
-		"device API key": "apikey not-a-user-token",
+	if s.fleetKey == "" {
+		t.Fatal("infra/.env has no SIM_FLEET_API_KEY; run `make up`")
+	}
+	for name, header := range map[string][2]string{
+		"no token":          {},
+		"forged token":      {"Authorization", "Bearer " + token(t, "uid-c")},
+		"non-Bearer scheme": {"Authorization", "apikey not-a-user-token"},
+		"fleet key header":  {"apikey", s.fleetKey},
 	} {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, s.apiURL+"/v1/me", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if header != "" {
-			req.Header.Set("Authorization", header)
+		if header[0] != "" {
+			req.Header.Set(header[0], header[1])
 		}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -598,6 +613,120 @@ func TestIntegrationContainerRefusesBadTokens(t *testing.T) {
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Errorf("%s: GET /v1/me = %d, want 401", name, resp.StatusCode)
+		}
+	}
+}
+
+// TestIntegrationKongCORS checks Kong answers the dashboard's preflights for
+// the API only for the configured origins (DASHBOARD_ORIGINS), and that the
+// API's own answers carry the CORS headers the dashboard needs to read them.
+func TestIntegrationKongCORS(t *testing.T) {
+	s := integrationStack(t)
+	if s.apiURL == "" {
+		t.Skip("API_TEST_URL isn't set")
+	}
+	allowed := s.dashboardOrigins[0]
+	cors := func(method, origin string) (int, http.Header) {
+		t.Helper()
+		path := "/v1/me"
+		if method == http.MethodOptions {
+			path = "/v1/patients/sim-pat-00001/thresholds/spo2/critical"
+		}
+		req, err := http.NewRequestWithContext(t.Context(), method, s.apiURL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", origin)
+		if method == http.MethodOptions {
+			req.Header.Set("Access-Control-Request-Method", http.MethodPut)
+			req.Header.Set("Access-Control-Request-Headers", "authorization,content-type")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode, resp.Header
+	}
+
+	code, header := cors(http.MethodOptions, allowed)
+	for h, want := range map[string]string{
+		"Access-Control-Allow-Origin":  allowed,
+		"Access-Control-Allow-Methods": "GET,PUT,DELETE",
+		"Access-Control-Allow-Headers": "Authorization,Content-Type",
+	} {
+		if got := header.Get(h); got != want {
+			t.Errorf("preflight from %s: %s = %q, want %q", allowed, h, got, want)
+		}
+	}
+	if code != http.StatusOK {
+		t.Errorf("preflight from %s = %d, want 200", allowed, code)
+	}
+	for _, origin := range []string{"http://evil.example", allowed + "0"} {
+		if slices.Contains(s.dashboardOrigins, origin) {
+			continue
+		}
+		if _, header := cors(http.MethodOptions, origin); header.Get("Access-Control-Allow-Origin") != "" {
+			t.Errorf("preflight from %s: Access-Control-Allow-Origin = %q, want none", origin, header.Get("Access-Control-Allow-Origin"))
+		}
+	}
+
+	// A request without a token reaches the API, whose 401 the dashboard
+	// can only read with the CORS headers.
+	code, header = cors(http.MethodGet, allowed)
+	if code != http.StatusUnauthorized {
+		t.Errorf("GET from %s without a token = %d, want 401", allowed, code)
+	}
+	if got := header.Get("Access-Control-Allow-Origin"); got != allowed {
+		t.Errorf("GET from %s: Access-Control-Allow-Origin = %q, want %q", allowed, got, allowed)
+	}
+	if got := header.Get("Access-Control-Expose-Headers"); !strings.Contains(got, "Retry-After") {
+		t.Errorf("GET from %s: Access-Control-Expose-Headers = %q, want Retry-After in it", allowed, got)
+	}
+	if got := header.Values("Vary"); !slices.Contains(strings.Split(strings.ReplaceAll(strings.Join(got, ","), " ", ""), ","), "Origin") {
+		t.Errorf("GET from %s: Vary = %q, want Origin", allowed, got)
+	}
+}
+
+// TestIntegrationKongLiveFeed checks Kong relays the live feed's WebSocket
+// upgrade to the api container, which then checks the first message's token.
+func TestIntegrationKongLiveFeed(t *testing.T) {
+	s := integrationStack(t)
+	if s.apiURL == "" {
+		t.Skip("API_TEST_URL isn't set")
+	}
+	ws, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(s.apiURL, "http")+"/v1/live", nil)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ws.CloseNow() })
+	sendReq(t, ws, authReq(token(t, "uid-c")))
+	if _, _, err := ws.Read(t.Context()); websocket.CloseStatus(err) != 4401 {
+		t.Errorf("a forged token through Kong: read = %v, want close 4401", err)
+	}
+
+	// Kong rewrites Host, so the API's origin check rests on
+	// API_LIVE_ORIGINS alone: a browser elsewhere is refused before auth.
+	for origin, want := range map[string]int{
+		"http://" + s.liveOrigins[0]: http.StatusSwitchingProtocols,
+		"http://evil.example":        http.StatusForbidden,
+	} {
+		ws, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(s.apiURL, "http")+"/v1/live",
+			&websocket.DialOptions{HTTPHeader: http.Header{"Origin": {origin}}})
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if ws != nil {
+			_ = ws.CloseNow()
+		}
+		if resp == nil {
+			t.Fatalf("upgrade from %s: %v", origin, err)
+		}
+		if resp.StatusCode != want {
+			t.Errorf("upgrade from %s through Kong = %d, want %d", origin, resp.StatusCode, want)
 		}
 	}
 }

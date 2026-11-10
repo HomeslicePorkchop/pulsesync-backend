@@ -18,13 +18,13 @@ All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash wi
 | Kafka (KRaft, no ZooKeeper) | `apache/kafka` | 9094 | Containers use `kafka:9092`; host processes use `localhost:9094`. Auto topic creation is off. |
 | Redis | `redis` | 6379 | Password `REDIS_PASSWORD`; append-only persistence. |
 | TimescaleDB (PostgreSQL 18) | `timescale/timescaledb` | 5432 | User/password/database from `infra/.env`. |
-| Kong (DB-less) | `kong` | 8000 proxy | Routes `POST /v1/telemetry` to ingest, with fleet API keys and rate limiting (see [Kong](#kong) below). The admin API isn't published (it has no auth and accepts cross-origin requests); inspect it from inside the container (see below). |
+| Kong (DB-less) | `kong` | 8000 proxy | Routes `POST /v1/telemetry` to ingest, with fleet API keys and rate limiting, and relays the dashboard's API and live feed to `api` (see [Kong](#kong) below). The admin API isn't published (it has no auth and accepts cross-origin requests); inspect it from inside the container (see below). |
 | Prometheus | `prom/prometheus` | 9090 | Scrape config in `prometheus/prometheus.yml`; 7-day retention. |
 | Grafana | `grafana/grafana` | 3000 | Log in as `admin` / `GRAFANA_ADMIN_PASSWORD`. The "PulseSync stack overview" dashboard is provisioned from `grafana/dashboards/`. |
 | Kafka UI (Redpanda Console) | `redpandadata/console` | 8080 | Browse topics and messages. No authentication: only use it with synthetic data (#17). |
 | Ingest | built from `cmd/ingest` | 9101 metrics | `POST /v1/telemetry` on 8081, reachable only through Kong. `/metrics` and `/healthz` on 9101; Prometheus scrapes it as job `ingest`. |
 | Persist | built from `cmd/persist` | 9102 metrics | Stores every frame from `telemetry` in TimescaleDB (consumer group `persist`). `/metrics` and `/healthz` on 9102; Prometheus scrapes it as job `persist`. |
-| API | built from `cmd/api` | 8082, 9104 metrics | The read/config REST API and live WebSocket feed (see [API](#api) below). Published on 8082 until Kong relays it (#25). `/metrics` and `/healthz` on 9104; Prometheus scrapes it as job `api`. |
+| API | built from `cmd/api` | 9104 metrics | The read/config REST API and live WebSocket feed (see [API](#api) below), on 8082, reachable only through Kong. `/metrics` and `/healthz` on 9104; Prometheus scrapes it as job `api`. |
 | Stream workers | built from `cmd/workers` | none | Keep each patient's sliding windows of vitals in Redis and publish threshold alerts to `alerts` (consumer group `workers`). `/metrics` and `/healthz` on 9103 inside the compose network only, so the workers can be scaled; Prometheus scrapes every instance as job `workers`. |
 
 Images are pinned by tag and digest in `docker-compose.yml`.
@@ -38,11 +38,15 @@ docker compose -f infra/docker-compose.yml exec kong resty -e \
 
 ## Kong
 
-Kong's config is `kong/kong.yml`. It's a template: `kong/render.sh` fills in the `SIM_FLEET_*` placeholders from `infra/.env` when the container starts, then starts Kong. Kong can't read key-auth credentials from environment references, and the keys must stay out of git.
+Kong's config is `kong/kong.yml`. It's a template: `kong/render.sh` fills in the `SIM_FLEET_*`, `DASHBOARD_ORIGINS` and `API_*_RATE_LIMIT` placeholders from `infra/.env` when the container starts, then starts Kong. Kong can't read key-auth credentials from environment references, and the keys must stay out of git.
 
 - **Devices authenticate per fleet.** Each fleet is a Kong consumer with one API key, sent in the `apikey` header (Kong ignores a key in the URL, since its access log records URLs). A request with no key or a wrong one gets `401` and never reaches ingest. Kong strips the key before forwarding, and passes the fleet's name to ingest in `X-Consumer-Username`.
 - **The simulator's fleet** is the consumer `sim`, with the key `SIM_FLEET_API_KEY` that `make up` generates in `infra/.env`. Give it to [pulsesync-sim-bench](https://github.com/HomeslicePorkchop/pulsesync-sim-bench) as `PULSESYNC_API_KEY`; its default URL, `http://localhost:8000/v1/telemetry`, is Kong. If your `infra/.env` predates the key, `make up` adds it.
-- **Only `POST /v1/telemetry` is routed.** Any other method or path gets `404` from Kong, and a body over 8 KiB gets `413` before it is forwarded.
+- **Routes.** `POST /v1/telemetry` goes to ingest. The API's REST prefixes (`/v1/me`, `/v1/wards`, `/v1/patients`, `/v1/devices`, `/v1/thresholds`) and the live feed (`GET /v1/live`) go to `api`, as the Kong services `api` and `api-live`. Any other method or path gets `404` (from Kong, or from the API for an unknown path under one of its prefixes), and a body over 8 KiB gets `413` before it is forwarded.
+- **The API's routes have no key-auth.** Kong passes `Authorization` through and the API checks the Firebase ID token itself (see [API](#api)), so a request with no token, a bad one, or only a device's fleet key gets `401` from the API.
+- **CORS.** Kong answers browser preflights for the REST routes itself, allowing only the origins in `DASHBOARD_ORIGINS` (default `http://localhost:5173,http://127.0.0.1:5173`, the dashboard's dev server); a preflight from any other origin gets no `Access-Control-Allow-Origin`. It allows `GET`, `PUT` and `DELETE` with `Authorization` and `Content-Type`, without credentials (tokens never go in cookies). The live feed has no CORS: browsers don't preflight WebSockets, and the API checks `Origin` against `API_LIVE_ORIGINS`, so keep the two lists in step.
+- **The API's routes are rate-limited per client IP,** separately from telemetry: `API_RATE_LIMIT` REST requests per minute (default 600) and `API_LIVE_RATE_LIMIT` live-feed upgrades per minute (default 30, which bounds connections that never authenticate). Over a limit, Kong replies `429` with `Retry-After` and a `{"message": …}` body. Everyone behind one address shares its budget: on a dev machine the dashboard and `make test-integration` count together, and so would every workstation behind a hospital's NAT. Kong counts the address that connects to it, so behind a load balancer (#15) it needs `trusted_ips` and `real_ip_header` set to see the client's.
+- **Live-feed timeouts.** `api-live` allows 75 s between reads or writes; the API pings every 30 s, so an idle feed stays open (checked for 5+ minutes through Kong).
 - **Each fleet is rate-limited** to `SIM_FLEET_RATE_LIMIT` requests per second (default 20,000, twice Experiment 2's peak), counted per Kong node. Over the limit, Kong replies `429` with `Retry-After`. Responses carry `X-RateLimit-Limit-Second` and `X-RateLimit-Remaining-Second`.
 - **To add a fleet** (for example one per load generator), add a consumer with its own key placeholder in `kong.yml`, check and substitute it in `render.sh`, pass it in `docker-compose.yml` and add it to `.env.example` with the value `generate`.
 
@@ -60,6 +64,15 @@ So Kong adds about 0.5 ms at the median (0.3–0.6 ms across runs) and under 1 m
 ```promql
 histogram_quantile(0.99, sum by (le) (rate(kong_kong_latency_ms_bucket{service="ingest"}[1m])))
 ```
+
+For the API (#25), measured the same way: a client inside the compose network sent `GET /v1/me` with a real Firebase ID token at 20 requests/s for 20 s, once directly to the API and once through Kong, two runs each (all 200s):
+
+| Path | p50 | p90 | p99 |
+| --- | --- | --- | --- |
+| Directly to the API | 0.63–0.64 ms | 0.70–0.72 ms | 0.79 ms |
+| Through Kong | 1.37–1.38 ms | 1.50–1.51 ms | 1.73–1.76 ms |
+
+So Kong adds about 0.75 ms at the median and under 1 ms at p99, and all 1,209 requests in `kong_kong_latency_ms{service="api"}` spent 1 ms or less in Kong. Use `service="api"` in the query above for the REST routes (`api-live` for the live feed, whose requests last as long as the connection).
 
 ## Stored telemetry
 
@@ -126,7 +139,7 @@ docker compose -f infra/docker-compose.yml exec kafka /opt/kafka/bin/kafka-conso
 
 ## API
 
-The `api` service (`http://localhost:8082`) serves the REST API and the live feed the dashboard and mobile app use; [`api/openapi.yaml`](../api/openapi.yaml) documents every endpoint and the live feed's protocol.
+The `api` service, reached through Kong at `http://localhost:8000`, serves the REST API and the live feed the dashboard and mobile app use; [`api/openapi.yaml`](../api/openapi.yaml) documents every endpoint and the live feed's protocol.
 
 - **Who can use it.** Every request needs a Firebase ID token from project `FIREBASE_PROJECT_ID` (`pulsesync-48c25`), as `Authorization: Bearer <token>`, from a user in the `staff` table. No token, or an invalid or expired one, gets 401; a valid token from anyone else gets 403; 503 means Google's keys couldn't be fetched, so the token couldn't be checked (retry; don't sign the user out). Tokens are checked against Google's public keys, so the API needs no service account. **Viewers** can read everything and stream live data; **clinicians** can also edit thresholds. The staff list is reloaded every 30 s, so a removed user loses access within that (live connections are closed at their next 30 s ping).
 - **Adding a user.** Create them in the Firebase console (Authentication → Users), copy their UID, then:
@@ -140,11 +153,11 @@ The `api` service (`http://localhost:8082`) serves the REST API and the live fee
 
   ```sh
   scripts/firebase-token.sh nurse@example.com ~/.cache/pulsesync/token
-  curl -H "Authorization: Bearer $(cat ~/.cache/pulsesync/token)" localhost:8082/v1/patients/sim-pat-00001/thresholds
+  curl -H "Authorization: Bearer $(cat ~/.cache/pulsesync/token)" localhost:8000/v1/patients/sim-pat-00001/thresholds
   ```
 
 - **Thresholds.** `GET /v1/patients/{id}/thresholds` returns the rules in force for a patient, each marked `default` or `override`. `PUT /v1/patients/{id}/thresholds/{metric}/{severity}` with `{"min_value": …, "max_value": …}` overrides a default rule for that patient, keeping its window; both bounds are required (`null` for none), since an override replaces the default's bounds entirely. `DELETE` on the same path restores the default. Every change is recorded in `threshold_changes` (`GET …/thresholds/changes`), with the editor's UID, role and email (only if Firebase verified it); the records are kept even if the patient or the staff row is deleted. Changes reach the stream workers within about a second.
-- **History.** `GET /v1/patients/{id}/telemetry?from=&to=` returns each vital's average, minimum and maximum per time bucket, chosen to give at most 1,500 points (24 h: 1-minute buckets; 86,400 frames in about 65 ms). Buckets start at `from`. At most two history queries run at once, so long ranges can't take every database connection; a request that can't start one within 10 s gets 503 `busy`.
+- **History.** `GET /v1/patients/{id}/telemetry?from=&to=` returns each vital's average, minimum and maximum per time bucket, chosen to give at most 1,500 points (24 h: 1-minute buckets; 86,400 frames in about 65 ms). Buckets start at `from`. At most two history queries run at once, so long ranges can't take every database connection; a request that can't start one within 5 s gets 503 `busy`.
 - **Live feed.** `GET /v1/live` upgrades to a WebSocket that sends a subscriber's patients' telemetry, alerts (once per `alert_id`) and device status as protojson `pulsesync.v1.LiveEvent`s. The client authenticates with its first message, not a header or the URL: browsers can't set headers on a WebSocket, and Kong logs URLs. Browsers may connect only from `API_LIVE_ORIGINS` (the dashboard's dev server, `localhost:5173`, by default). Each API instance reads the topics itself, without a consumer group, from the newest record.
 - **Metrics:** `api_requests_total{route,code}`, `api_request_duration_seconds` (not for `/v1/live`, whose requests last as long as the connection), `api_auth_failures_total{reason}`, `api_threshold_edits_total`, `api_live_connections`, `api_live_events_sent_total{type}`, `api_live_delay_seconds` (from `ingested_at` to a live event being queued) and `api_live_closed_total{reason}`.
 

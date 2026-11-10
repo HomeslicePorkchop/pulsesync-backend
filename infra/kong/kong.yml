@@ -39,6 +39,73 @@ services:
               limit_by: consumer
               policy: local
 
+  # The dashboard's REST calls, relayed to the read/config API (#12). Kong
+  # passes Authorization through and the API checks the Firebase ID token
+  # itself, so there's no key-auth here: a device's fleet key gets 401 like
+  # any other request without a token.
+  - name: api
+    url: http://api:8082
+    # At most one retry. nginx retries after a connect error, but also re-sends
+    # a GET, PUT or DELETE after a timeout or reset, so a timed-out edit can
+    # write one more audit row (with Kong's default of 5, up to five more).
+    retries: 1
+    # Longer than the API's 10 s query timeout, so the API answers first.
+    connect_timeout: 2000
+    read_timeout: 30000
+    write_timeout: 30000
+    routes:
+      - name: api-rest
+        # The API's REST prefixes (api/openapi.yaml). Telemetry and the live
+        # feed have their own routes.
+        paths: [/v1/me, /v1/wards, /v1/patients, /v1/devices, /v1/thresholds]
+        strip_path: false
+        methods: [GET, PUT, DELETE, OPTIONS]
+        plugins:
+          # Answers preflights itself (they never reach the API), and only
+          # for the dashboard's origins. Tokens go in Authorization, never in
+          # cookies, so credentials stay off.
+          - name: cors
+            config:
+              origins: [${DASHBOARD_ORIGINS}]
+              methods: [GET, PUT, DELETE]
+              headers: [Authorization, Content-Type]
+              exposed_headers: [Retry-After, WWW-Authenticate]
+              credentials: false
+              max_age: 600
+          # Per client IP, separate from the fleets' telemetry limit. Kong
+          # sees the connecting address, so behind a load balancer (#15) it
+          # needs trusted_ips and real_ip_header to see the client's.
+          - name: rate-limiting
+            config:
+              minute: ${API_RATE_LIMIT}
+              limit_by: ip
+              policy: local
+
+  # The live WebSocket feed (GET /v1/live). Kong proxies the upgrade on a
+  # normal route; the timeouts are the longest gap between reads or writes,
+  # and the API pings every 30 s, so an idle feed stays open.
+  - name: api-live
+    url: http://api:8082
+    retries: 1
+    connect_timeout: 2000
+    read_timeout: 75000
+    write_timeout: 75000
+    routes:
+      - name: live
+        paths: ["~/v1/live$"]
+        strip_path: false
+        methods: [GET]
+        # No cors plugin: browsers don't preflight WebSockets, and the API
+        # checks Origin against API_LIVE_ORIGINS itself.
+        plugins:
+          # Bounds upgrades that never authenticate: each holds a connection
+          # for the API's 5 s auth timeout.
+          - name: rate-limiting
+            config:
+              minute: ${API_LIVE_RATE_LIMIT}
+              limit_by: ip
+              policy: local
+
 # One consumer per device fleet. To add a fleet, add a consumer with its own
 # key variable here and in render.sh, .env.example and docker-compose.yml.
 consumers:
