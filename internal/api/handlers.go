@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -49,6 +52,10 @@ func routes(h *handlers, auth *authenticator, live http.Handler, m *metrics) (ht
 		patterns = append(patterns, pattern)
 	}
 	handle("GET /v1/me", h.me)
+	handle("POST /v1/me/fcm-tokens", h.registerToken)
+	handle("DELETE /v1/me/fcm-tokens", h.unregisterToken)
+	handle("GET /v1/me/follows", h.follows)
+	handle("PUT /v1/me/follows", h.setFollows)
 	handle("GET /v1/wards", h.wards)
 	handle("GET /v1/patients", h.patients)
 	handle("GET /v1/patients/{id}", h.patient)
@@ -114,12 +121,17 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 
 // fail replies to a failed query: 404 for errNotFound, 500 otherwise.
 func (h *handlers) fail(w http.ResponseWriter, r *http.Request, err error, what string) {
+	var unknown *unknownFollowsError
 	switch {
 	case errors.Is(err, errNotFound):
 		writeError(w, http.StatusNotFound, "not_found", what+" not found")
 	case errors.Is(err, errBusy):
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusServiceUnavailable, "busy", "too many history requests at once; try again")
+	case errors.Is(err, errNotStaff):
+		writeError(w, http.StatusForbidden, "forbidden", "this user isn't allowed to use the API")
+	case errors.As(err, &unknown):
+		writeError(w, http.StatusBadRequest, "unknown_follows", unknownMessage(unknown))
 	case errors.Is(err, errNoDefault):
 		writeError(w, http.StatusConflict, "no_default", "there must be exactly one default rule for this metric and severity to override")
 	default:
@@ -135,6 +147,84 @@ func queryCtx(r *http.Request) (context.Context, context.CancelFunc) {
 func (h *handlers) me(w http.ResponseWriter, r *http.Request) {
 	p := principalFrom(r.Context())
 	writeJSON(w, http.StatusOK, map[string]string{"uid": p.uid, "email": p.email, "role": string(p.role)})
+}
+
+func (h *handlers) registerToken(w http.ResponseWriter, r *http.Request) {
+	token, platform, err := parseRegistration(r.Body, true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_token_registration", err.Error())
+		return
+	}
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	if err := h.store.registerToken(ctx, principalFrom(r.Context()).uid, token, platform); err != nil {
+		h.fail(w, r, err, "")
+		return
+	}
+	h.m.registryChanges.WithLabelValues("register").Inc()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// unregisterToken answers 204 whether or not the token was the user's, so it
+// can't be used to find out whose a token is.
+func (h *handlers) unregisterToken(w http.ResponseWriter, r *http.Request) {
+	token, _, err := parseRegistration(r.Body, false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_token_registration", err.Error())
+		return
+	}
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	if err := h.store.unregisterToken(ctx, principalFrom(r.Context()).uid, token); err != nil {
+		h.fail(w, r, err, "")
+		return
+	}
+	h.m.registryChanges.WithLabelValues("unregister").Inc()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *handlers) follows(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	f, err := h.store.follows(ctx, principalFrom(r.Context()).uid)
+	if err != nil {
+		h.fail(w, r, err, "")
+		return
+	}
+	writeJSON(w, http.StatusOK, f)
+}
+
+func (h *handlers) setFollows(w http.ResponseWriter, r *http.Request) {
+	f, err := parseFollows(r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_follows", err.Error())
+		return
+	}
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	if err := h.store.setFollows(ctx, principalFrom(r.Context()).uid, f); err != nil {
+		h.fail(w, r, err, "")
+		return
+	}
+	h.m.registryChanges.WithLabelValues("follows").Inc()
+	writeJSON(w, http.StatusOK, Follows{PatientIDs: nonNil(f.PatientIDs), Wards: nonNil(f.Wards)})
+}
+
+// unknownMessage names the first few unknown patients and wards.
+func unknownMessage(e *unknownFollowsError) string {
+	const show = 5
+	list := func(what string, ids []string) string {
+		if len(ids) == 0 {
+			return ""
+		}
+		more := ""
+		if len(ids) > show {
+			ids, more = ids[:show], fmt.Sprintf(" and %d more", len(ids)-show)
+		}
+		return fmt.Sprintf("%s %s%s", what, strings.Join(ids, ", "), more)
+	}
+	parts := slices.DeleteFunc([]string{list("no such patients:", e.patients), list("no patients in wards:", e.wards)}, func(s string) bool { return s == "" })
+	return strings.Join(parts, "; ")
 }
 
 func (h *handlers) wards(w http.ResponseWriter, r *http.Request) {

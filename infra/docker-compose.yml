@@ -279,9 +279,13 @@ services:
       DASHBOARD_ORIGINS: ${DASHBOARD_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
       API_RATE_LIMIT: ${API_RATE_LIMIT:-600}
       API_LIVE_RATE_LIMIT: ${API_LIVE_RATE_LIMIT:-30}
-      # Reject large bodies with 413 before Kong buffers them (to disk). Ingest
-      # accepts at most 4 KiB; Kong's default is unlimited.
-      KONG_NGINX_HTTP_CLIENT_MAX_BODY_SIZE: 8k
+      # Reject large bodies with 413 before Kong buffers them. This is the
+      # largest any route takes (the API's follows lists, #9); each route
+      # sets its own, smaller limit in kong.yml (ingest's is 8 KiB). Kong's
+      # default is unlimited. The in-memory body buffer stays at its 8 KiB
+      # default, so a slow upload holds little memory; the rare larger body
+      # goes to a temporary file.
+      KONG_NGINX_HTTP_CLIENT_MAX_BODY_SIZE: 128k
       KONG_PROXY_LISTEN: 0.0.0.0:8000
       # The admin API only listens inside the container: it has no auth and
       # answers cross-origin requests, so publishing it would let any web page

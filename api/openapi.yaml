@@ -4,8 +4,8 @@ info:
   version: 1.0.0
   description: |
     The API the dashboard and the mobile app use (#12): wards, patients and
-    devices, per-patient alert thresholds, telemetry history, and a live
-    WebSocket feed.
+    devices, per-patient alert thresholds, telemetry history, a live
+    WebSocket feed, and who receives push alerts (FCM tokens and follows).
 
     **Authentication.** Every request needs a Firebase ID token from the
     PulseSync Firebase project, as `Authorization: Bearer <token>`, from a
@@ -13,7 +13,8 @@ info:
     expired one, gets 401; a valid token from someone not on staff gets 403.
     503 means the token couldn't be checked (Google's signing keys are
     unreachable): retry, rather than signing the user out.
-    Viewers can read everything; clinicians can also edit thresholds.
+    Viewers can read everything, register FCM tokens and choose what they
+    follow; clinicians can also edit thresholds.
 
     **Query strings.** Times are RFC 3339; URL-encode them, since a `+` in an
     offset otherwise reads as a space (`2026-11-07T12:00:00%2B01:00`).
@@ -66,6 +67,112 @@ paths:
                   uid: { type: string, description: Firebase UID }
                   email: { type: string, description: The token's email if Firebase verified it; otherwise empty }
                   role: { $ref: "#/components/schemas/Role" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/me/fcm-tokens:
+    post:
+      summary: Register this phone's or browser's FCM token
+      description: |
+        Records that the token belongs to the signed-in user, so their device
+        receives push alerts for the patients and wards they follow. Register
+        each time the app starts and whenever Firebase issues a new token: a
+        token not registered for 60 days stops receiving alerts. Registering a
+        token another user had moves it to this user (the app was signed in
+        to as someone else). A user keeps their 10 most recently registered
+        tokens; registering an 11th drops the oldest.
+      operationId: registerFcmToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token, platform]
+              properties:
+                token: { $ref: "#/components/schemas/FcmToken" }
+                platform:
+                  type: string
+                  enum: [android, ios, web]
+      responses:
+        "204": { description: Registered }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    delete:
+      summary: Unregister an FCM token, e.g. on sign-out
+      description: |
+        Stops push alerts to the token. The reply is 204 whether or not the
+        token was the user's, and the token is deleted only if it was.
+      operationId: unregisterFcmToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token]
+              properties:
+                token: { $ref: "#/components/schemas/FcmToken" }
+      responses:
+        "204": { description: The token, if it was the user's, is unregistered }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/me/follows:
+    get:
+      summary: The patients and wards the signed-in user follows
+      description: |
+        The user's devices receive push alerts for these patients, and for
+        whoever is in these wards when the alert is raised.
+      operationId: getFollows
+      responses:
+        "200":
+          description: The follows, sorted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Follows" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    put:
+      summary: Replace the patients and wards the signed-in user follows
+      description: |
+        Both lists are required; send [] for none. At most 500 patients and
+        20 wards; duplicates are ignored. Every patient must exist and every
+        ward must have a patient in it, or nothing changes and the reply is
+        400 `unknown_follows`, naming them.
+      operationId: setFollows
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Follows" }
+            example: { patient_ids: [sim-pat-00001], wards: [sim-ward-02] }
+      responses:
+        "200":
+          description: The follows now stored, sorted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Follows" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "413": { $ref: "#/components/responses/TooLarge" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
@@ -432,6 +539,17 @@ components:
             required: [message]
             properties:
               message: { type: string, example: API rate limit exceeded }
+    TooLarge:
+      description: |
+        From Kong, not the API: the body is over 96 KiB. The body is Kong's,
+        so it has `message` but no `error`.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [message]
+            properties:
+              message: { type: string, example: Request size limit exceeded }
     Forbidden:
       description: The user isn't on staff, or isn't a clinician
       content:
@@ -464,7 +582,7 @@ components:
       properties:
         error:
           type: string
-          description: A stable code, e.g. unauthenticated, forbidden, not_found, invalid_threshold, invalid_range, internal, unavailable, busy
+          description: A stable code, e.g. unauthenticated, forbidden, not_found, invalid_threshold, invalid_range, invalid_token_registration, invalid_follows, unknown_follows, internal, unavailable, busy
         message: { type: string, description: For people; may change }
     Role:
       type: string
@@ -537,6 +655,31 @@ components:
         changed_by_email: { type: string, description: "Their email when they made the change, from the ID token if Firebase verified it (otherwise empty)" }
         changed_by_role: { $ref: "#/components/schemas/Role" }
         changed_at: { type: string, format: date-time }
+    FcmToken:
+      type: string
+      minLength: 1
+      maxLength: 4096
+      pattern: "^[!-~]+$"
+      description: An FCM registration token, from the Firebase Messaging SDK
+    Follows:
+      type: object
+      additionalProperties: false
+      required: [patient_ids, wards]
+      properties:
+        patient_ids:
+          type: array
+          maxItems: 500
+          items: { $ref: "#/components/schemas/FollowID" }
+        wards:
+          type: array
+          maxItems: 20
+          items: { $ref: "#/components/schemas/FollowID" }
+    FollowID:
+      type: string
+      minLength: 1
+      description: |
+        At most 128 bytes of UTF-8 (so 128 characters only if they're all
+        ASCII), with no control or formatting characters
     Aggregate:
       type: object
       required: [avg, min, max]

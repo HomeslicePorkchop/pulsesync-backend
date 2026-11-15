@@ -13,6 +13,7 @@ type metrics struct {
 	requestDuration *prometheus.HistogramVec
 	authFailures    *prometheus.CounterVec
 	thresholdEdits  *prometheus.CounterVec
+	registryChanges *prometheus.CounterVec
 	cacheErrors     *prometheus.CounterVec
 
 	liveConnections prometheus.Gauge
@@ -42,6 +43,10 @@ func newMetrics() *metrics {
 		thresholdEdits: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "api_threshold_edits_total",
 			Help: "Patient threshold overrides set or reset.",
+		}, []string{"action"}),
+		registryChanges: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "api_registry_changes_total",
+			Help: "FCM tokens registered and unregistered, and follows lists replaced, by action: register, unregister or follows.",
 		}, []string{"action"}),
 		cacheErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "api_cache_refresh_errors_total",
@@ -74,7 +79,7 @@ func newMetrics() *metrics {
 		}),
 	}
 	m.reg.MustRegister(
-		m.requests, m.requestDuration, m.authFailures, m.thresholdEdits, m.cacheErrors,
+		m.requests, m.requestDuration, m.authFailures, m.thresholdEdits, m.registryChanges, m.cacheErrors,
 		m.liveConnections, m.liveEvents, m.liveClosed, m.liveInvalid, m.liveDuplicates, m.liveDelay,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
