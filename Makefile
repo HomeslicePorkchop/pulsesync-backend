@@ -26,7 +26,7 @@ API_TEST_URL            ?= http://127.0.0.1:8000
 # Git ref that proto-breaking compares the schemas against.
 BREAKING_AGAINST ?= main
 
-.PHONY: all build $(SERVICES) test test-integration lint vet proto proto-generate proto-check proto-ts-check proto-breaking up down seed-sim seed-staff docker clean
+.PHONY: all build $(SERVICES) test test-integration lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking up down seed-sim seed-staff docker clean
 
 all: build
 
@@ -51,6 +51,10 @@ test-integration:
 ## vet: run go vet
 vet:
 	go vet ./...
+
+## vulncheck: fail if the code calls anything with a known vulnerability (govulncheck, pinned in go.mod)
+vulncheck:
+	go tool govulncheck ./...
 
 ## lint: run golangci-lint
 lint:
@@ -79,8 +83,9 @@ proto-check:
 		exit 1; \
 	fi
 
-## proto-ts-check: fail if plain Node can't import the generated TypeScript in gen/ts (needs npm)
+## proto-ts-check: fail if gen/ts's lockfile resolves from anywhere but registry.npmjs.org, or plain Node can't import the generated TypeScript (needs npm)
 proto-ts-check:
+	node scripts/check-lock-registry.mjs
 	cd gen/ts && npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/
 	node scripts/check-ts-import.mjs
 

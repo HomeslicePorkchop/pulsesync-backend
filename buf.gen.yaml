@@ -5,19 +5,27 @@ managed:
     - file_option: go_package_prefix
       value: github.com/HomeslicePorkchop/pulsesync-backend/gen/go
 clean: true
+# Each remote plugin is pinned to a revision as well as a version (#16):
+# buf.build can publish a new revision of the same version, which would
+# change gen/ in both `make proto` and CI's check without failing either.
 plugins:
   - remote: buf.build/protocolbuffers/go:v1.36.12
+    revision: 2
     out: gen/go
     opt: paths=source_relative
   - remote: buf.build/bufbuild/es:v2.16.0
+    revision: 1
     out: gen/ts/src
     opt: [target=js+dts, import_extension=js]
     # Ship JS + .d.ts rather than .ts, with ".js" on relative imports (which
     # Node's ESM loader requires), so plain Node, Jest and bundlers can all
     # load it. `make proto-ts-check` checks it with plain Node.
   - remote: buf.build/protocolbuffers/dart:v25.1.0
+    revision: 1
     out: gen/dart/lib/src
   - remote: buf.build/protocolbuffers/python:v36.2
+    revision: 1
     out: gen/python/src
   - remote: buf.build/protocolbuffers/pyi:v36.2
+    revision: 1
     out: gen/python/src

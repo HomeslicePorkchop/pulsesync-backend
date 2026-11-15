@@ -4,6 +4,10 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Weekly on main, so a newly published vulnerability (govulncheck) or a
+  # moved dependency fails here before it surprises an unrelated PR.
+  schedule:
+    - cron: "17 6 * * 1"
 
 permissions:
   contents: read
@@ -38,6 +42,11 @@ jobs:
       - name: go test
         run: go test -race ./...
 
+      # Fails on any known vulnerability the code can reach, in a dependency
+      # or the standard library (fixed by bumping go.mod's go version).
+      - name: govulncheck
+        run: make vulncheck
+
       - name: make build
         run: make build
 
@@ -60,11 +69,20 @@ jobs:
       - name: format, lint and check gen/ is up to date
         run: make proto-check
 
-      # The runner's preinstalled Node; the generated code needs ES modules only.
-      - name: check plain Node can import gen/ts
+      # An explicit Node, so the runner image can't change it unnoticed. The
+      # check needs 20.1 or later (recursive readdir). No npm cache: the
+      # install is one small package.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+
+      - name: check gen/ts's lockfile and that plain Node can import gen/ts
         run: node --version && make proto-ts-check
 
+      # A scheduled run has no earlier commit to compare against.
       - name: check for breaking schema changes
+        if: github.event_name != 'schedule'
         env:
           # PRs compare against their base commit; pushes to main against the previous main.
           BREAKING_AGAINST: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
