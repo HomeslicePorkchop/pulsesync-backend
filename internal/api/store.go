@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -461,4 +462,131 @@ func (s *store) directory(ctx context.Context) (*directory, error) {
 		return nil, fmt.Errorf("devices: %w", err)
 	}
 	return d, nil
+}
+
+// errNotStaff means the user was removed from staff after the staff cache
+// last loaded: 403.
+var errNotStaff = errors.New("not on staff")
+
+// unknownFollowsError lists the patients and wards a follows list named that
+// don't exist: 400.
+type unknownFollowsError struct{ patients, wards []string }
+
+// Error leaves the IDs out, so logging it can't write a raw patient ID; the
+// client's message comes from unknownMessage.
+func (e *unknownFollowsError) Error() string {
+	return fmt.Sprintf("%d unknown patients and %d unknown wards", len(e.patients), len(e.wards))
+}
+
+// lockStaff locks uid's staff row, so one user's registry changes are
+// serialised, or returns errNotStaff.
+func lockStaff(ctx context.Context, tx pgx.Tx, uid string) error {
+	var one int
+	err := tx.QueryRow(ctx, `SELECT 1 FROM staff WHERE uid = $1 FOR NO KEY UPDATE`, uid).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errNotStaff
+	}
+	return err
+}
+
+// registerToken records that token, on platform (database name), belongs to
+// uid, moving it from whoever had it (the app was signed in to as someone
+// else), and refreshes when it was last seen. It keeps uid's
+// maxTokensPerUser most recently seen tokens and drops the rest.
+func (s *store) registerToken(ctx context.Context, uid, token, platform string) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockStaff(ctx, tx, uid); err != nil {
+			return err
+		}
+		// The time is taken after the lock (clock_timestamp, not now()), so
+		// a registration that waited for another is still the newer one.
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO fcm_tokens (token, user_id, platform, created_at, last_seen_at)
+			VALUES ($1, $2, $3, clock_timestamp(), clock_timestamp())
+			ON CONFLICT (token) DO UPDATE SET
+				created_at = CASE WHEN fcm_tokens.user_id = EXCLUDED.user_id THEN fcm_tokens.created_at ELSE EXCLUDED.created_at END,
+				user_id = EXCLUDED.user_id, platform = EXCLUDED.platform, last_seen_at = EXCLUDED.last_seen_at`,
+			token, uid, platform); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM fcm_tokens WHERE user_id = $1 AND token NOT IN (
+			SELECT token FROM fcm_tokens WHERE user_id = $1 ORDER BY last_seen_at DESC, token LIMIT $2)`,
+			uid, maxTokensPerUser)
+		return err
+	})
+}
+
+// unregisterToken deletes token if it's uid's. Someone else's, or an unknown
+// token, is left alone without saying which it was.
+func (s *store) unregisterToken(ctx context.Context, uid, token string) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM fcm_tokens WHERE token = $1 AND user_id = $2`, token, uid)
+	return err
+}
+
+// follows returns uid's follows, sorted bytewise as parseFollows sorts them.
+func (s *store) follows(ctx context.Context, uid string) (Follows, error) {
+	rows, err := s.pool.Query(ctx, `SELECT patient_id, ward FROM follows WHERE user_id = $1
+		ORDER BY patient_id COLLATE "C", ward COLLATE "C"`, uid)
+	if err != nil {
+		return Follows{}, err
+	}
+	f := Follows{PatientIDs: []string{}, Wards: []string{}}
+	for rows.Next() {
+		var patient, ward *string
+		if err := rows.Scan(&patient, &ward); err != nil {
+			rows.Close()
+			return Follows{}, err
+		}
+		if patient != nil {
+			f.PatientIDs = append(f.PatientIDs, *patient)
+		} else if ward != nil {
+			f.Wards = append(f.Wards, *ward)
+		}
+	}
+	return f, rows.Err()
+}
+
+// setFollows replaces uid's follows with f, whose lists must be sorted and
+// without duplicates (parseFollows). Every patient must exist, and every
+// ward must have a patient in it; otherwise it returns an
+// *unknownFollowsError and changes nothing.
+func (s *store) setFollows(ctx context.Context, uid string, f Follows) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockStaff(ctx, tx, uid); err != nil {
+			return err
+		}
+		// KEY SHARE keeps the patients from being deleted before the
+		// follows referencing them are inserted.
+		rows, err := tx.Query(ctx, `SELECT id FROM patients WHERE id = ANY($1) FOR KEY SHARE`, f.PatientIDs)
+		if err != nil {
+			return err
+		}
+		found, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		var unknown unknownFollowsError
+		for _, id := range f.PatientIDs {
+			if !slices.Contains(found, id) {
+				unknown.patients = append(unknown.patients, id)
+			}
+		}
+		if err := tx.QueryRow(ctx, `
+			SELECT coalesce(array_agg(u.ward ORDER BY u.ward COLLATE "C"), '{}') FROM unnest($1::text[]) u (ward)
+			WHERE NOT EXISTS (SELECT 1 FROM patients p WHERE p.ward = u.ward)`,
+			f.Wards).Scan(&unknown.wards); err != nil {
+			return err
+		}
+		if len(unknown.patients) > 0 || len(unknown.wards) > 0 {
+			return &unknown
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM follows WHERE user_id = $1`, uid); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO follows (user_id, patient_id) SELECT $1, unnest($2::text[])`, uid, f.PatientIDs); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO follows (user_id, ward) SELECT $1, unnest($2::text[])`, uid, f.Wards)
+		return err
+	})
 }

@@ -31,6 +31,11 @@ services:
               key_in_query: false
               key_in_body: false
               hide_credentials: true
+          # Ingest accepts at most 4 KiB; anything over 8 KiB gets 413 here.
+          - name: request-size-limiting
+            config:
+              allowed_payload_size: 8
+              size_unit: kilobytes
           # Per-fleet limit, counted per Kong node. It returns 429 with
           # Retry-After when exceeded.
           - name: rate-limiting
@@ -59,7 +64,7 @@ services:
         # feed have their own routes.
         paths: [/v1/me, /v1/wards, /v1/patients, /v1/devices, /v1/thresholds]
         strip_path: false
-        methods: [GET, PUT, DELETE, OPTIONS]
+        methods: [GET, POST, PUT, DELETE, OPTIONS]
         plugins:
           # Answers preflights itself (they never reach the API), and only
           # for the dashboard's origins. Tokens go in Authorization, never in
@@ -67,11 +72,16 @@ services:
           - name: cors
             config:
               origins: [${DASHBOARD_ORIGINS}]
-              methods: [GET, PUT, DELETE]
+              methods: [GET, POST, PUT, DELETE]
               headers: [Authorization, Content-Type]
               exposed_headers: [Retry-After, WWW-Authenticate]
               credentials: false
               max_age: 600
+          # The API's largest body: a follows list (maxRegistryBody, 96 KiB).
+          - name: request-size-limiting
+            config:
+              allowed_payload_size: 96
+              size_unit: kilobytes
           # Per client IP, separate from the fleets' telemetry limit. Kong
           # sees the connecting address, so behind a load balancer (#15) it
           # needs trusted_ips and real_ip_header to see the client's.
@@ -98,6 +108,11 @@ services:
         # No cors plugin: browsers don't preflight WebSockets, and the API
         # checks Origin against API_LIVE_ORIGINS itself.
         plugins:
+          # An upgrade has no body.
+          - name: request-size-limiting
+            config:
+              allowed_payload_size: 8
+              size_unit: kilobytes
           # Bounds upgrades that never authenticate: each holds a connection
           # for the API's 5 s auth timeout.
           - name: rate-limiting

@@ -131,6 +131,12 @@ func (s stack) testPatient(t *testing.T) (patient, ward, device string) {
 // uid-v a viewer; the feed consumes the real topics from now on.
 func (s stack) apiServer(t *testing.T) *httptest.Server {
 	t.Helper()
+	return s.apiServerFor(t, fixedStaff{"uid-c": clinician, "uid-v": viewer})
+}
+
+// apiServerFor is apiServer with staff as the staff list.
+func (s stack) apiServerFor(t *testing.T, staff fixedStaff) *httptest.Server {
+	t.Helper()
 	m := newMetrics()
 	log := slog.New(slog.DiscardHandler)
 	st := newStore(s.db)
@@ -146,7 +152,7 @@ func (s stack) apiServer(t *testing.T) *httptest.Server {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() { cancel(); consumer.Close() })
 	go newFeed(h, 5*time.Minute, m, log).run(ctx, consumer)
-	auth := testAuth(fixedStaff{"uid-c": clinician, "uid-v": viewer})
+	auth := testAuth(staff)
 	handler, _ := routes(&handlers{store: st, now: time.Now, maxSkew: 5 * time.Minute, m: m, log: log}, auth,
 		&live{hub: h, auth: auth, authTimeout: liveAuthTimeout, done: ctx.Done(), m: m, log: log}, m)
 	srv := httptest.NewServer(handler)
@@ -691,20 +697,23 @@ func TestIntegrationContainerRefusesBadTokens(t *testing.T) {
 		"non-Bearer scheme": {"Authorization", "apikey not-a-user-token"},
 		"fleet key header":  {"apikey", s.fleetKey},
 	} {
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, s.apiURL+"/v1/me", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if header[0] != "" {
-			req.Header.Set(header[0], header[1])
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusUnauthorized {
-			t.Errorf("%s: GET /v1/me = %d, want 401", name, resp.StatusCode)
+		// POST reaches the API too (#9), not just Kong's 404 for an unrouted method.
+		for _, route := range [][2]string{{http.MethodGet, "/v1/me"}, {http.MethodPost, "/v1/me/fcm-tokens"}} {
+			req, err := http.NewRequestWithContext(t.Context(), route[0], s.apiURL+route[1], strings.NewReader(`{"token": "x", "platform": "android"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if header[0] != "" {
+				req.Header.Set(header[0], header[1])
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Errorf("%s: %s %s = %d, want 401", name, route[0], route[1], resp.StatusCode)
+			}
 		}
 	}
 }
@@ -744,7 +753,7 @@ func TestIntegrationKongCORS(t *testing.T) {
 	code, header := cors(http.MethodOptions, allowed)
 	for h, want := range map[string]string{
 		"Access-Control-Allow-Origin":  allowed,
-		"Access-Control-Allow-Methods": "GET,PUT,DELETE",
+		"Access-Control-Allow-Methods": "GET,POST,PUT,DELETE",
 		"Access-Control-Allow-Headers": "Authorization,Content-Type",
 	} {
 		if got := header.Get(h); got != want {
