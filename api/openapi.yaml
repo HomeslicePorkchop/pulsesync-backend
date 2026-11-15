@@ -310,12 +310,25 @@ paths:
       summary: A patient's vitals over time, aggregated into buckets
       description: |
         Average, minimum and maximum of each vital per time bucket, oldest
-        first, from `from` (inclusive) to `to` (exclusive), by the device's
-        clock (`sent_at`). Buckets start at `from` and are `bucket` wide (the
-        last may be cut short by `to`); those with no frames are left out. Without
-        `bucket`, the narrowest of 1s, 5s, 10s, 30s, 1m, 5m, 15m and 1h that
-        gives at most 1,500 buckets is used (15 min: 1s, 1 h: 5s, 24 h: 1m,
-        7 d: 15m).
+        first, from `from` (inclusive). With `to` given, up to `to`
+        (exclusive), by the device's clock (`sent_at`), and the last bucket
+        may be cut short by `to`. Buckets start at `from` and are `bucket`
+        wide; those with no frames are left out. Without `bucket`, the
+        narrowest of 1s, 5s, 10s, 30s, 1m, 5m, 15m and 1h that gives at most
+        1,500 buckets is used (with the default 5-minute skew below: 15 min:
+        1s, 1 h: 5s, 24 h: 1m, 7 d: 15m).
+
+        Without `to`, the history is up to now by the server's clock, and
+        holds the frames the server had received by then (`ingested_at`
+        before the reply's `to`), so a client can add live frames received
+        from `to` on without counting any twice. Frames from a device whose
+        clock runs fast can have been sent after `to`, so buckets can run past
+        it, by up to the API's maximum clock skew (`API_MAX_SKEW`, 5 minutes
+        by default); the bucket limit counts them. A frame received just
+        before `to` may not be stored yet, and is then left out.
+        This holds while `API_MAX_SKEW` is at least the skew the persist
+        service allows (`PERSIST_MAX_SKEW`; Compose sets both from
+        `TELEMETRY_MAX_SKEW`).
       operationId: getTelemetryHistory
       parameters:
         - name: from
@@ -324,7 +337,7 @@ paths:
           schema: { type: string, format: date-time }
         - name: to
           in: query
-          description: End (RFC 3339); default now. At most 31 days after `from`.
+          description: End (RFC 3339), by when frames were sent; default now, by when they were received (see above). At most 31 days after `from`.
           schema: { type: string, format: date-time }
         - name: bucket
           in: query

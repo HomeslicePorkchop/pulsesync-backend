@@ -147,7 +147,7 @@ func (s stack) apiServer(t *testing.T) *httptest.Server {
 	t.Cleanup(func() { cancel(); consumer.Close() })
 	go newFeed(h, 5*time.Minute, m, log).run(ctx, consumer)
 	auth := testAuth(fixedStaff{"uid-c": clinician, "uid-v": viewer})
-	handler, _ := routes(&handlers{store: st, now: time.Now, m: m, log: log}, auth,
+	handler, _ := routes(&handlers{store: st, now: time.Now, maxSkew: 5 * time.Minute, m: m, log: log}, auth,
 		&live{hub: h, auth: auth, authTimeout: liveAuthTimeout, done: ctx.Done(), m: m, log: log}, m)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
@@ -486,6 +486,98 @@ func TestIntegrationHistory(t *testing.T) {
 		len(out.Points) != 2 || !out.Points[0].T.Equal(off) || out.Points[0].Count != 60 || out.Points[1].Count != 60 {
 		t.Errorf("2 min from %v by 1m = %d %+v, want two full buckets starting at from", off, code, out.Points)
 	}
+
+	// Backend #40: by receipt time, the 7-day query uses the (patient_id,
+	// sent_at) index, bounded above too.
+	weekFrom := end.Add(-7 * 24 * time.Hour)
+	plan := explain(t, s, historyQuery(true), patient, 15*time.Minute, weekFrom, end, end.Add(5*time.Minute))
+	t.Logf("7 d plan by receipt time:\n%s", plan)
+	if !strings.Contains(plan, "telemetry_patient_time_idx") {
+		t.Errorf("the query by receipt time doesn't use the patient time index")
+	}
+	bounded := false
+	for line := range strings.Lines(plan) {
+		bounded = bounded || strings.Contains(line, "Index Cond") && strings.Contains(line, "sent_at <")
+	}
+	if !bounded {
+		t.Errorf("the query by receipt time doesn't bound sent_at above in its index condition")
+	}
+}
+
+// explain returns the query plan for query with args, with sequential scans
+// off: the test's patient is nearly all of these chunks, so once they're
+// analyzed a scan of the whole chunk can be cheapest, and the plan would say
+// nothing about whether the index can take the query's bounds.
+func explain(t *testing.T, s stack, query string, args ...any) string {
+	t.Helper()
+	tx, err := s.db.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(t.Context(), "SET LOCAL enable_seqscan = off"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := tx.Query(t.Context(), "EXPLAIN "+query, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// Backend #40: up to now (no to), a history is the frames received by now;
+// with to given, the frames sent before it.
+func TestIntegrationHistoryUpToNowByReceipt(t *testing.T) {
+	s := integrationStack(t)
+	patient, _, device := s.testPatient(t)
+	srv := s.apiServer(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	for i, f := range []struct {
+		sent, ingested time.Duration // from now
+		hr             float64
+	}{
+		{-60 * time.Second, -59 * time.Second, 70}, // an ordinary frame: in both
+		{-30 * time.Second, time.Hour, 100},        // received after the request: only with to
+		{2 * time.Minute, -10 * time.Second, 90},   // a device clock 2 minutes fast: only up to now
+		{10 * time.Minute, -10 * time.Second, 200}, // past the 5 min skew limit (rejected on ingest): in neither
+	} {
+		if _, err := s.db.Exec(t.Context(), `
+			INSERT INTO telemetry (sent_at, ingested_at, device_id, patient_id, seq, heart_rate_bpm)
+			VALUES ($1, $2, $3, $4, $5, $6)`, now.Add(f.sent), now.Add(f.ingested), device, patient, i, f.hr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	from := url.QueryEscape(now.Add(-5 * time.Minute).Format(time.RFC3339))
+	for _, c := range []struct {
+		name, query string
+		count       int64
+		avg, max    float64
+	}{
+		{"up to now", "?bucket=1h&from=" + from, 2, 80, 90},
+		{"to given", "?bucket=1h&from=" + from + "&to=" + url.QueryEscape(now.Add(time.Second).Format(time.RFC3339)), 2, 85, 100},
+	} {
+		var out struct {
+			To     time.Time
+			Points []HistoryPoint
+		}
+		before := time.Now()
+		code := call(t, srv, "uid-v", "GET", "/v1/patients/"+patient+"/telemetry"+c.query, "", &out)
+		if c.name == "up to now" && (out.To.Before(before.Truncate(time.Second)) || out.To.After(time.Now())) {
+			t.Errorf("up to now: the reply's to is %v, want the server's now, from %v", out.To, before)
+		}
+		if code != 200 || len(out.Points) != 1 {
+			t.Errorf("%s: %d, %+v; want one bucket", c.name, code, out.Points)
+			continue
+		}
+		p := out.Points[0]
+		if p.Count != c.count || p.HeartRate == nil || p.HeartRate.Avg != c.avg || p.HeartRate.Max != c.max {
+			t.Errorf("%s: %d frames, heart rate %+v; want %d, average %v, max %v", c.name, p.Count, p.HeartRate, c.count, c.avg, c.max)
+		}
+	}
 }
 
 func TestIntegrationLiveFeed(t *testing.T) {
@@ -728,5 +820,38 @@ func TestIntegrationKongLiveFeed(t *testing.T) {
 		if resp.StatusCode != want {
 			t.Errorf("upgrade from %s through Kong = %d, want %d", origin, resp.StatusCode, want)
 		}
+	}
+}
+
+// Backend #40: by receipt time, a frame received just before to, sent the
+// whole skew later (as far ahead as persist allows), is in. One received at
+// to is out, though sent within the bound; one sent at to plus the skew is
+// out, though received before to (persist rejects it anyway).
+func TestIntegrationHistoryByReceiptBoundaries(t *testing.T) {
+	s := integrationStack(t)
+	patient, _, device := s.testPatient(t)
+	to := time.Now().UTC().Truncate(time.Second)
+	const skew = 5 * time.Minute
+	ms := time.Millisecond
+	for i, f := range []struct {
+		sent, ingested time.Time
+		hr             float64
+	}{
+		{to.Add(skew - ms), to.Add(-ms), 70}, // in
+		{to.Add(skew - ms), to, 200},         // received at to: out by ingested_at
+		{to.Add(skew), to.Add(-ms), 150},     // sent at to plus the skew: out by sent_at
+	} {
+		if _, err := s.db.Exec(t.Context(), `
+			INSERT INTO telemetry (sent_at, ingested_at, device_id, patient_id, seq, heart_rate_bpm)
+			VALUES ($1, $2, $3, $4, $5, $6)`, f.sent, f.ingested, device, patient, i, f.hr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	points, err := newStore(s.db).history(t.Context(), patient, to.Add(-time.Minute), to, time.Hour, true, skew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(points) != 1 || points[0].Count != 1 || points[0].HeartRate.Max != 70 {
+		t.Errorf("history by receipt time = %+v, want just the frame received before to", points)
 	}
 }
