@@ -102,7 +102,7 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 	}
 	shuttingDown := make(chan struct{})
 	lv := &live{hub: h, auth: auth, origins: cfg.LiveOrigins, authTimeout: liveAuthTimeout, done: shuttingDown, m: m, log: log}
-	handler, _ := routes(&handlers{store: st, now: time.Now, m: m, log: log}, auth, lv, m)
+	handler, _ := routes(&handlers{store: st, now: time.Now, maxSkew: cfg.MaxSkew, m: m, log: log}, auth, lv, m)
 	apiSrv := &http.Server{
 		Addr: cfg.Addr, Handler: handler,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,

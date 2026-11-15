@@ -32,8 +32,11 @@ var historyBuckets = []time.Duration{
 type handlers struct {
 	store *store
 	now   func() time.Time
-	m     *metrics
-	log   *slog.Logger
+	// maxSkew is how far a frame's sent_at may be from its ingested_at
+	// (Config.MaxSkew): how far past now a history up to now can reach.
+	maxSkew time.Duration
+	m       *metrics
+	log     *slog.Logger
 }
 
 // routes registers the REST API and the live feed on a new mux and returns
@@ -270,14 +273,15 @@ func (h *handlers) thresholdChanges(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) history(w http.ResponseWriter, r *http.Request) {
-	from, to, bucket, msg := historyParams(r.URL.Query().Get, h.now())
+	from, to, bucket, upToNow, msg := historyParams(r.URL.Query().Get, h.now(), h.maxSkew)
 	if msg != "" {
 		writeError(w, http.StatusBadRequest, "invalid_range", msg)
 		return
 	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
-	points, err := h.store.history(ctx, r.PathValue("id"), from, to, bucket)
+	// Up to now, the reply is what the server had received by then; see historyQuery.
+	points, err := h.store.history(ctx, r.PathValue("id"), from, to, bucket, upToNow, h.maxSkew)
 	if err != nil {
 		h.fail(w, r, err, "patient")
 		return
@@ -289,14 +293,17 @@ func (h *handlers) history(w http.ResponseWriter, r *http.Request) {
 
 // historyParams reads from and to (RFC 3339; by default the hour up to now)
 // and bucket (a duration such as 1m; by default the narrowest of
-// historyBuckets that keeps the response within maxHistoryPoints). It returns
-// a message for the client if they're invalid.
-func historyParams(get func(string) string, now time.Time) (from, to time.Time, bucket time.Duration, msg string) {
-	to, from = now, now.Add(-time.Hour)
+// historyBuckets that keeps the response within maxHistoryPoints). upToNow
+// reports that to was left out: the reply then also covers frames sent up to
+// maxSkew past it (see historyQuery), which the bucket limit counts. It
+// returns a message for the client if they're invalid.
+func historyParams(get func(string) string, now time.Time, maxSkew time.Duration) (from, to time.Time, bucket time.Duration, upToNow bool, msg string) {
+	to, from, upToNow = now, now.Add(-time.Hour), true
 	var err error
 	if v := get("to"); v != "" {
+		upToNow = false
 		if to, err = time.Parse(time.RFC3339, v); err != nil {
-			return from, to, 0, "to must be an RFC 3339 time such as 2026-11-07T12:00:00Z"
+			return from, to, 0, false, "to must be an RFC 3339 time such as 2026-11-07T12:00:00Z"
 		}
 		if get("from") == "" {
 			from = to.Add(-time.Hour)
@@ -304,21 +311,25 @@ func historyParams(get func(string) string, now time.Time) (from, to time.Time, 
 	}
 	if v := get("from"); v != "" {
 		if from, err = time.Parse(time.RFC3339, v); err != nil {
-			return from, to, 0, "from must be an RFC 3339 time such as 2026-11-07T11:00:00Z"
+			return from, to, 0, false, "from must be an RFC 3339 time such as 2026-11-07T11:00:00Z"
 		}
 	}
 	span := to.Sub(from)
 	if span <= 0 || span > maxHistoryRange {
-		return from, to, 0, "from must be before to, and at most 31 days before it"
+		return from, to, 0, false, "from must be before to, and at most 31 days before it"
+	}
+	// The buckets the reply can have: past now too, up to now.
+	if upToNow {
+		span += maxSkew
 	}
 	if v := get("bucket"); v != "" {
 		if bucket, err = time.ParseDuration(v); err != nil || bucket < time.Second || bucket%time.Second != 0 {
-			return from, to, 0, "bucket must be a whole number of seconds, at least 1s, such as 1m"
+			return from, to, 0, false, "bucket must be a whole number of seconds, at least 1s, such as 1m"
 		}
 		if bucketsIn(span, bucket) > maxHistoryPoints {
-			return from, to, 0, "bucket is too narrow for the range: at most " + strconv.Itoa(maxHistoryPoints) + " buckets"
+			return from, to, 0, false, "bucket is too narrow for the range: at most " + strconv.Itoa(maxHistoryPoints) + " buckets"
 		}
-		return from.UTC(), to.UTC(), bucket, ""
+		return from.UTC(), to.UTC(), bucket, upToNow, ""
 	}
 	bucket = historyBuckets[len(historyBuckets)-1]
 	for _, b := range historyBuckets {
@@ -327,7 +338,7 @@ func historyParams(get func(string) string, now time.Time) (from, to time.Time, 
 			break
 		}
 	}
-	return from.UTC(), to.UTC(), bucket, ""
+	return from.UTC(), to.UTC(), bucket, upToNow, ""
 }
 
 // bucketsIn is how many buckets of width b cover span, counting a partial

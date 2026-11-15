@@ -341,10 +341,12 @@ func (s *store) thresholdChanges(ctx context.Context, patientID string, limit in
 	})
 }
 
-// history returns a patient's telemetry in [from, to) as bucket-wide
-// aggregates, oldest first. Buckets start at from (the last may be cut short
-// by to); those with no frames are left out.
-func (s *store) history(ctx context.Context, patientID string, from, to time.Time, bucket time.Duration) ([]HistoryPoint, error) {
+// history returns a patient's telemetry from from as bucket-wide aggregates,
+// oldest first. Buckets start at from; those with no frames are left out.
+// Unless byReceipt, it's the frames sent before to (the last bucket may be cut
+// short by it). With byReceipt, it's the frames received before to, which may
+// have been sent up to maxSkew past it (see historyQuery).
+func (s *store) history(ctx context.Context, patientID string, from, to time.Time, bucket time.Duration, byReceipt bool, maxSkew time.Duration) ([]HistoryPoint, error) {
 	wait := time.NewTimer(s.slotWait)
 	defer wait.Stop()
 	select {
@@ -358,14 +360,13 @@ func (s *store) history(ctx context.Context, patientID string, from, to time.Tim
 	if _, err := s.patient(ctx, patientID); err != nil {
 		return nil, err
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT time_bucket($2::interval, sent_at, origin => $3) AS t, count(*),
-			avg(heart_rate_bpm), min(heart_rate_bpm), max(heart_rate_bpm),
-			avg(spo2_percent), min(spo2_percent), max(spo2_percent),
-			avg(temperature_celsius), min(temperature_celsius), max(temperature_celsius)
-		FROM telemetry
-		WHERE patient_id = $1 AND sent_at >= $3 AND sent_at < $4
-		GROUP BY t ORDER BY t`, patientID, bucket, from, to)
+	args := []any{patientID, bucket, from, to}
+	if byReceipt {
+		// Added here, not in SQL: a plain bound lets TimescaleDB exclude
+		// chunks when planning (and needs no casts to type $4).
+		args = append(args, to.Add(maxSkew))
+	}
+	rows, err := s.pool.Query(ctx, historyQuery(byReceipt), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -379,6 +380,38 @@ func (s *store) history(ctx context.Context, patientID string, from, to time.Tim
 		p.HeartRate, p.SpO2, p.Temperature = aggregate(v[0:3]), aggregate(v[3:6]), aggregate(v[6:9])
 		return p, nil
 	})
+}
+
+// historyQuery is history's query, with parameters patient ($1), bucket
+// ($2), from ($3) and to ($4), and by receipt time the latest a frame
+// received before to can have been sent ($5: to plus the maximum skew).
+//
+// By send time, it's the frames sent in [from, to): right for a range in the
+// past, where frames sent near to that arrived after it still belong.
+//
+// By receipt time, for a history up to now, it's the frames received before
+// to, however far ahead the device's clock: frames received after to are
+// left out, and frames from a fast clock, sent after to but received before
+// it, are in. So a client adding live frames received from to on counts each
+// frame once. ingested_at is stamped on receipt, a moment before the frame is
+// stored, so a frame received just before to may not be stored yet: it's in
+// neither. The bound on sent_at keeps the query on the (patient_id, sent_at)
+// index; it drops no frame received before to as long as API_MAX_SKEW is at
+// least the skew persist allowed (PERSIST_MAX_SKEW; Compose sets both from
+// TELEMETRY_MAX_SKEW).
+func historyQuery(byReceipt bool) string {
+	until := `sent_at < $4`
+	if byReceipt {
+		until = `sent_at < $5 AND ingested_at < $4`
+	}
+	return `
+		SELECT time_bucket($2::interval, sent_at, origin => $3) AS t, count(*),
+			avg(heart_rate_bpm), min(heart_rate_bpm), max(heart_rate_bpm),
+			avg(spo2_percent), min(spo2_percent), max(spo2_percent),
+			avg(temperature_celsius), min(temperature_celsius), max(temperature_celsius)
+		FROM telemetry
+		WHERE patient_id = $1 AND sent_at >= $3 AND ` + until + `
+		GROUP BY t ORDER BY t`
 }
 
 func aggregate(v []*float64) *Aggregate {

@@ -55,15 +55,22 @@ func TestHistoryParams(t *testing.T) {
 	for query, want := range map[string]struct {
 		from, to time.Time
 		bucket   time.Duration
+		upToNow  bool
 		err      string
 	}{
-		"": {from: now.Add(-time.Hour), to: now, bucket: 5 * time.Second},
+		"": {from: now.Add(-time.Hour), to: now, bucket: 5 * time.Second, upToNow: true},
+		// Up to now, the buckets can run maxSkew (5 min here) past now: 30 min
+		// of 1s buckets is too many, though 25 min with to given isn't.
+		"from=2026-11-07T11:35:00Z":                                     {from: now.Add(-25 * time.Minute), to: now, bucket: 5 * time.Second, upToNow: true},
+		"from=2026-11-07T11:35:00Z&to=2026-11-07T12:00:00Z":             {from: now.Add(-25 * time.Minute), to: now, bucket: time.Second},
+		"from=2026-11-07T11:45:00Z":                                     {from: now.Add(-15 * time.Minute), to: now, bucket: time.Second, upToNow: true},
+		"bucket=1s&from=2026-11-07T11:35:00Z":                           {err: "too narrow"},
 		"from=2026-11-07T11:45:00Z&to=2026-11-07T12:00:00Z":             {from: now.Add(-15 * time.Minute), to: now, bucket: time.Second},
 		"from=2026-11-06T12:00:00Z&to=2026-11-07T12:00:00Z":             {from: now.Add(-24 * time.Hour), to: now, bucket: time.Minute},
 		"from=2026-10-31T12:00:00Z&to=2026-11-07T12:00:00Z":             {from: now.Add(-7 * 24 * time.Hour), to: now, bucket: 15 * time.Minute},
 		"from=2026-10-08T12:00:00Z&to=2026-11-07T12:00:00Z":             {from: now.Add(-30 * 24 * time.Hour), to: now, bucket: time.Hour},
 		"to=2026-11-07T10:00:00Z":                                       {from: now.Add(-3 * time.Hour), to: now.Add(-2 * time.Hour), bucket: 5 * time.Second},
-		"bucket=10s":                                                    {from: now.Add(-time.Hour), to: now, bucket: 10 * time.Second},
+		"bucket=10s":                                                    {from: now.Add(-time.Hour), to: now, bucket: 10 * time.Second, upToNow: true},
 		"from=2026-11-07T12:00:00%2B01:00&to=2026-11-07T12:00:00Z":      {from: now.Add(-time.Hour), to: now, bucket: 5 * time.Second},
 		"from=yesterday":                                                {err: "RFC 3339"},
 		"to=2026-11-07":                                                 {err: "RFC 3339"},
@@ -71,15 +78,15 @@ func TestHistoryParams(t *testing.T) {
 		"from=2026-09-01T00:00:00Z&to=2026-11-07T12:00:00Z":             {err: "31 days"},
 		"bucket=1s&from=2026-11-06T12:00:00Z":                           {err: "too narrow"},
 		"from=2026-11-07T11:35:00Z&to=2026-11-07T12:00:00.5Z&bucket=1s": {err: "too narrow"}, // 1,501 buckets, the last partial
-		"bucket=500ms": {err: "whole number of seconds"},
-		"bucket=1.5s":  {err: "whole number of seconds"},
-		"bucket=-1m":   {err: "whole number of seconds"},
+		"bucket=500ms":                                                  {err: "whole number of seconds"},
+		"bucket=1.5s":                                                   {err: "whole number of seconds"},
+		"bucket=-1m":                                                    {err: "whole number of seconds"},
 	} {
 		q, err := url.ParseQuery(query)
 		if err != nil {
 			t.Fatal(err)
 		}
-		from, to, bucket, msg := historyParams(q.Get, now)
+		from, to, bucket, upToNow, msg := historyParams(q.Get, now, 5*time.Minute)
 		switch {
 		case want.err != "":
 			if !strings.Contains(msg, want.err) {
@@ -87,8 +94,9 @@ func TestHistoryParams(t *testing.T) {
 			}
 		case msg != "":
 			t.Errorf("%q: %s", query, msg)
-		case !from.Equal(want.from) || !to.Equal(want.to) || bucket != want.bucket:
-			t.Errorf("%q: %v to %v by %v, want %v to %v by %v", query, from, to, bucket, want.from, want.to, want.bucket)
+		case !from.Equal(want.from) || !to.Equal(want.to) || bucket != want.bucket || upToNow != want.upToNow:
+			t.Errorf("%q: %v to %v by %v (up to now %v), want %v to %v by %v (%v)",
+				query, from, to, bucket, upToNow, want.from, want.to, want.bucket, want.upToNow)
 		}
 	}
 }
@@ -102,13 +110,13 @@ func TestHistoryQueriesAreBounded(t *testing.T) {
 	// The request's deadline comes first.
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := s.history(ctx, "pat-1", from, to, time.Minute); !errors.Is(err, errBusy) {
+	if _, err := s.history(ctx, "pat-1", from, to, time.Minute, false, 0); !errors.Is(err, errBusy) {
 		t.Errorf("with every slot taken, history() = %v, want errBusy", err)
 	}
 	// The slot wait's own limit comes first, well before the request's.
 	s.slotWait = 50 * time.Millisecond
 	start := time.Now()
-	if _, err := s.history(t.Context(), "pat-1", from, to, time.Minute); !errors.Is(err, errBusy) {
+	if _, err := s.history(t.Context(), "pat-1", from, to, time.Minute, false, 0); !errors.Is(err, errBusy) {
 		t.Errorf("with every slot taken and no request deadline, history() = %v, want errBusy", err)
 	}
 	if d := time.Since(start); d > 2*time.Second {
