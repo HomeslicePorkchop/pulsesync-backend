@@ -20,12 +20,13 @@ Each service has a multi-stage `Dockerfile` in its `cmd/<service>/` directory.
 
 ## Development
 
-Requires Go 1.27+, [golangci-lint](https://golangci-lint.run) v2, [buf](https://buf.build) and Docker.
+Requires Go 1.27.4+ (go.mod's version; older toolchains download it), [golangci-lint](https://golangci-lint.run) v2, [buf](https://buf.build) and Docker.
 
 ```sh
 make build   # build every service into bin/
 make test    # go test -race ./... (GOTESTFLAGS= make test to skip -race)
 make lint    # golangci-lint
+make vulncheck  # govulncheck: fails on known vulnerabilities the code can reach
 make proto   # format, lint and regenerate Protobuf code into gen/
 make up      # start local infrastructure and the services built so far (see infra/README.md)
 make down    # stop it

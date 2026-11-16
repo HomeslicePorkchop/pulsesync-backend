@@ -1,0 +1,71 @@
+# Keeps the pinned dependencies current (#16): Go modules (and the
+# govulncheck tool), the SHA-pinned actions, and the digest-pinned images in
+# the Dockerfiles and compose. Minor and patch updates come grouped, one PR
+# per ecosystem a week; major updates come one PR each. A release is only
+# proposed once it's 5 days old, so one published by a compromised account
+# is more likely to have been caught and pulled first.
+#
+# Bumped by hand instead:
+# - gen/ts's npm dependency: its @bufbuild/protobuf has to match the es
+#   plugin pinned in buf.gen.yaml, so the two move together.
+# - The buf plugins themselves (buf.gen.yaml), which Dependabot doesn't know.
+# - go.mod's go line, which must stay at or below the golang image's Go
+#   version in cmd/*/Dockerfile (the image builds with GOTOOLCHAIN=local):
+#   move both together, image first.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 5
+    labels: [dependencies]
+    # The direct requirements, plus govulncheck: go.mod marks tool
+    # dependencies // indirect, which version updates may otherwise skip.
+    allow:
+      - dependency-type: direct
+      - dependency-name: golang.org/x/vuln
+    groups:
+      go:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 5
+    labels: [dependencies]
+    groups:
+      actions:
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directories:
+      - /cmd/alerts
+      - /cmd/api
+      - /cmd/ingest
+      - /cmd/persist
+      - /cmd/workers
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 5
+    labels: [dependencies]
+    groups:
+      # One PR moves every service to the same base images.
+      base-images:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker-compose
+    directory: /infra
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 5
+    labels: [dependencies]
+    groups:
+      compose:
+        update-types: [minor, patch]
