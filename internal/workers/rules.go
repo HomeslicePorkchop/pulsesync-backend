@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -40,7 +41,8 @@ type Rule struct {
 }
 
 // id names the rule within a patient's rules, as the thresholds table's
-// unique key does: a patient's row replaces the default with the same id.
+// unique key does: a ward's row replaces the default with the same id, and a
+// patient's row replaces either.
 func (r Rule) id() string {
 	return string(r.Metric) + ":" + strings.ToLower(strings.TrimPrefix(r.Severity.String(), "SEVERITY_")) + ":" +
 		strconv.FormatInt(int64(r.Window/time.Second), 10) + "s"
@@ -58,31 +60,54 @@ func (r Rule) breach(v float64) (float64, bool) {
 	return 0, false
 }
 
-// ruleSet holds the default rules and each overriding patient's merged rules.
+// ruleSet holds the default rules, and the merged rules of each patient whose
+// rules differ: those with their own rules, or on a ward with its own.
 type ruleSet struct {
 	defaults []Rule
 	patients map[string][]Rule
 }
 
-// newRuleSet merges per-patient rows over the defaults: a patient's rule
-// replaces the default with the same metric, severity and window, and adds to
-// them otherwise.
-func newRuleSet(defaults []Rule, overrides map[string][]Rule) *ruleSet {
-	rs := &ruleSet{defaults: defaults, patients: make(map[string][]Rule, len(overrides))}
+// newRuleSet merges the levels of rules (#46): a ward's rule replaces the
+// default with the same metric, severity and window for the patients on it
+// (patientWards maps them to their ward), and a patient's rule replaces
+// either. A rule with no match at the level below adds to it.
+func newRuleSet(defaults []Rule, wards map[string][]Rule, patientWards map[string]string, overrides map[string][]Rule) *ruleSet {
+	rs := &ruleSet{defaults: defaults, patients: make(map[string][]Rule, len(patientWards)+len(overrides))}
+	wardRules := make(map[string][]Rule, len(wards))
+	for ward, own := range wards {
+		wardRules[ward] = overlay(defaults, own)
+	}
+	base := func(patient string) []Rule {
+		if rules, ok := wardRules[patientWards[patient]]; ok {
+			return rules
+		}
+		return defaults
+	}
+	for patient, ward := range patientWards {
+		if _, ok := wardRules[ward]; ok {
+			rs.patients[patient] = wardRules[ward]
+		}
+	}
 	for patient, own := range overrides {
-		merged := make([]Rule, 0, len(defaults)+len(own))
-		replaced := make(map[string]bool, len(own))
-		for _, r := range own {
-			replaced[r.id()] = true
-		}
-		for _, r := range defaults {
-			if !replaced[r.id()] {
-				merged = append(merged, r)
-			}
-		}
-		rs.patients[patient] = append(merged, own...)
+		rs.patients[patient] = overlay(base(patient), own)
 	}
 	return rs
+}
+
+// overlay returns base with each rule of own replacing the one with the same
+// id, and own's other rules added.
+func overlay(base, own []Rule) []Rule {
+	merged := make([]Rule, 0, len(base)+len(own))
+	replaced := make(map[string]bool, len(own))
+	for _, r := range own {
+		replaced[r.id()] = true
+	}
+	for _, r := range base {
+		if !replaced[r.id()] {
+			merged = append(merged, r)
+		}
+	}
+	return append(merged, own...)
 }
 
 func (rs *ruleSet) forPatient(patientID string) []Rule {
@@ -232,45 +257,67 @@ func (t *thresholds) forPatient(patientID string) []Rule {
 // metricNames maps the thresholds table's metric column to window metrics.
 var metricNames = map[string]Metric{"HEART_RATE": HeartRate, "SPO2": SpO2, "TEMPERATURE": Temperature}
 
-// thresholdRow is one row of the thresholds table.
+// thresholdRow is one row of the thresholds table. At most one of patientID
+// and ward is set; neither is a global default.
 type thresholdRow struct {
-	patientID        *string
+	patientID, ward  *string
 	metric, severity string
 	min, max         *float64
 	windowSeconds    int32
 }
 
-// loadRules reads the thresholds table into rules (see buildRules).
+// loadRules reads the thresholds table, and the wards of the patients on
+// wards with rules of their own, into rules (see buildRules). Both come from
+// one snapshot, so a patient moving ward and a ward's rules changing are seen
+// together or not at all.
 func loadRules(pool *pgxpool.Pool, maxWindow time.Duration, log *slog.Logger) func(context.Context) (*ruleSet, error) {
 	return func(ctx context.Context) (*ruleSet, error) {
-		rows, err := pool.Query(ctx, `SELECT patient_id, metric, severity, min_value, max_value, window_seconds FROM thresholds`)
+		var table []thresholdRow
+		patientWards := map[string]string{}
+		err := pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+			rows, err := tx.Query(ctx, `SELECT patient_id, ward, metric, severity, min_value, max_value, window_seconds FROM thresholds`)
+			if err != nil {
+				return err
+			}
+			table, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (thresholdRow, error) {
+				var r thresholdRow
+				return r, row.Scan(&r.patientID, &r.ward, &r.metric, &r.severity, &r.min, &r.max, &r.windowSeconds)
+			})
+			if err != nil {
+				return err
+			}
+			rows, err = tx.Query(ctx, `SELECT id, ward FROM patients
+				WHERE ward IN (SELECT ward FROM thresholds WHERE ward IS NOT NULL)`)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var id, ward string
+				if err := rows.Scan(&id, &ward); err != nil {
+					rows.Close()
+					return err
+				}
+				patientWards[id] = ward
+			}
+			return rows.Err()
+		})
 		if err != nil {
 			return nil, err
 		}
-		defer rows.Close()
-		var table []thresholdRow
-		for rows.Next() {
-			var r thresholdRow
-			if err := rows.Scan(&r.patientID, &r.metric, &r.severity, &r.min, &r.max, &r.windowSeconds); err != nil {
-				return nil, err
-			}
-			table = append(table, r)
-		}
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-		return buildRules(table, maxWindow, log)
+		return buildRules(table, patientWards, maxWindow, log)
 	}
 }
 
 // buildRules turns threshold rows into rules. A row that can't be evaluated
 // is skipped and logged on every load until it's fixed: an unknown metric or
 // severity, or a windowed rule longer than the windows the workers keep
-// (maxWindow). A skipped patient row leaves the default it would replace in
-// force. Every vital must keep a default CRITICAL rule, or the load fails:
-// an empty or broken table would otherwise mean no alerts at all, silently.
-func buildRules(table []thresholdRow, maxWindow time.Duration, log *slog.Logger) (*ruleSet, error) {
+// (maxWindow). A skipped ward or patient row leaves the rule it would replace
+// in force. Every vital must keep a global default CRITICAL rule, or the load
+// fails: an empty or broken table would otherwise mean no alerts at all,
+// silently. patientWards maps patients to their wards (see newRuleSet).
+func buildRules(table []thresholdRow, patientWards map[string]string, maxWindow time.Duration, log *slog.Logger) (*ruleSet, error) {
 	var defaults []Rule
+	wards := map[string][]Rule{}
 	overrides := map[string][]Rule{}
 	for _, row := range table {
 		metric, okMetric := metricNames[row.metric]
@@ -281,8 +328,11 @@ func buildRules(table []thresholdRow, maxWindow time.Duration, log *slog.Logger)
 			Window: time.Duration(row.windowSeconds) * time.Second,
 		}
 		attrs := []any{slog.String("metric", row.metric), slog.String("severity", row.severity), slog.Int("window_seconds", int(row.windowSeconds))}
-		if row.patientID != nil {
-			attrs = append(attrs, slog.String("patient_id", *row.patientID), slog.String("instead", "the default applies"))
+		switch {
+		case row.patientID != nil:
+			attrs = append(attrs, slog.String("patient_id", *row.patientID), slog.String("instead", "the ward's or the default rule applies"))
+		case row.ward != nil:
+			attrs = append(attrs, slog.String("ward", *row.ward), slog.String("instead", "the default applies"))
 		}
 		switch {
 		case !okMetric || !okSeverity || r.Severity == pulsesyncv1.Severity_SEVERITY_UNSPECIFIED || (r.Min == nil && r.Max == nil):
@@ -292,10 +342,13 @@ func buildRules(table []thresholdRow, maxWindow time.Duration, log *slog.Logger)
 			log.Error("threshold skipped: its window is longer than WORKERS_WINDOW", append(attrs, slog.Duration("max_window", maxWindow))...)
 			continue
 		}
-		if row.patientID == nil {
-			defaults = append(defaults, r)
-		} else {
+		switch {
+		case row.patientID != nil:
 			overrides[*row.patientID] = append(overrides[*row.patientID], r)
+		case row.ward != nil:
+			wards[*row.ward] = append(wards[*row.ward], r)
+		default:
+			defaults = append(defaults, r)
 		}
 	}
 	for name, m := range metricNames {
@@ -305,7 +358,7 @@ func buildRules(table []thresholdRow, maxWindow time.Duration, log *slog.Logger)
 			return nil, fmt.Errorf("thresholds: no default CRITICAL rule for %s (is migration 000003 applied?)", name)
 		}
 	}
-	return newRuleSet(defaults, overrides), nil
+	return newRuleSet(defaults, wards, patientWards, overrides), nil
 }
 
 // breach is a rule a frame broke.

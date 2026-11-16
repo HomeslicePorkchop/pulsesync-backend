@@ -42,7 +42,7 @@ func newMetrics() *metrics {
 		}, []string{"reason"}),
 		thresholdEdits: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "api_threshold_edits_total",
-			Help: "Patient threshold overrides set or reset.",
+			Help: "Threshold edits, by action: set or reset (a patient's override), ward_set or ward_reset (a ward's default).",
 		}, []string{"action"}),
 		registryChanges: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "api_registry_changes_total",

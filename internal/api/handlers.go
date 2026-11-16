@@ -57,6 +57,10 @@ func routes(h *handlers, auth *authenticator, live http.Handler, m *metrics) (ht
 	handle("GET /v1/me/follows", h.follows)
 	handle("PUT /v1/me/follows", h.setFollows)
 	handle("GET /v1/wards", h.wards)
+	handle("GET /v1/wards/{ward}/thresholds", h.wardThresholds)
+	handle("PUT /v1/wards/{ward}/thresholds/{metric}/{severity}", requireRole(clinician, h.setWardThreshold))
+	handle("DELETE /v1/wards/{ward}/thresholds/{metric}/{severity}", requireRole(clinician, h.resetWardThreshold))
+	handle("GET /v1/wards/{ward}/thresholds/changes", h.wardThresholdChanges)
 	handle("GET /v1/patients", h.patients)
 	handle("GET /v1/patients/{id}", h.patient)
 	handle("GET /v1/devices", h.devices)
@@ -342,21 +346,121 @@ func (h *handlers) resetThreshold(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, t)
 }
 
+// changesLimit reads the limit of a changes request: by default 50, at most
+// 500.
+func changesLimit(w http.ResponseWriter, r *http.Request) (int, bool) {
+	v := r.URL.Query().Get("limit")
+	if v == "" {
+		return 50, true
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > 500 {
+		writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be a whole number from 1 to 500")
+		return 0, false
+	}
+	return n, true
+}
+
 func (h *handlers) thresholdChanges(w http.ResponseWriter, r *http.Request) {
-	limit := 50
-	if v := r.URL.Query().Get("limit"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > 500 {
-			writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be a whole number from 1 to 500")
-			return
-		}
-		limit = n
+	limit, ok := changesLimit(w, r)
+	if !ok {
+		return
 	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
 	changes, err := h.store.thresholdChanges(ctx, r.PathValue("id"), limit)
 	if err != nil {
 		h.fail(w, r, err, "patient")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"changes": nonNil(changes)})
+}
+
+// wardParam reads the ward in the path. A name no ward can have is 404, like
+// an unknown ward.
+func wardParam(w http.ResponseWriter, r *http.Request) (string, bool) {
+	ward := r.PathValue("ward")
+	if ward == "" || len(ward) > 128 || strings.ContainsFunc(ward, unprintable) {
+		writeError(w, http.StatusNotFound, "not_found", "ward not found")
+		return "", false
+	}
+	return ward, true
+}
+
+func (h *handlers) wardThresholds(w http.ResponseWriter, r *http.Request) {
+	ward, ok := wardParam(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	ts, err := h.store.wardThresholds(ctx, ward)
+	if err != nil {
+		h.fail(w, r, err, "ward")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"thresholds": nonNil(ts)})
+}
+
+func (h *handlers) setWardThreshold(w http.ResponseWriter, r *http.Request) {
+	ward, ok := wardParam(w, r)
+	if !ok {
+		return
+	}
+	metric, severity, ok := ruleParams(w, r)
+	if !ok {
+		return
+	}
+	e, err := parseEdit(r.Body, metric)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_threshold", err.Error())
+		return
+	}
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	t, err := h.store.setWardDefault(ctx, ward, metric, severity, e.MinValue, e.MaxValue, principalFrom(r.Context()))
+	if err != nil {
+		h.fail(w, r, err, "ward with patients")
+		return
+	}
+	h.m.thresholdEdits.WithLabelValues("ward_set").Inc()
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (h *handlers) resetWardThreshold(w http.ResponseWriter, r *http.Request) {
+	ward, ok := wardParam(w, r)
+	if !ok {
+		return
+	}
+	metric, severity, ok := ruleParams(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	t, err := h.store.resetWardDefault(ctx, ward, metric, severity, principalFrom(r.Context()))
+	if err != nil {
+		h.fail(w, r, err, "ward or its rule")
+		return
+	}
+	h.m.thresholdEdits.WithLabelValues("ward_reset").Inc()
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (h *handlers) wardThresholdChanges(w http.ResponseWriter, r *http.Request) {
+	ward, ok := wardParam(w, r)
+	if !ok {
+		return
+	}
+	limit, ok := changesLimit(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	changes, err := h.store.wardThresholdChanges(ctx, ward, limit)
+	if err != nil {
+		h.fail(w, r, err, "ward")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"changes": nonNil(changes)})
