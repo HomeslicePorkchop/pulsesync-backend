@@ -179,144 +179,323 @@ func scanThreshold(r pgx.CollectableRow) (Threshold, error) {
 
 func (s *store) defaultThresholds(ctx context.Context) ([]Threshold, error) {
 	rows, err := s.pool.Query(ctx, `SELECT metric, severity, min_value, max_value, window_seconds, 'default', updated_at
-		FROM thresholds WHERE patient_id IS NULL ORDER BY metric, severity, window_seconds`)
+		FROM thresholds WHERE patient_id IS NULL AND ward IS NULL ORDER BY metric, severity, window_seconds`)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, scanThreshold)
 }
 
-// effectiveThresholds returns the rules in force for a patient, as the stream
-// workers merge them: each default, unless the patient has a rule with the
-// same metric, severity and window, plus the patient's other rules.
+// rulesInForce is the rules in force for a patient ($1, or NULL) on a ward
+// ($2, or NULL), as the stream workers merge them (#46): for each metric,
+// severity and window, the patient's rule, else the ward's, else the global
+// default, so each level's rules with no match below are in too.
+const rulesInForce = `
+	SELECT metric, severity, min_value, max_value, window_seconds, source, updated_at FROM (
+		SELECT DISTINCT ON (metric, severity, window_seconds)
+			metric, severity, min_value, max_value, window_seconds, updated_at,
+			CASE WHEN patient_id IS NOT NULL THEN 'override' WHEN ward IS NOT NULL THEN 'ward' ELSE 'default' END AS source
+		FROM thresholds
+		WHERE patient_id = $1 OR ward = $2 OR (patient_id IS NULL AND ward IS NULL)
+		ORDER BY metric, severity, window_seconds, patient_id IS NULL, ward IS NULL
+	) r
+	ORDER BY metric, severity, window_seconds`
+
+// effectiveThresholds returns the rules in force for a patient, on their
+// ward now.
 func (s *store) effectiveThresholds(ctx context.Context, patientID string) ([]Threshold, error) {
-	if _, err := s.patient(ctx, patientID); err != nil {
+	p, err := s.patient(ctx, patientID)
+	if err != nil {
 		return nil, err
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT metric, severity,
-			CASE WHEN o.id IS NULL THEN d.min_value ELSE o.min_value END,
-			CASE WHEN o.id IS NULL THEN d.max_value ELSE o.max_value END,
-			window_seconds,
-			CASE WHEN o.id IS NULL THEN 'default' ELSE 'override' END,
-			coalesce(o.updated_at, d.updated_at)
-		FROM (SELECT * FROM thresholds WHERE patient_id IS NULL) d
-		FULL JOIN (SELECT * FROM thresholds WHERE patient_id = $1) o USING (metric, severity, window_seconds)
-		ORDER BY metric, severity, window_seconds`, patientID)
+	rows, err := s.pool.Query(ctx, rulesInForce, patientID, p.Ward)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, scanThreshold)
 }
 
-// setOverride sets a patient's own bounds for the default rule with metric
-// and severity (database names), keeping its window, records the change and
-// notifies the workers, in one transaction. It returns the rule now in force.
+// wardThresholds returns the rules in force for a patient on ward with no
+// rules of their own: the ward's defaults over the global ones.
+func (s *store) wardThresholds(ctx context.Context, ward string) ([]Threshold, error) {
+	if err := wardExists(ctx, s.pool, ward); err != nil {
+		return nil, err
+	}
+	rows, err := s.pool.Query(ctx, rulesInForce, nil, ward)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, scanThreshold)
+}
+
+// wardExists returns errNotFound unless ward has a patient, or rules or
+// recorded changes of its own: those stay readable after its last patient
+// leaves.
+func wardExists(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, ward string) error {
+	var ok bool
+	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM patients WHERE ward = $1)
+		OR EXISTS (SELECT 1 FROM thresholds WHERE ward = $1)
+		OR EXISTS (SELECT 1 FROM threshold_changes WHERE ward = $1)`, ward).Scan(&ok); err != nil {
+		return err
+	}
+	if !ok {
+		return errNotFound
+	}
+	return nil
+}
+
+// scope is whose rule an edit changes: a patient's or a ward's.
+type scope struct{ patientID, ward *string }
+
+// match returns a condition selecting sc's rows, with $1 bound to the second
+// result. It's a plain equality, not IS NOT DISTINCT FROM, so the thresholds
+// table's unique key can serve it.
+func (sc scope) match() (string, any) {
+	if sc.ward != nil {
+		return `ward = $1 AND patient_id IS NULL`, *sc.ward
+	}
+	return `patient_id = $1 AND ward IS NULL`, *sc.patientID
+}
+
+// setOverride sets a patient's own bounds for the rule with metric and
+// severity (database names), keeping the default's window, records the change
+// and notifies the workers, in one transaction. It returns the rule now in
+// force.
 func (s *store) setOverride(ctx context.Context, patientID, metric, severity string, minV, maxV *float64, by principal) (Threshold, error) {
 	var out Threshold
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		def, err := lockForEdit(ctx, tx, patientID, metric, severity)
+		base, err := lockPatientForEdit(ctx, tx, patientID, metric, severity)
 		if err != nil {
 			return err
 		}
-		oldMin, oldMax := def.min, def.max
-		var cur bounds
-		err = tx.QueryRow(ctx, `SELECT min_value, max_value FROM thresholds
-			WHERE patient_id = $1 AND metric = $2 AND severity = $3 AND window_seconds = $4`,
-			patientID, metric, severity, def.window).Scan(&cur.min, &cur.max)
-		switch {
-		case err == nil:
-			oldMin, oldMax = cur.min, cur.max
-		case !errors.Is(err, pgx.ErrNoRows):
-			return err
-		}
-		if err := tx.QueryRow(ctx, `
-			INSERT INTO thresholds (patient_id, metric, severity, min_value, max_value, window_seconds)
-			VALUES ($1, $2, $3, $4, $5, $6)
-			ON CONFLICT (patient_id, metric, severity, window_seconds)
-			DO UPDATE SET min_value = EXCLUDED.min_value, max_value = EXCLUDED.max_value, updated_at = now()
-			RETURNING updated_at`,
-			patientID, metric, severity, minV, maxV, def.window).Scan(&out.UpdatedAt); err != nil {
-			return err
-		}
-		out = Threshold{
-			Metric: apiMetric(metric), Severity: apiSeverity(severity), MinValue: minV, MaxValue: maxV,
-			WindowSeconds: def.window, Source: "override", UpdatedAt: out.UpdatedAt,
-		}
-		return audit(ctx, tx, patientID, metric, severity, def.window, "set", bounds{oldMin, oldMax}, bounds{minV, maxV}, by)
+		out, err = setRule(ctx, tx, scope{patientID: &patientID}, base, minV, maxV, by)
+		return err
 	})
 	return out, err
 }
 
-// resetOverride removes a patient's override of the default rule with metric
-// and severity, records the change and notifies the workers. It returns the
-// default, now in force, or errNotFound if there was no override.
+// resetOverride removes a patient's override of the rule with metric and
+// severity, records the change and notifies the workers. It returns the rule
+// now in force, their ward's or the global default, or errNotFound if there
+// was no override.
 func (s *store) resetOverride(ctx context.Context, patientID, metric, severity string, by principal) (Threshold, error) {
 	var out Threshold
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		def, err := lockForEdit(ctx, tx, patientID, metric, severity)
+		base, err := lockPatientForEdit(ctx, tx, patientID, metric, severity)
 		if err != nil {
 			return err
 		}
-		var cur bounds
-		err = tx.QueryRow(ctx, `DELETE FROM thresholds
-			WHERE patient_id = $1 AND metric = $2 AND severity = $3 AND window_seconds = $4
-			RETURNING min_value, max_value`, patientID, metric, severity, def.window).Scan(&cur.min, &cur.max)
-		if errors.Is(err, pgx.ErrNoRows) {
+		out, err = resetRule(ctx, tx, scope{patientID: &patientID}, base, by)
+		return err
+	})
+	return out, err
+}
+
+// setWardDefault sets ward's own bounds for the default rule with metric and
+// severity, keeping its window, for every patient on the ward without an
+// override of it. The ward must have a patient. It records the change and
+// notifies the workers, and returns the ward's rule.
+func (s *store) setWardDefault(ctx context.Context, ward, metric, severity string, minV, maxV *float64, by principal) (Threshold, error) {
+	var out Threshold
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		base, err := lockWardForEdit(ctx, tx, ward, metric, severity)
+		if err != nil {
+			return err
+		}
+		var one int
+		if err := tx.QueryRow(ctx, `SELECT 1 FROM patients WHERE ward = $1 LIMIT 1`, ward).Scan(&one); errors.Is(err, pgx.ErrNoRows) {
 			return errNotFound
 		} else if err != nil {
 			return err
 		}
-		out = Threshold{
-			Metric: apiMetric(metric), Severity: apiSeverity(severity), MinValue: def.min, MaxValue: def.max,
-			WindowSeconds: def.window, Source: "default", UpdatedAt: def.updatedAt,
-		}
-		return audit(ctx, tx, patientID, metric, severity, def.window, "reset", cur, bounds{def.min, def.max}, by)
+		out, err = setRule(ctx, tx, scope{ward: &ward}, base, minV, maxV, by)
+		return err
 	})
 	return out, err
 }
 
-type bounds struct{ min, max *float64 }
-
-type defaultRule struct {
-	bounds
-	window    int32
-	updatedAt time.Time
+// resetWardDefault removes ward's own rule with metric and severity, so the
+// global default applies to its patients again, records the change and
+// notifies the workers. It returns the global default, or errNotFound if the
+// ward had no rule of its own.
+func (s *store) resetWardDefault(ctx context.Context, ward, metric, severity string, by principal) (Threshold, error) {
+	var out Threshold
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		base, err := lockWardForEdit(ctx, tx, ward, metric, severity)
+		if err != nil {
+			return err
+		}
+		out, err = resetRule(ctx, tx, scope{ward: &ward}, base, by)
+		return err
+	})
+	return out, err
 }
 
-// lockForEdit locks the patient's row, so edits of one patient's thresholds
-// are serialised and audited in order, and returns the default rule an
-// override of metric and severity replaces.
-func lockForEdit(ctx context.Context, tx pgx.Tx, patientID, metric, severity string) (defaultRule, error) {
-	var one int
-	// NO KEY UPDATE serialises edits without blocking foreign-key checks
-	// against the row, such as a device being assigned to the patient.
-	err := tx.QueryRow(ctx, `SELECT 1 FROM patients WHERE id = $1 FOR NO KEY UPDATE`, patientID).Scan(&one)
+// setRule upserts sc's rule replacing base, and audits the change from the
+// rule in force before: sc's own, or base.
+func setRule(ctx context.Context, tx pgx.Tx, sc scope, base baseRule, minV, maxV *float64, by principal) (Threshold, error) {
+	old := base.bounds
+	var cur bounds
+	where, id := sc.match()
+	err := tx.QueryRow(ctx, `SELECT min_value, max_value FROM thresholds
+		WHERE `+where+` AND metric = $2 AND severity = $3 AND window_seconds = $4`,
+		id, base.metric, base.severity, base.window).Scan(&cur.min, &cur.max)
+	switch {
+	case err == nil:
+		old = cur
+	case !errors.Is(err, pgx.ErrNoRows):
+		return Threshold{}, err
+	}
+	var updatedAt time.Time
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO thresholds (patient_id, ward, metric, severity, min_value, max_value, window_seconds)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (patient_id, ward, metric, severity, window_seconds)
+		DO UPDATE SET min_value = EXCLUDED.min_value, max_value = EXCLUDED.max_value, updated_at = now()
+		RETURNING updated_at`,
+		sc.patientID, sc.ward, base.metric, base.severity, minV, maxV, base.window).Scan(&updatedAt); err != nil {
+		return Threshold{}, err
+	}
+	source := "override"
+	if sc.ward != nil {
+		source = "ward"
+	}
+	t := Threshold{
+		Metric: apiMetric(base.metric), Severity: apiSeverity(base.severity), MinValue: minV, MaxValue: maxV,
+		WindowSeconds: base.window, Source: source, UpdatedAt: updatedAt,
+	}
+	return t, audit(ctx, tx, sc, base, "set", old, bounds{minV, maxV}, by)
+}
+
+// resetRule deletes sc's rule replacing base, so base is in force again,
+// audits the change and returns base, or errNotFound if sc had no such rule.
+func resetRule(ctx context.Context, tx pgx.Tx, sc scope, base baseRule, by principal) (Threshold, error) {
+	var cur bounds
+	where, id := sc.match()
+	err := tx.QueryRow(ctx, `DELETE FROM thresholds
+		WHERE `+where+` AND metric = $2 AND severity = $3 AND window_seconds = $4
+		RETURNING min_value, max_value`,
+		id, base.metric, base.severity, base.window).Scan(&cur.min, &cur.max)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return defaultRule{}, errNotFound
+		return Threshold{}, errNotFound
 	} else if err != nil {
-		return defaultRule{}, err
+		return Threshold{}, err
 	}
+	t := Threshold{
+		Metric: apiMetric(base.metric), Severity: apiSeverity(base.severity), MinValue: base.min, MaxValue: base.max,
+		WindowSeconds: base.window, Source: base.source, UpdatedAt: base.updatedAt,
+	}
+	return t, audit(ctx, tx, sc, base, "reset", cur, base.bounds, by)
+}
+
+type bounds struct{ min, max *float64 }
+
+// baseRule is the rule an edit's rule replaces, and is in force without it:
+// for a patient, their ward's rule if it has one, else the global default;
+// for a ward, the global default. Its window is the global default's, so an
+// edit always replaces exactly one default.
+type baseRule struct {
+	bounds
+	metric, severity string
+	window           int32
+	source           string // "ward" or "default"
+	updatedAt        time.Time
+}
+
+// lockPatientForEdit locks the patient's row, so edits of one patient's
+// thresholds are serialised and audited in order, and their ward's lock
+// shared (see lockWard), so its rules can't change under the edit while other
+// patients' edits on the ward go ahead, and returns the rule an override of
+// metric and severity replaces.
+func lockPatientForEdit(ctx context.Context, tx pgx.Tx, patientID, metric, severity string) (baseRule, error) {
+	var ward *string
+	// NO KEY UPDATE serialises edits, and holds off a ward change, without
+	// blocking foreign-key checks against the row, such as a device being
+	// assigned to the patient.
+	err := tx.QueryRow(ctx, `SELECT ward FROM patients WHERE id = $1 FOR NO KEY UPDATE`, patientID).Scan(&ward)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return baseRule{}, errNotFound
+	} else if err != nil {
+		return baseRule{}, err
+	}
+	def, err := globalDefault(ctx, tx, metric, severity)
+	if err != nil || ward == nil {
+		return def, err
+	}
+	if err := lockWard(ctx, tx, *ward, true); err != nil {
+		return baseRule{}, err
+	}
+	return wardRule(ctx, tx, *ward, def)
+}
+
+// lockWardForEdit takes ward's lock, so edits of one ward's thresholds are
+// serialised and audited in order, and returns the global default a ward
+// rule with metric and severity replaces. A ward with no patients and no
+// rules or changes of its own is errNotFound.
+func lockWardForEdit(ctx context.Context, tx pgx.Tx, ward, metric, severity string) (baseRule, error) {
+	if err := lockWard(ctx, tx, ward, false); err != nil {
+		return baseRule{}, err
+	}
+	if err := wardExists(ctx, tx, ward); err != nil {
+		return baseRule{}, err
+	}
+	return globalDefault(ctx, tx, metric, severity)
+}
+
+// lockWard takes a transaction-scoped advisory lock on ward's rules: wards
+// have no row of their own to lock. Ward edits take it exclusively; patient
+// edits, which only read the ward's rules, take it shared, after their
+// patient's row. Ward edits take no patient rows, so the two can't deadlock.
+func lockWard(ctx context.Context, tx pgx.Tx, ward string, shared bool) error {
+	fn := "pg_advisory_xact_lock"
+	if shared {
+		fn = "pg_advisory_xact_lock_shared"
+	}
+	_, err := tx.Exec(ctx, `SELECT `+fn+`(hashtextextended('pulsesync.ward:' || $1, 0))`, ward)
+	return err
+}
+
+// globalDefault returns the one global default rule with metric and
+// severity, or errNoDefault.
+func globalDefault(ctx context.Context, tx pgx.Tx, metric, severity string) (baseRule, error) {
 	rows, err := tx.Query(ctx, `SELECT min_value, max_value, window_seconds, updated_at FROM thresholds
-		WHERE patient_id IS NULL AND metric = $1 AND severity = $2`, metric, severity)
+		WHERE patient_id IS NULL AND ward IS NULL AND metric = $1 AND severity = $2`, metric, severity)
 	if err != nil {
-		return defaultRule{}, err
+		return baseRule{}, err
 	}
-	def, err := pgx.CollectExactlyOneRow(rows, func(r pgx.CollectableRow) (defaultRule, error) {
-		var d defaultRule
+	def, err := pgx.CollectExactlyOneRow(rows, func(r pgx.CollectableRow) (baseRule, error) {
+		d := baseRule{metric: metric, severity: severity, source: "default"}
 		return d, r.Scan(&d.min, &d.max, &d.window, &d.updatedAt)
 	})
 	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, pgx.ErrTooManyRows) {
-		return defaultRule{}, errNoDefault
+		return baseRule{}, errNoDefault
 	}
 	return def, err
 }
 
-func audit(ctx context.Context, tx pgx.Tx, patientID, metric, severity string, window int32, action string, old, cur bounds, by principal) error {
+// wardRule returns ward's rule replacing def, or def if it has none.
+func wardRule(ctx context.Context, tx pgx.Tx, ward string, def baseRule) (baseRule, error) {
+	r := def
+	err := tx.QueryRow(ctx, `SELECT min_value, max_value, updated_at FROM thresholds
+		WHERE ward = $1 AND metric = $2 AND severity = $3 AND window_seconds = $4`,
+		ward, def.metric, def.severity, def.window).Scan(&r.min, &r.max, &r.updatedAt)
+	switch {
+	case err == nil:
+		r.source = "ward"
+		return r, nil
+	case errors.Is(err, pgx.ErrNoRows):
+		return def, nil
+	}
+	return baseRule{}, err
+}
+
+func audit(ctx context.Context, tx pgx.Tx, sc scope, base baseRule, action string, old, cur bounds, by principal) error {
 	if _, err := tx.Exec(ctx, `INSERT INTO threshold_changes
-		(patient_id, metric, severity, window_seconds, action, old_min, old_max, new_min, new_max, changed_by, changed_by_email, changed_by_role)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-		patientID, metric, severity, window, action, old.min, old.max, cur.min, cur.max, by.uid, by.email, string(by.role)); err != nil {
+		(patient_id, ward, metric, severity, window_seconds, action, old_min, old_max, new_min, new_max, changed_by, changed_by_email, changed_by_role)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+		sc.patientID, sc.ward, base.metric, base.severity, base.window, action, old.min, old.max, cur.min, cur.max, by.uid, by.email, string(by.role)); err != nil {
 		return err
 	}
 	// Delivered only if the transaction commits.
@@ -324,22 +503,40 @@ func audit(ctx context.Context, tx pgx.Tx, patientID, metric, severity string, w
 	return err
 }
 
+const thresholdChangeColumns = `metric, severity, window_seconds, action, old_min, old_max, new_min, new_max, changed_by, changed_by_email, changed_by_role, changed_at`
+
+func scanThresholdChange(r pgx.CollectableRow) (ThresholdChange, error) {
+	var c ThresholdChange
+	var metric, severity string
+	err := r.Scan(&metric, &severity, &c.WindowSeconds, &c.Action, &c.OldMin, &c.OldMax, &c.NewMin, &c.NewMax, &c.ChangedBy, &c.ChangedByEmail, &c.ChangedByRole, &c.ChangedAt)
+	c.Metric, c.Severity = apiMetric(metric), apiSeverity(severity)
+	return c, err
+}
+
 func (s *store) thresholdChanges(ctx context.Context, patientID string, limit int) ([]ThresholdChange, error) {
 	if _, err := s.patient(ctx, patientID); err != nil {
 		return nil, err
 	}
-	rows, err := s.pool.Query(ctx, `SELECT metric, severity, window_seconds, action, old_min, old_max, new_min, new_max, changed_by, changed_by_email, changed_by_role, changed_at
+	rows, err := s.pool.Query(ctx, `SELECT `+thresholdChangeColumns+`
 		FROM threshold_changes WHERE patient_id = $1 ORDER BY changed_at DESC, id DESC LIMIT $2`, patientID, limit)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (ThresholdChange, error) {
-		var c ThresholdChange
-		var metric, severity string
-		err := r.Scan(&metric, &severity, &c.WindowSeconds, &c.Action, &c.OldMin, &c.OldMax, &c.NewMin, &c.NewMax, &c.ChangedBy, &c.ChangedByEmail, &c.ChangedByRole, &c.ChangedAt)
-		c.Metric, c.Severity = apiMetric(metric), apiSeverity(severity)
-		return c, err
-	})
+	return pgx.CollectRows(rows, scanThresholdChange)
+}
+
+// wardThresholdChanges returns the recorded changes of ward's own rules,
+// newest first.
+func (s *store) wardThresholdChanges(ctx context.Context, ward string, limit int) ([]ThresholdChange, error) {
+	if err := wardExists(ctx, s.pool, ward); err != nil {
+		return nil, err
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+thresholdChangeColumns+`
+		FROM threshold_changes WHERE ward = $1 ORDER BY changed_at DESC, id DESC LIMIT $2`, ward, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, scanThresholdChange)
 }
 
 // history returns a patient's telemetry from from as bucket-wide aggregates,

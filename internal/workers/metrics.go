@@ -99,7 +99,7 @@ func newMetrics() *metrics {
 		}),
 		rules: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "workers_rules",
-			Help: "Threshold rules loaded: the defaults plus every overriding patient's merged rules.",
+			Help: "Threshold rules held: the global defaults, plus the full merged rules of each patient whose rules differ (an override, or a ward with rules of its own), so it grows with the patients on such wards.",
 		}),
 		thresholdErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "workers_thresholds_refresh_errors_total",

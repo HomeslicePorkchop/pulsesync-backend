@@ -80,7 +80,7 @@ func TestRuleSetMergesPatientOverrides(t *testing.T) {
 	stricter := spo2Critical
 	stricter.Min = proto.Float64(92)
 	tempRule := Rule{Metric: Temperature, Severity: pulsesyncv1.Severity_SEVERITY_WARNING, Max: proto.Float64(37.5)}
-	rs := newRuleSet([]Rule{spo2Critical, hrWarning}, map[string][]Rule{"pat-a": {stricter, tempRule}})
+	rs := newRuleSet([]Rule{spo2Critical, hrWarning}, nil, nil, map[string][]Rule{"pat-a": {stricter, tempRule}})
 
 	got := rs.forPatient("pat-a")
 	if len(got) != 3 {
@@ -268,6 +268,50 @@ func TestAlertIDsAreStable(t *testing.T) {
 	}
 }
 
+// TestRuleSetMergesWardDefaults checks the levels of rules (#46): a ward's
+// rule replaces the global default for patients on that ward only, and a
+// patient's override replaces either.
+func TestRuleSetMergesWardDefaults(t *testing.T) {
+	f := proto.Float64
+	wardSpO2 := spo2Critical
+	wardSpO2.Min = f(92)
+	wardTemp := Rule{Metric: Temperature, Severity: pulsesyncv1.Severity_SEVERITY_WARNING, Max: f(37.8)}
+	ownSpO2 := spo2Critical
+	ownSpO2.Min = f(88)
+	rs := newRuleSet(
+		[]Rule{spo2Critical, hrWarning},
+		map[string][]Rule{"icu": {wardSpO2, wardTemp}},
+		map[string]string{"pat-icu": "icu", "pat-icu-own": "icu", "pat-gen": "general"},
+		map[string][]Rule{"pat-icu-own": {ownSpO2}, "pat-gen-own": {ownSpO2}},
+	)
+	criticalMin := func(rules []Rule, m Metric) *float64 {
+		for _, r := range rules {
+			if r.Metric == m && r.Severity == pulsesyncv1.Severity_SEVERITY_CRITICAL {
+				return r.Min
+			}
+		}
+		return nil
+	}
+	for patient, want := range map[string]struct {
+		spo2  float64
+		rules int
+	}{
+		"pat-icu":     {92, 3}, // the ward's SpO2 and temperature, the default heart rate
+		"pat-icu-own": {88, 3}, // their own SpO2 over the ward's
+		"pat-gen":     {90, 2}, // a ward without rules: the defaults
+		"pat-gen-own": {88, 2}, // no ward known: their own over the defaults
+		"pat-other":   {90, 2}, // nobody special: the defaults
+	} {
+		got := rs.forPatient(patient)
+		if m := criticalMin(got, SpO2); len(got) != want.rules || m == nil || *m != want.spo2 {
+			t.Errorf("%s: %d rules, SpO2 min %v; want %d rules, SpO2 min %v", patient, len(got), m, want.rules, want.spo2)
+		}
+	}
+	if got := rs.forPatient("pat-icu"); !slices.ContainsFunc(got, func(r Rule) bool { return r.Metric == Temperature }) {
+		t.Error("pat-icu should have the ward's temperature rule, which replaces no default")
+	}
+}
+
 func TestBuildRules(t *testing.T) {
 	f := proto.Float64
 	pat := "pat-a"
@@ -283,7 +327,7 @@ func TestBuildRules(t *testing.T) {
 		thresholdRow{patientID: &pat, metric: "SPO2", severity: "CRITICAL", min: f(92)},
 		thresholdRow{patientID: &pat, metric: "HEART_RATE", severity: "CRITICAL", max: f(130), windowSeconds: 120}, // skipped: the default applies
 	)
-	rs, err := buildRules(rows, time.Minute, slog.New(slog.DiscardHandler))
+	rs, err := buildRules(rows, nil, time.Minute, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,10 +346,40 @@ func TestBuildRules(t *testing.T) {
 			t.Error("pat-a's skipped heart-rate override should leave the default in force")
 		}
 	}
-	if _, err := buildRules(defaults[:2], time.Minute, slog.New(slog.DiscardHandler)); err == nil {
+	// Ward rows are a ward's, not global defaults: they can't stand in for a
+	// missing default, and a skipped one leaves the default in force.
+	ward, wardPat := "icu", "pat-icu"
+	wardRows := append(slices.Clone(defaults),
+		thresholdRow{ward: &ward, metric: "SPO2", severity: "CRITICAL", min: f(93)},
+		thresholdRow{ward: &ward, metric: "HEART_RATE", severity: "CRITICAL", max: f(120), windowSeconds: 120}, // skipped: too long
+	)
+	rs, err = buildRules(wardRows, map[string]string{wardPat: ward}, time.Minute, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rs.defaults) != 3 {
+		t.Errorf("%d defaults with ward rows loaded, want the 3 global ones", len(rs.defaults))
+	}
+	wardRules := rs.forPatient(wardPat)
+	if len(wardRules) != 3 {
+		t.Fatalf("%s has %d rules, want the 3 CRITICAL ones", wardPat, len(wardRules))
+	}
+	for _, r := range wardRules {
+		if r.Metric == SpO2 && *r.Min != 93 {
+			t.Errorf("%s's SpO2 min = %v, want the ward's 93", wardPat, *r.Min)
+		}
+		if r.Metric == HeartRate && (r.Max == nil || *r.Max != 150) {
+			t.Errorf("%s's skipped ward heart-rate rule should leave the default in force", wardPat)
+		}
+	}
+	icuOnly := []thresholdRow{defaults[0], defaults[1], {ward: &ward, metric: "TEMPERATURE", severity: "CRITICAL", min: f(35)}}
+	if _, err := buildRules(icuOnly, nil, time.Minute, slog.New(slog.DiscardHandler)); err == nil {
+		t.Error("a ward's CRITICAL temperature rule was accepted in place of the global default")
+	}
+	if _, err := buildRules(defaults[:2], nil, time.Minute, slog.New(slog.DiscardHandler)); err == nil {
 		t.Error("rules without a default CRITICAL temperature rule were accepted")
 	}
-	if _, err := buildRules(nil, time.Minute, slog.New(slog.DiscardHandler)); err == nil {
+	if _, err := buildRules(nil, nil, time.Minute, slog.New(slog.DiscardHandler)); err == nil {
 		t.Error("an empty thresholds table was accepted")
 	}
 }
