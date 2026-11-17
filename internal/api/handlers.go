@@ -56,6 +56,7 @@ func routes(h *handlers, auth *authenticator, live http.Handler, m *metrics) (ht
 	handle("DELETE /v1/me/fcm-tokens", h.unregisterToken)
 	handle("GET /v1/me/follows", h.follows)
 	handle("PUT /v1/me/follows", h.setFollows)
+	handle("POST /v1/me/alert-receipts", h.alertReceipts)
 	handle("GET /v1/wards", h.wards)
 	handle("GET /v1/wards/{ward}/thresholds", h.wardThresholds)
 	handle("PUT /v1/wards/{ward}/thresholds/{metric}/{severity}", requireRole(clinician, h.setWardThreshold))
@@ -132,6 +133,9 @@ func (h *handlers) fail(w http.ResponseWriter, r *http.Request, err error, what 
 	case errors.Is(err, errBusy):
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusServiceUnavailable, "busy", "too many history requests at once; try again")
+	case errors.Is(err, errTooManyReceipts):
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "too_many_receipts", "too many alert receipts in the last hour; try again later")
 	case errors.Is(err, errNotStaff):
 		writeError(w, http.StatusForbidden, "forbidden", "this user isn't allowed to use the API")
 	case errors.As(err, &unknown):
@@ -212,6 +216,30 @@ func (h *handlers) setFollows(w http.ResponseWriter, r *http.Request) {
 	}
 	h.m.registryChanges.WithLabelValues("follows").Inc()
 	writeJSON(w, http.StatusOK, Follows{PatientIDs: nonNil(f.PatientIDs), Wards: nonNil(f.Wards)})
+}
+
+// alertReceipts records when alerts reached the signed-in user's phone
+// (#52). It answers 204 for every well-formed batch, whatever its alert IDs:
+// the app drops a batch answered 400 or 422 for good, and retries anything
+// else.
+func (h *handlers) alertReceipts(w http.ResponseWriter, r *http.Request) {
+	receipts, ignored, err := parseReceipts(r.Body, h.now())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_receipts", err.Error())
+		return
+	}
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	stored, err := h.store.storeReceipts(ctx, principalFrom(r.Context()).uid, receipts)
+	if err != nil {
+		if errors.Is(err, errTooManyReceipts) {
+			h.m.alertReceipts.WithLabelValues("capped").Add(float64(len(receipts)))
+		}
+		h.fail(w, r, err, "")
+		return
+	}
+	countReceipts(h.m, len(receipts), stored, ignored)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // unknownMessage names the first few unknown patients and wards.
