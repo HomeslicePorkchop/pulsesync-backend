@@ -14,6 +14,7 @@ type metrics struct {
 	authFailures    *prometheus.CounterVec
 	thresholdEdits  *prometheus.CounterVec
 	registryChanges *prometheus.CounterVec
+	alertReceipts   *prometheus.CounterVec
 	cacheErrors     *prometheus.CounterVec
 
 	liveConnections prometheus.Gauge
@@ -48,6 +49,10 @@ func newMetrics() *metrics {
 			Name: "api_registry_changes_total",
 			Help: "FCM tokens registered and unregistered, and follows lists replaced, by action: register, unregister or follows.",
 		}, []string{"action"}),
+		alertReceipts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "api_alert_receipts_total",
+			Help: "Alert receipts reported by the mobile app, by result: stored, repeat (already had one for that user and alert) or ignored (not an alert ID).",
+		}, []string{"result"}),
 		cacheErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "api_cache_refresh_errors_total",
 			Help: "Failed reloads of the staff list or the device and ward directory; the previous copy is kept.",
@@ -79,7 +84,7 @@ func newMetrics() *metrics {
 		}),
 	}
 	m.reg.MustRegister(
-		m.requests, m.requestDuration, m.authFailures, m.thresholdEdits, m.registryChanges, m.cacheErrors,
+		m.requests, m.requestDuration, m.authFailures, m.thresholdEdits, m.registryChanges, m.alertReceipts, m.cacheErrors,
 		m.liveConnections, m.liveEvents, m.liveClosed, m.liveInvalid, m.liveDuplicates, m.liveDelay,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
