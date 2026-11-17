@@ -1,0 +1,116 @@
+package alerts
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
+)
+
+// defaultFCMEndpoint is FCM's HTTP v1 API.
+const defaultFCMEndpoint = "https://fcm.googleapis.com"
+
+// Config holds the alert service's own settings, read from the environment.
+// The defaults suit the docker-compose stack in infra/.
+type Config struct {
+	// MetricsAddr is where /metrics and /healthz are served
+	// (ALERTS_METRICS_ADDR).
+	MetricsAddr string
+	// KafkaBrokers are the seed brokers (KAFKA_BROKERS, comma-separated).
+	KafkaBrokers []string
+	// Group is the Kafka consumer group (ALERTS_GROUP). Every instance in the
+	// group shares the alerts partitions.
+	Group string
+	// RedisAddr is the Redis server's host:port (REDIS_ADDR).
+	RedisAddr string
+	// RedisPassword is Redis's password (REDIS_PASSWORD). It never prints.
+	RedisPassword config.Secret
+	// DatabaseURL is the Postgres connection string the recipients are read
+	// from (DATABASE_URL). It carries a password, so it never prints.
+	DatabaseURL config.Secret
+	// FirebaseProjectID is the Firebase project pushes are sent through
+	// (FIREBASE_PROJECT_ID). The service account must belong to it.
+	FirebaseProjectID string
+	// CredentialsFile is the path of the Firebase service account's JSON key
+	// (FCM_CREDENTIALS_FILE). Unset, or an empty file, means dry run: alerts
+	// are consumed and deduplicated, and each push is logged and counted
+	// instead of sent.
+	CredentialsFile string
+	// FCMEndpoint is FCM's base URL (FCM_ENDPOINT), changed only for tests.
+	// Requests carry the service account's access token, so it must be
+	// https, or http only to a loopback address.
+	FCMEndpoint string
+	// BatchSize is the most alerts handled per poll (ALERTS_BATCH_SIZE).
+	BatchSize int
+	// DedupeFor is how long a dispatched alert's ID is remembered, so a
+	// redelivery isn't pushed again (ALERTS_DEDUPE_FOR, 1m to 7 days).
+	DedupeFor time.Duration
+}
+
+// LoadConfig reads the alert service's settings.
+func LoadConfig() (Config, error) {
+	cfg := Config{
+		MetricsAddr:       env("ALERTS_METRICS_ADDR", ":9105"),
+		KafkaBrokers:      strings.Split(env("KAFKA_BROKERS", "kafka:9092"), ","),
+		Group:             env("ALERTS_GROUP", "alerts"),
+		RedisAddr:         env("REDIS_ADDR", "redis:6379"),
+		RedisPassword:     config.Secret(os.Getenv("REDIS_PASSWORD")),
+		DatabaseURL:       config.Secret(os.Getenv("DATABASE_URL")),
+		FirebaseProjectID: strings.TrimSpace(os.Getenv("FIREBASE_PROJECT_ID")),
+		CredentialsFile:   strings.TrimSpace(os.Getenv("FCM_CREDENTIALS_FILE")),
+		FCMEndpoint:       strings.TrimRight(env("FCM_ENDPOINT", defaultFCMEndpoint), "/"),
+	}
+	switch {
+	case len(cfg.RedisPassword) == 0:
+		return Config{}, errors.New("alerts: REDIS_PASSWORD is required")
+	case len(cfg.DatabaseURL) == 0:
+		return Config{}, errors.New("alerts: DATABASE_URL is required")
+	case cfg.FirebaseProjectID == "":
+		return Config{}, errors.New("alerts: FIREBASE_PROJECT_ID is required")
+	}
+	if err := checkEndpoint(cfg.FCMEndpoint); err != nil {
+		return Config{}, err
+	}
+	v := env("ALERTS_BATCH_SIZE", "100")
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > 1000 {
+		return Config{}, fmt.Errorf("alerts: ALERTS_BATCH_SIZE must be a whole number from 1 to 1000, got %q", v)
+	}
+	cfg.BatchSize = n
+	v = env("ALERTS_DEDUPE_FOR", "24h")
+	if cfg.DedupeFor, err = time.ParseDuration(v); err != nil || cfg.DedupeFor < time.Minute || cfg.DedupeFor > 7*24*time.Hour {
+		return Config{}, fmt.Errorf("alerts: ALERTS_DEDUPE_FOR must be a duration from 1m to 168h such as 24h, got %q", v)
+	}
+	return cfg, nil
+}
+
+func env(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+// checkEndpoint refuses an FCM endpoint the access token shouldn't be sent
+// to: anything but https, except http to a loopback address (tests).
+func checkEndpoint(endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+		return fmt.Errorf("alerts: FCM_ENDPOINT must be a base URL such as https://fcm.googleapis.com, got %q", endpoint)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if ip := net.ParseIP(u.Hostname()); u.Hostname() == "localhost" || (ip != nil && ip.IsLoopback()) {
+			return nil
+		}
+	}
+	return fmt.Errorf("alerts: FCM_ENDPOINT must be https (http only to a loopback address), got %q", endpoint)
+}

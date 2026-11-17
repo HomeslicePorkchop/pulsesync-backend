@@ -16,11 +16,13 @@ import (
 // most likely from an uninstalled app or a phone that's been put away.
 const StaleAfter = 60 * 24 * time.Hour
 
-// Recipient is one FCM registration token and its platform: ANDROID, IOS
-// or WEB.
+// Recipient is one FCM registration token, its platform (ANDROID, IOS or
+// WEB), and the Firebase UID of the staff member it belongs to: the app drops
+// a push meant for anyone but the user signed in.
 type Recipient struct {
 	Token    string
 	Platform string
+	UserID   string
 }
 
 // Registry reads and prunes the FCM token registry.
@@ -40,7 +42,7 @@ func New(pool *pgxpool.Pool) *Registry {
 // ways its user follows the patient. An unknown patient has none.
 func (r *Registry) ForPatient(ctx context.Context, patientID string) ([]Recipient, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT DISTINCT t.token, t.platform
+		SELECT DISTINCT t.token, t.platform, t.user_id
 		FROM fcm_tokens t
 		JOIN follows f ON f.user_id = t.user_id
 		WHERE (f.patient_id = $1 OR f.ward = (SELECT ward FROM patients WHERE id = $1))
@@ -51,7 +53,7 @@ func (r *Registry) ForPatient(ctx context.Context, patientID string) ([]Recipien
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Recipient, error) {
 		var rc Recipient
-		return rc, row.Scan(&rc.Token, &rc.Platform)
+		return rc, row.Scan(&rc.Token, &rc.Platform, &rc.UserID)
 	})
 }
 

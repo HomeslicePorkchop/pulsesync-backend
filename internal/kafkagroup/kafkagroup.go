@@ -21,9 +21,11 @@ import (
 // and partitions aren't reassigned while a batch is in flight, so a rebalance
 // can't commit records that weren't processed. Every poll blocks rebalancing
 // until the caller calls AllowRebalance, which it must also do before closing
-// the client, or leaving the group hangs.
-func NewClient(brokers []string, group, topic string, start, reset kgo.Offset) (*kgo.Client, error) {
-	cl, err := kgo.NewClient(
+// the client, or leaving the group hangs. opts are added to the client's
+// options, e.g. a longer kgo.RebalanceTimeout for a consumer whose batches
+// can take longer.
+func NewClient(brokers []string, group, topic string, start, reset kgo.Offset, opts ...kgo.Opt) (*kgo.Client, error) {
+	cl, err := kgo.NewClient(append([]kgo.Opt{
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumerGroup(group),
 		kgo.ConsumeTopics(topic),
@@ -35,8 +37,8 @@ func NewClient(brokers []string, group, topic string, start, reset kgo.Offset) (
 		// another instance takes them, and a new instance can't join (or shut
 		// down cleanly) until then. The default is 45 s; #14 tunes this for
 		// the ≤ 3 s rebalance target.
-		kgo.SessionTimeout(10*time.Second),
-	)
+		kgo.SessionTimeout(10 * time.Second),
+	}, opts...)...)
 	if err != nil {
 		return nil, fmt.Errorf("kafka client: %w", err)
 	}

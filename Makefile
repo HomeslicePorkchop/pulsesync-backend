@@ -40,7 +40,7 @@ $(SERVICES):
 test:
 	go test $(GOTESTFLAGS) ./...
 
-## test-integration: run the tests that need the stack from `make up` (real Kong, Kafka, Postgres, Redis, ingest, persist, workers and api)
+## test-integration: run the tests that need the stack from `make up` (real Kong, Kafka, Postgres, Redis, ingest, persist, workers, api and alerts)
 test-integration:
 	INGEST_TEST_URL=$(INGEST_TEST_URL) INGEST_TEST_METRICS_URL=$(INGEST_TEST_METRICS_URL) \
 		PERSIST_TEST_METRICS_URL=$(PERSIST_TEST_METRICS_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) \
