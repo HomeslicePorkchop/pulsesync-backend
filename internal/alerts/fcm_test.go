@@ -65,6 +65,9 @@ var alice = recipients.Recipient{Token: "tok", Platform: "ANDROID", UserID: "uid
 // README, "Alert pushes"; #52), and carries no patient data.
 func TestPushFormat(t *testing.T) {
 	in := testAlert("alert-1", pulsesyncv1.Severity_SEVERITY_CRITICAL)
+	// A hop the push mustn't carry: hops are copied field by field, so a
+	// field added to HopTimestamps isn't sent without a decision to.
+	in.Hops.ReceivedAt = timestamppb.New(t0.Add(time.Second))
 	body := msgFor(t, in).body(alice)
 	m := body["message"].(map[string]any)
 	if _, ok := m["notification"]; ok {
@@ -80,8 +83,10 @@ func TestPushFormat(t *testing.T) {
 	if a.GetAlertId() != "alert-1" || a.GetSeverity() != pulsesyncv1.Severity_SEVERITY_CRITICAL || a.GetMetric() != pulsesyncv1.Metric_METRIC_SPO2 {
 		t.Errorf("alert = %v, want its ID, severity and metric", a)
 	}
-	if !proto.Equal(a.GetHops(), in.GetHops()) {
-		t.Errorf("hops = %v, want %v", a.GetHops(), in.GetHops())
+	sent := proto.CloneOf(in.GetHops())
+	sent.ReceivedAt = nil
+	if !proto.Equal(a.GetHops(), sent) {
+		t.Errorf("hops = %v, want the five server-side hops %v", a.GetHops(), sent)
 	}
 	if a.GetPatientId() != "" || a.GetValue() != 0 || a.GetThreshold() != 0 || a.GetWindow() != nil {
 		t.Errorf("the push carries patient data: %v", a)

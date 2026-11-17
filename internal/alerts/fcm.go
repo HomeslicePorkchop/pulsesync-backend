@@ -32,8 +32,8 @@ type sender interface {
 // push whose `alert` is a pulsesync.v1.Alert in Protobuf binary, base64.
 // The Alert carries only its ID, severity, metric and hop timestamps, not
 // the patient ID or the reading: pushes pass through Google's servers (#2's
-// review, #42). The app shows a generic alert and fetches the details over
-// the authenticated API.
+// review, #42). The app shows a generic alert; it will fetch the details
+// over the authenticated API once that serves alerts (#39).
 type message struct {
 	alertID  string
 	severity pulsesyncv1.Severity
