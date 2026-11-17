@@ -15,3 +15,5 @@ CREATE TABLE alert_receipts (
 
 -- One alert's receipts, across its recipients.
 CREATE INDEX alert_receipts_alert_id_idx ON alert_receipts (alert_id);
+-- A user's recent receipts, for the per-user cap on reports.
+CREATE INDEX alert_receipts_user_reported_idx ON alert_receipts (user_id, reported_at);

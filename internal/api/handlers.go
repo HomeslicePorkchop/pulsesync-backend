@@ -133,6 +133,9 @@ func (h *handlers) fail(w http.ResponseWriter, r *http.Request, err error, what 
 	case errors.Is(err, errBusy):
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusServiceUnavailable, "busy", "too many history requests at once; try again")
+	case errors.Is(err, errTooManyReceipts):
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "too_many_receipts", "too many alert receipts in the last hour; try again later")
 	case errors.Is(err, errNotStaff):
 		writeError(w, http.StatusForbidden, "forbidden", "this user isn't allowed to use the API")
 	case errors.As(err, &unknown):
@@ -220,7 +223,7 @@ func (h *handlers) setFollows(w http.ResponseWriter, r *http.Request) {
 // the app drops a batch answered 400 or 422 for good, and retries anything
 // else.
 func (h *handlers) alertReceipts(w http.ResponseWriter, r *http.Request) {
-	receipts, ignored, err := parseReceipts(r.Body)
+	receipts, ignored, err := parseReceipts(r.Body, h.now())
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_receipts", err.Error())
 		return
@@ -232,9 +235,7 @@ func (h *handlers) alertReceipts(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, err, "")
 		return
 	}
-	h.m.alertReceipts.WithLabelValues("stored").Add(float64(stored))
-	h.m.alertReceipts.WithLabelValues("repeat").Add(float64(int64(len(receipts)) - stored))
-	h.m.alertReceipts.WithLabelValues("ignored").Add(float64(ignored))
+	countReceipts(h.m, len(receipts), stored, ignored)
 	w.WriteHeader(http.StatusNoContent)
 }
 

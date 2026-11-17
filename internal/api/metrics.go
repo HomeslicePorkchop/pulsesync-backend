@@ -51,7 +51,7 @@ func newMetrics() *metrics {
 		}, []string{"action"}),
 		alertReceipts: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "api_alert_receipts_total",
-			Help: "Alert receipts reported by the mobile app, by result: stored, repeat (already had one for that user and alert) or ignored (not an alert ID).",
+			Help: "Alert receipts reported by the mobile app, by result: stored, repeat (already stored for that user and alert, or repeated in the batch) or ignored (not an alert ID, or received_at outside 7 days before to 5 minutes after the server's clock).",
 		}, []string{"result"}),
 		cacheErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "api_cache_refresh_errors_total",

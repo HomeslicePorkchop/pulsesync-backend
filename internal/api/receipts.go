@@ -2,15 +2,31 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
 	"time"
 )
 
-// maxReceipts bounds one POST /v1/me/alert-receipts; the app sends at most
-// this many at a time.
-const maxReceipts = 100
+const (
+	// maxReceipts bounds one POST /v1/me/alert-receipts; the app sends at
+	// most this many at a time.
+	maxReceipts = 100
+	// maxReceiptsPerHour bounds what one user can add in an hour, so a
+	// stolen token or a buggy app can't fill the database (any alert ID in
+	// the right format is accepted). An experiment run of 1,000 alerts fits.
+	// Over it, the batch gets 429 and the app tries again later.
+	maxReceiptsPerHour = 2000
+	// receiptsBefore and receiptsAfter bound a plausible received_at,
+	// around the server's clock: older receipts, or ones from a phone
+	// whose clock is far ahead, are ignored rather than skewing results.
+	receiptsBefore = 7 * 24 * time.Hour
+	receiptsAfter  = 5 * time.Minute
+)
+
+// errTooManyReceipts means the user is over maxReceiptsPerHour: 429.
+var errTooManyReceipts = errors.New("too many alert receipts")
 
 // alertIDPattern is the stream workers' alert IDs: 16 bytes of HMAC, in
 // hex. Anything else can't be an alert, so its receipt is ignored.
@@ -38,10 +54,11 @@ type receiptsBody struct {
 
 // parseReceipts decodes a batch of receipts. A malformed body or receipt is
 // an error, safe to show to the client, and the app then drops the batch
-// for good; so a receipt for something that can't be an alert isn't one,
+// for good; so a receipt for something that can't be an alert, or with a
+// received_at outside receiptsBefore and receiptsAfter of now, isn't one,
 // and is left out instead (ignored reports how many were). Its errors never
 // depend on whether an alert exists.
-func parseReceipts(r io.Reader) (receipts []Receipt, ignored int, err error) {
+func parseReceipts(r io.Reader, now time.Time) (receipts []Receipt, ignored int, err error) {
 	var body receiptsBody
 	if err := decodeStrict(r, &body, "receipts"); err != nil {
 		return nil, 0, err
@@ -60,7 +77,7 @@ func parseReceipts(r io.Reader) (receipts []Receipt, ignored int, err error) {
 		if *rc.Delivery != "foreground" && *rc.Delivery != "background" {
 			return nil, 0, fmt.Errorf("receipt %d: delivery must be foreground or background", i)
 		}
-		if !alertIDPattern.MatchString(*rc.AlertID) {
+		if !alertIDPattern.MatchString(*rc.AlertID) || at.Before(now.Add(-receiptsBefore)) || at.After(now.Add(receiptsAfter)) {
 			ignored++
 			continue
 		}
@@ -70,10 +87,20 @@ func parseReceipts(r io.Reader) (receipts []Receipt, ignored int, err error) {
 }
 
 // storeReceipts records uid's receipts, keeping the first received_at per
-// alert: a repeat is ignored. It returns how many were new.
+// alert: a repeat is ignored. It returns how many were new, or
+// errTooManyReceipts if uid has reported maxReceiptsPerHour in the last
+// hour. Concurrent batches can overshoot the cap by a batch each.
 func (s *store) storeReceipts(ctx context.Context, uid string, receipts []Receipt) (int64, error) {
 	if len(receipts) == 0 {
 		return 0, nil
+	}
+	var recent int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM alert_receipts
+		WHERE user_id = $1 AND reported_at > now() - interval '1 hour'`, uid).Scan(&recent); err != nil {
+		return 0, fmt.Errorf("count receipts: %w", err)
+	}
+	if recent+len(receipts) > maxReceiptsPerHour {
+		return 0, errTooManyReceipts
 	}
 	ids := make([]string, len(receipts))
 	at := make([]time.Time, len(receipts))
@@ -93,4 +120,12 @@ func (s *store) storeReceipts(ctx context.Context, uid string, receipts []Receip
 		return 0, fmt.Errorf("store receipts: %w", err)
 	}
 	return tag.RowsAffected(), nil
+}
+
+// countReceipts records a stored batch in the metrics: of the receipts
+// parsed, stored were new, the rest repeats; ignored weren't alerts.
+func countReceipts(m *metrics, parsed int, stored int64, ignored int) {
+	m.alertReceipts.WithLabelValues("stored").Add(float64(stored))
+	m.alertReceipts.WithLabelValues("repeat").Add(float64(int64(parsed) - stored))
+	m.alertReceipts.WithLabelValues("ignored").Add(float64(ignored))
 }
