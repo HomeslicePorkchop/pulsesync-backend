@@ -86,18 +86,33 @@ func TestPushFormat(t *testing.T) {
 	if a.GetPatientId() != "" || a.GetValue() != 0 || a.GetThreshold() != 0 || a.GetWindow() != nil {
 		t.Errorf("the push carries patient data: %v", a)
 	}
+	// And nowhere in the request, encoded or not.
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := base64.StdEncoding.DecodeString(data["alert"])
+	for _, where := range []string{string(raw), string(b)} {
+		if strings.Contains(where, "pat-secret") {
+			t.Errorf("the patient ID is in the push: %q", where)
+		}
+	}
 }
 
 func TestPushPriority(t *testing.T) {
-	for severity, want := range map[pulsesyncv1.Severity][2]string{
-		pulsesyncv1.Severity_SEVERITY_CRITICAL: {"HIGH", "high"},
-		pulsesyncv1.Severity_SEVERITY_WARNING:  {"NORMAL", "normal"},
-	} {
+	for _, severity := range []pulsesyncv1.Severity{pulsesyncv1.Severity_SEVERITY_CRITICAL, pulsesyncv1.Severity_SEVERITY_WARNING} {
 		m := msgFor(t, testAlert("a", severity)).body(alice)["message"].(map[string]any)
 		android := m["android"].(map[string]any)
-		web := m["webpush"].(map[string]any)["headers"].(map[string]string)
-		if got := [2]string{android["priority"].(string), web["Urgency"]}; got != want {
-			t.Errorf("%v: priorities %v, want %v", severity, got, want)
+		if android["priority"] != "HIGH" {
+			t.Errorf("%v: Android priority %v, want HIGH for every alert", severity, android["priority"])
+		}
+		// An android notification block would make FCM show the push
+		// itself, and the app's background handler wouldn't run.
+		if _, ok := android["notification"]; ok {
+			t.Errorf("%v: the push has an Android notification block", severity)
+		}
+		if web := m["webpush"].(map[string]any)["headers"].(map[string]string); web["Urgency"] != "high" {
+			t.Errorf("%v: web push urgency %v, want high", severity, web["Urgency"])
 		}
 		apns := m["apns"].(map[string]any)
 		if h := apns["headers"].(map[string]string); h["apns-push-type"] != "background" || h["apns-priority"] != "5" {

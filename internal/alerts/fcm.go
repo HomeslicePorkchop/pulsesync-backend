@@ -43,11 +43,17 @@ type message struct {
 
 // newMessage builds the push for a, whose hops must include dispatched_at.
 func newMessage(a *pulsesyncv1.Alert) (message, error) {
+	// Field by field, hops included, so nothing added to Alert later goes
+	// to Google without a decision to send it.
+	h := a.GetHops()
 	b, err := proto.Marshal(&pulsesyncv1.Alert{
 		AlertId:  a.GetAlertId(),
 		Severity: a.GetSeverity(),
 		Metric:   a.GetMetric(),
-		Hops:     a.GetHops(),
+		Hops: &pulsesyncv1.HopTimestamps{
+			SentAt: h.GetSentAt(), IngestedAt: h.GetIngestedAt(), ConsumedAt: h.GetConsumedAt(),
+			DetectedAt: h.GetDetectedAt(), DispatchedAt: h.GetDispatchedAt(),
+		},
 	})
 	if err != nil {
 		return message{}, fmt.Errorf("alert: %w", err)
@@ -60,22 +66,22 @@ func newMessage(a *pulsesyncv1.Alert) (message, error) {
 // itself, on its own channel, with the content hidden on a secure lock
 // screen. user_id is the token's owner: the app drops a push meant for
 // anyone but the user signed in, as when a phone still has a previous
-// user's token. Critical alerts go at high priority, so they wake the phone;
-// warnings at normal. APNs requires priority 5 for a background push.
+// user's token. Every alert goes at high priority, warnings too: the app
+// shows them all on its high-importance channel, and a normal-priority data
+// message can wait out Doze. APNs requires priority 5 for a background
+// push, which iOS throttles and never delivers to a force-quit app, so on
+// iOS alerts are best-effort until the app shows them through a
+// notification service extension.
 func (msg message) body(to recipients.Recipient) map[string]any {
-	androidPriority, urgency := "NORMAL", "normal"
-	if msg.severity == pulsesyncv1.Severity_SEVERITY_CRITICAL {
-		androidPriority, urgency = "HIGH", "high"
-	}
 	return map[string]any{"message": map[string]any{
 		"token":   to.Token,
 		"data":    map[string]string{"type": "alert", "user_id": to.UserID, "alert": msg.alert},
-		"android": map[string]any{"priority": androidPriority},
+		"android": map[string]any{"priority": "HIGH"},
 		"apns": map[string]any{
 			"headers": map[string]string{"apns-priority": "5", "apns-push-type": "background"},
 			"payload": map[string]any{"aps": map[string]any{"content-available": 1}},
 		},
-		"webpush": map[string]any{"headers": map[string]string{"Urgency": urgency}},
+		"webpush": map[string]any{"headers": map[string]string{"Urgency": "high"}},
 	}}
 }
 
