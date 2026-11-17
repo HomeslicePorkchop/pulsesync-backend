@@ -49,3 +49,8 @@ gen/**/*.egg-info/
 gen/**/__pycache__/
 gen/dart/.dart_tool/
 gen/dart/pubspec.lock
+
+# Firebase service account keys (#10) belong outside the repo; this is a
+# backstop if one is saved here by mistake.
+*service-account*.json
+*firebase-adminsdk*.json

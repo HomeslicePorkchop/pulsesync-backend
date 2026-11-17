@@ -1,0 +1,377 @@
+package alerts
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/redis/go-redis/v9"
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/recipients"
+)
+
+// The integration tests run the alert service's consumer in-process against
+// the stack from `make up` (real Kafka, Redis and TimescaleDB), with a fake
+// FCM server. Run them with `make test-integration`; they're skipped
+// otherwise.
+type stack struct {
+	brokers []string
+	topic   string
+	kafka   *kgo.Client
+	adm     *kadm.Client
+	rdb     *redis.Client
+	db      *pgxpool.Pool
+}
+
+func integrationStack(t *testing.T) stack {
+	t.Helper()
+	brokers, redisAddr, envFile := os.Getenv("KAFKA_TEST_BROKERS"), os.Getenv("WORKERS_TEST_REDIS_ADDR"), os.Getenv("INGEST_TEST_ENV_FILE")
+	for name, v := range map[string]string{"KAFKA_TEST_BROKERS": brokers, "WORKERS_TEST_REDIS_ADDR": redisAddr, "INGEST_TEST_ENV_FILE": envFile} {
+		if v == "" {
+			t.Skipf("%s isn't set: these tests need the stack from `make up`; run `make test-integration`", name)
+		}
+	}
+	env := readEnvFile(t, envFile)
+	setting := func(k, def string) string {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+		if v := env[k]; v != "" {
+			return v
+		}
+		return def
+	}
+	rdb := redis.NewClient(&redis.Options{Addr: redisAddr, Password: setting("REDIS_PASSWORD", "")})
+	t.Cleanup(func() { _ = rdb.Close() })
+	if err := rdb.Ping(t.Context()).Err(); err != nil {
+		t.Fatalf("connect to Redis: %v", err)
+	}
+	// Built from the settings, never printed: it carries the password.
+	dsn := (&url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(setting("POSTGRES_USER", ""), setting("POSTGRES_PASSWORD", "")),
+		Host:     "127.0.0.1:" + setting("POSTGRES_HOST_PORT", "5432"),
+		Path:     setting("POSTGRES_DB", ""),
+		RawQuery: "sslmode=disable",
+	}).String()
+	db, err := pgxpool.New(t.Context(), dsn)
+	if err != nil {
+		t.Fatal("connect to TimescaleDB failed")
+	}
+	t.Cleanup(db.Close)
+	// The tests use a topic of their own, so the alerts container (started
+	// by `make up`) and other packages' tests never see their alerts, and
+	// they never see anyone else's.
+	topic := fmt.Sprintf("it-alerts-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
+	kafka, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(brokers, ",")...), kgo.DefaultProduceTopic(topic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(kafka.Close)
+	adm := kadm.NewClient(kafka)
+	if _, err := adm.CreateTopic(t.Context(), 1, 1, nil, topic); err != nil {
+		t.Fatalf("create topic %s: %v", topic, err)
+	}
+	t.Cleanup(func() { _, _ = adm.DeleteTopics(context.Background(), topic) })
+	return stack{brokers: strings.Split(brokers, ","), topic: topic, kafka: kafka, adm: adm, rdb: rdb, db: db}
+}
+
+// readEnvFile parses KEY=value lines, ignoring comments and blank lines.
+func readEnvFile(t *testing.T, path string) map[string]string {
+	t.Helper()
+	b, err := os.ReadFile(path) //nolint:gosec // path from the environment
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{}
+	for line := range strings.Lines(string(b)) {
+		line = strings.TrimSpace(line)
+		if k, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "#") {
+			env[k] = v
+		}
+	}
+	return env
+}
+
+// exec runs SQL the test needs, failing on error.
+func (s stack) exec(t *testing.T, sql string, args ...any) {
+	t.Helper()
+	if _, err := s.db.Exec(t.Context(), sql, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fakeFCM records the pushes it's sent, by token, and answers UNREGISTERED
+// for the tokens in gone.
+type fakeFCM struct {
+	mu     sync.Mutex
+	pushes map[string][]map[string]string // token → data payloads
+	gone   map[string]bool
+}
+
+func (f *fakeFCM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Message struct {
+			Token string            `json:"token"`
+			Data  map[string]string `json:"data"`
+		} `json:"message"`
+	}
+	b, _ := io.ReadAll(r.Body)
+	_ = json.Unmarshal(b, &body)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.gone[body.Message.Token] {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error": {"status": "NOT_FOUND", "details": [{"@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError", "errorCode": "UNREGISTERED"}]}}`)
+		return
+	}
+	f.pushes[body.Message.Token] = append(f.pushes[body.Message.Token], body.Message.Data)
+	_, _ = io.WriteString(w, `{"name": "projects/p/messages/1"}`)
+}
+
+func (f *fakeFCM) count(token string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.pushes[token])
+}
+
+// TestIntegrationAlertsAreDispatchedOnce checks the alert service end to end
+// (#10): an alert on the topic is pushed to its followers' tokens with every
+// hop timestamp, once however often it's delivered; a token FCM says is
+// unregistered is removed; another patient's alert reaches nobody here.
+func TestIntegrationAlertsAreDispatchedOnce(t *testing.T) {
+	s := integrationStack(t)
+	n := rand.Uint32() //nolint:gosec // not security-sensitive
+	patient, ward, staff := fmt.Sprintf("it-alerts-pat-%08x", n), fmt.Sprintf("it-alerts-ward-%08x", n), fmt.Sprintf("it-alerts-staff-%08x", n)
+	tokOK, tokGone := fmt.Sprintf("it-alerts-tok-ok-%08x", n), fmt.Sprintf("it-alerts-tok-gone-%08x", n)
+	s.exec(t, `INSERT INTO patients (id, display_name, ward) VALUES ($1, 'Integration test', $2)`, patient, ward)
+	s.exec(t, `INSERT INTO staff (uid, email, role) VALUES ($1, 'it@example.com', 'viewer')`, staff)
+	s.exec(t, `INSERT INTO fcm_tokens (token, user_id, platform) VALUES ($1, $3, 'ANDROID'), ($2, $3, 'WEB')`, tokOK, tokGone, staff)
+	s.exec(t, `INSERT INTO follows (user_id, patient_id) VALUES ($1, $2)`, staff, patient)
+	// IDs in the workers' format (32 hex digits), or they're skipped.
+	alertID, otherID := fmt.Sprintf("%032x", rand.Uint64()), fmt.Sprintf("%032x", rand.Uint64()) //nolint:gosec // not security-sensitive
+	dedupe := redisDedupe{rdb: s.rdb, prefix: fmt.Sprintf("it-alerts-%08x-dispatched:", n), ttl: time.Minute}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = s.db.Exec(ctx, `DELETE FROM staff WHERE uid = $1`, staff) // its tokens and follows go too
+		_, _ = s.db.Exec(ctx, `DELETE FROM patients WHERE id = $1`, patient)
+		_ = s.rdb.Del(ctx, dedupe.key(alertID), dedupe.key(otherID)).Err()
+	})
+
+	fcm := &fakeFCM{pushes: map[string][]map[string]string{}, gone: map[string]bool{tokGone: true}}
+	srv := httptest.NewServer(fcm)
+	t.Cleanup(srv.Close)
+
+	now := time.Now()
+	alert := func(id, patient string) *kgo.Record {
+		a := &pulsesyncv1.Alert{
+			AlertId: id, PatientId: patient, Metric: pulsesyncv1.Metric_METRIC_SPO2, Value: 84, Threshold: 90,
+			Severity: pulsesyncv1.Severity_SEVERITY_CRITICAL,
+			Hops: &pulsesyncv1.HopTimestamps{
+				SentAt: timestamppb.New(now), IngestedAt: timestamppb.New(now), ConsumedAt: timestamppb.New(now), DetectedAt: timestamppb.New(now),
+			},
+		}
+		b, err := proto.Marshal(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &kgo.Record{Key: []byte(patient), Value: b}
+	}
+	// The same alert twice (a republish), and another patient's.
+	produce := func(records ...*kgo.Record) {
+		t.Helper()
+		if err := s.kafka.ProduceSync(t.Context(), records...).FirstErr(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	produce(alert(alertID, patient), alert(alertID, patient), alert(otherID, "it-alerts-nobody"))
+
+	m := s.runConsumer(t, fmt.Sprintf("it-alerts-group-%08x", n), dedupe, srv.URL, batchBudget)
+
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for !ok() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	waitFor("the push to the follower's token", func() bool { return fcm.count(tokOK) > 0 })
+	waitFor("the unregistered token's removal", func() bool {
+		var left int
+		_ = s.db.QueryRow(t.Context(), `SELECT count(*) FROM fcm_tokens WHERE token = $1`, tokGone).Scan(&left)
+		return left == 0
+	})
+	// Delivered again later, as after a restart before the commit.
+	produce(alert(alertID, patient))
+	// Dropped, not pushed: once in the first batch, once on redelivery.
+	waitFor("the redelivery to be dropped", func() bool { return testutil.ToFloat64(m.duplicates) >= 2 })
+
+	fcm.mu.Lock()
+	defer fcm.mu.Unlock()
+	pushes := fcm.pushes[tokOK]
+	if len(pushes) != 1 {
+		t.Fatalf("the follower's token got %d pushes, want 1 for an alert delivered three times", len(pushes))
+	}
+	got := pushes[0]
+	if got["alert_id"] != alertID || got["severity"] != "critical" {
+		t.Errorf("push data = %v", got)
+	}
+	for _, hop := range []string{"sent_at", "ingested_at", "consumed_at", "detected_at", "dispatched_at"} {
+		if _, err := time.Parse(time.RFC3339Nano, got[hop]); err != nil {
+			t.Errorf("push %s = %q, want an RFC 3339 time", hop, got[hop])
+		}
+	}
+	if _, ok := got["patient_id"]; ok {
+		t.Error("the push carries the patient ID")
+	}
+	if len(fcm.pushes) != 1 {
+		t.Errorf("pushes went to %d tokens, want only the follower's", len(fcm.pushes))
+	}
+}
+
+// runConsumer runs the alert service's consumer on the test topic in group
+// until the test ends, pushing to the fake FCM at fcmURL, and returns its
+// metrics.
+func (s stack) runConsumer(t *testing.T, group string, dedupe redisDedupe, fcmURL string, budget time.Duration) *metrics {
+	t.Helper()
+	kafka, err := kafkagroup.NewClient(s.brokers, group, s.topic, kgo.NewOffset().AtStart(), kgo.NewOffset().AtEnd())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newMetrics()
+	c := &consumer{
+		kafka: kafka, batchSize: 100, batchBudget: budget, m: m, log: slog.New(slog.DiscardHandler),
+		d: &dispatcher{
+			dedupe:     dedupe,
+			recipients: recipients.New(s.db),
+			sender:     &fcmClient{http: http.DefaultClient, endpoint: fcmURL, project: "it-project"},
+			fcmDown:    &atomic.Bool{}, pushDeadline: pushDeadline,
+			now: time.Now, m: m, log: slog.New(slog.DiscardHandler),
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("consumer: %v", err)
+		}
+		kafka.Close()
+		_, _ = s.adm.DeleteGroup(context.Background(), group)
+	})
+	return m
+}
+
+// TestIntegrationCutBatchesLoseNothing checks a batch cut short at its budget
+// commits only what it handled and fetches the rest again: with a budget
+// that runs out after every alert, each of several alerts in one batch is
+// still pushed once.
+func TestIntegrationCutBatchesLoseNothing(t *testing.T) {
+	s := integrationStack(t)
+	n := rand.Uint32() //nolint:gosec // not security-sensitive
+	patient, staff, tok := fmt.Sprintf("it-alerts-pat-%08x", n), fmt.Sprintf("it-alerts-staff-%08x", n), fmt.Sprintf("it-alerts-tok-%08x", n)
+	s.exec(t, `INSERT INTO patients (id, display_name) VALUES ($1, 'Integration test')`, patient)
+	s.exec(t, `INSERT INTO staff (uid, email, role) VALUES ($1, 'it@example.com', 'viewer')`, staff)
+	s.exec(t, `INSERT INTO fcm_tokens (token, user_id, platform) VALUES ($1, $2, 'ANDROID')`, tok, staff)
+	s.exec(t, `INSERT INTO follows (user_id, patient_id) VALUES ($1, $2)`, staff, patient)
+	dedupe := redisDedupe{rdb: s.rdb, prefix: fmt.Sprintf("it-alerts-%08x-dispatched:", n), ttl: time.Minute}
+	ids := make([]string, 4)
+	records := make([]*kgo.Record, len(ids))
+	for i := range ids {
+		ids[i] = fmt.Sprintf("%032x", rand.Uint64()) //nolint:gosec // not security-sensitive
+		b, err := proto.Marshal(&pulsesyncv1.Alert{AlertId: ids[i], PatientId: patient, Severity: pulsesyncv1.Severity_SEVERITY_CRITICAL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		records[i] = &kgo.Record{Key: []byte(patient), Value: b}
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = s.db.Exec(ctx, `DELETE FROM staff WHERE uid = $1`, staff)
+		_, _ = s.db.Exec(ctx, `DELETE FROM patients WHERE id = $1`, patient)
+		for _, id := range ids {
+			_ = s.rdb.Del(ctx, dedupe.key(id)).Err()
+		}
+	})
+	// All four land in one partition before the consumer starts, so its
+	// first poll gets them as one batch.
+	if err := s.kafka.ProduceSync(t.Context(), records...).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	fcm := &fakeFCM{pushes: map[string][]map[string]string{}, gone: map[string]bool{}}
+	srv := httptest.NewServer(fcm)
+	t.Cleanup(srv.Close)
+	m := s.runConsumer(t, fmt.Sprintf("it-alerts-group-%08x", n), dedupe, srv.URL, time.Nanosecond)
+
+	deadline := time.Now().Add(20 * time.Second)
+	for fcm.count(tok) < len(ids) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d alerts pushed: a cut batch lost alerts", fcm.count(tok), len(ids))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	time.Sleep(time.Second) // time for a repeat, if one were coming
+	fcm.mu.Lock()
+	defer fcm.mu.Unlock()
+	got := map[string]int{}
+	for _, p := range fcm.pushes[tok] {
+		got[p["alert_id"]]++
+	}
+	for _, id := range ids {
+		if got[id] != 1 {
+			t.Errorf("alert %s pushed %d times, want 1", id, got[id])
+		}
+	}
+	if cut := testutil.ToFloat64(m.batchesCut); cut < 1 {
+		t.Errorf("alerts_batches_cut_total = %v, want the batch cut at least once", cut)
+	}
+	// Dedupe would hide a cut batch being redelivered: none were dropped as
+	// duplicates, and the group committed up to the end of the topic.
+	if d := testutil.ToFloat64(m.duplicates); d != 0 {
+		t.Errorf("alerts_duplicates_total = %v, want 0: cut batches were delivered again", d)
+	}
+	group := fmt.Sprintf("it-alerts-group-%08x", n)
+	ends, err := s.adm.ListEndOffsets(t.Context(), s.topic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	end, _ := ends.Lookup(s.topic, 0)
+	for {
+		committed, err := s.adm.FetchOffsets(t.Context(), group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o, ok := committed.Lookup(s.topic, 0); ok && o.At == end.Offset {
+			break
+		}
+		if time.Now().After(deadline) {
+			o, _ := committed.Lookup(s.topic, 0)
+			t.Fatalf("committed offset %d, want the end %d", o.At, end.Offset)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}

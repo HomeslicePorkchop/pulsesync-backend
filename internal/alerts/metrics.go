@@ -1,0 +1,96 @@
+package alerts
+
+import (
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+)
+
+// metrics are the alert service's Prometheus metrics, in their own registry.
+type metrics struct {
+	reg *prometheus.Registry
+
+	consumed      prometheus.Counter
+	invalid       prometheus.Counter
+	duplicates    prometheus.Counter
+	dispatched    *prometheus.CounterVec
+	noRecipients  prometheus.Counter
+	pushes        *prometheus.CounterVec
+	fcmErrors     *prometheus.CounterVec
+	tokensRemoved prometheus.Counter
+	stepErrors    *prometheus.CounterVec
+	dispatchDelay prometheus.Histogram
+	backlog       prometheus.Gauge
+	backlogErrors prometheus.Counter
+	dryRun        prometheus.Gauge
+	batchesCut    prometheus.Counter
+}
+
+func newMetrics() *metrics {
+	m := &metrics{
+		reg: prometheus.NewRegistry(),
+		consumed: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "alerts_consumed_total",
+			Help: "Records consumed from the alerts topic.",
+		}),
+		invalid: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "alerts_invalid_total",
+			Help: "Records skipped because they aren't a usable Alert (no alert_id, patient or severity).",
+		}),
+		duplicates: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "alerts_duplicates_total",
+			Help: "Alerts not pushed again because their alert_id was already dispatched.",
+		}),
+		dispatched: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "alerts_dispatched_total",
+			Help: "Alerts dispatched to their recipients, by severity.",
+		}, []string{"severity"}),
+		noRecipients: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "alerts_no_recipients_total",
+			Help: "Alerts dispatched to nobody: no one follows the patient or their ward with a current token.",
+		}),
+		pushes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "alerts_pushes_total",
+			Help: "Pushes settled, by result: sent, dry_run (no service account key), token_invalid (removed), failed (refused for good), platform_auth (the project's APNs or web push credentials are missing), timed_out (still failing at the alert's push deadline) or service_error (FCM refusing the service's requests at the deadline).",
+		}, []string{"result"}),
+		fcmErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "alerts_fcm_errors_total",
+			Help: "Failed FCM requests, retried or not, by FCM error code (or HTTP status).",
+		}, []string{"code"}),
+		tokensRemoved: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "alerts_tokens_removed_total",
+			Help: "Registration tokens deleted because FCM said they are no longer valid.",
+		}),
+		stepErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "alerts_step_errors_total",
+			Help: "Failed attempts at a Redis or database step, which are retried, by step.",
+		}, []string{"step"}),
+		dispatchDelay: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "alerts_dispatch_delay_seconds",
+			Help:    "Time from the workers detecting an alert (detected_at) to the alert service dispatching it (dispatched_at).",
+			Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10},
+		}),
+		backlog: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "alerts_consumer_lag",
+			Help: "Alerts on the topic the consumer group hasn't committed yet. Every instance reports the whole group's; read it with max().",
+		}),
+		backlogErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "alerts_consumer_lag_errors_total",
+			Help: "Failed measurements of the consumer group's lag.",
+		}),
+		batchesCut: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "alerts_batches_cut_total",
+			Help: "Batches cut short at the batch budget (15 s), their remaining alerts fetched again by the next poll.",
+		}),
+		dryRun: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "alerts_dry_run",
+			Help: "1 if the service has no Firebase service account key and only logs pushes, else 0.",
+		}),
+	}
+	m.reg.MustRegister(
+		m.consumed, m.invalid, m.duplicates, m.dispatched, m.noRecipients, m.pushes, m.fcmErrors,
+		m.tokensRemoved, m.stepErrors, m.dispatchDelay, m.backlog, m.backlogErrors, m.dryRun, m.batchesCut,
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
+	return m
+}

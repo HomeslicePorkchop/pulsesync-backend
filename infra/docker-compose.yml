@@ -231,6 +231,59 @@ services:
     stop_grace_period: 35s
     restart: on-failure
 
+  # The alert service (#10): consumes the alerts topic, drops alerts already
+  # dispatched (Redis), and pushes each new one through FCM to the phones and
+  # browsers of everyone following the patient or their ward (#9).
+  alerts:
+    profiles: [app]
+    build:
+      context: ..
+      dockerfile: cmd/alerts/Dockerfile
+    image: pulsesync/alerts:dev
+    depends_on:
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    environment:
+      LOG_LEVEL: ${ALERTS_LOG_LEVEL:-info}
+      LOG_HASH_KEY: ${LOG_HASH_KEY:-}
+      KAFKA_BROKERS: kafka:9092
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+      # Recipients are read from here (#9).
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
+      FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-pulsesync-48c25}
+      # The key mounted below; an empty file (no key set) means dry run.
+      FCM_CREDENTIALS_FILE: /run/secrets/fcm-service-account.json
+      FCM_ENDPOINT: ${FCM_ENDPOINT:-https://fcm.googleapis.com}
+    volumes:
+      # FCM_CREDENTIALS_FILE in infra/.env: the absolute path of the Firebase
+      # service account's JSON key, outside the repo. Without it, /dev/null is
+      # mounted and the service runs dry (see infra/README.md). A path that
+      # doesn't exist is an error, not a new directory.
+      - type: bind
+        source: ${FCM_CREDENTIALS_FILE:-/dev/null}
+        target: /run/secrets/fcm-service-account.json
+        read_only: true
+        bind:
+          create_host_path: false
+    # No published port, so the service can be scaled; Prometheus scrapes
+    # every instance as job `alerts`.
+    healthcheck:
+      test: ["CMD", "/alerts", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    # On shutdown the alert in hand is finished: its Redis and database steps
+    # (5 s each, four of them) and its pushes (at most 30 s), then an offset
+    # commit (5 s) and the metrics server (5 s), leaving time to leave the
+    # group.
+    stop_grace_period: 65s
+    restart: on-failure
+
   # The read/config API and live WebSocket feed (#12) for the dashboard and
   # the mobile app. Every request needs a Firebase ID token from a user on the
   # staff list (`make seed-staff`).
