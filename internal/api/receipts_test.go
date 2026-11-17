@@ -74,10 +74,13 @@ func TestParseReceiptsIgnoresImplausibleTimes(t *testing.T) {
 		receiptJSON(goodID, at(4*time.Minute), "foreground") + `, ` +
 		receiptJSON(goodID, at(-8*24*time.Hour), "foreground") + `, ` +
 		receiptJSON(goodID, at(time.Hour), "foreground") + `, ` +
-		receiptJSON(goodID, "0001-01-01T00:00:00Z", "foreground") + `]}`
+		receiptJSON(goodID, "0001-01-01T00:00:00Z", "foreground") + `, ` +
+		receiptJSON(goodID, at(-receiptsBefore), "foreground") + `, ` + // the edges are in
+		receiptJSON(goodID, at(receiptsAfter), "foreground") + `, ` +
+		receiptJSON(goodID, at(receiptsAfter+time.Millisecond), "foreground") + `]}`
 	got, ignored, err := parseReceipts(strings.NewReader(body), receiptsNow)
-	if err != nil || len(got) != 2 || ignored != 3 {
-		t.Errorf("got %d receipts, %d ignored, %v; want the two within 7 days before and 5 minutes after now", len(got), ignored, err)
+	if err != nil || len(got) != 4 || ignored != 4 {
+		t.Errorf("got %d receipts, %d ignored, %v; want the four from 7 days before to 5 minutes after now", len(got), ignored, err)
 	}
 }
 

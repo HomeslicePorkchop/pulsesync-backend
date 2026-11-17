@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -82,13 +83,22 @@ func TestIntegrationAlertReceipts(t *testing.T) {
 	}
 	first := at(0)
 
+	// A receipt far in the past is ignored, not stored and not rejected.
+	old := fmt.Sprintf("%032x", rand.Uint64()) //nolint:gosec // not security-sensitive
+	if code := post(alice, `{"receipts": [`+receiptJSON(old, "2020-01-01T00:00:00Z", "foreground")+`]}`); code != 204 {
+		t.Errorf("a receipt from 2020 = %d, want 204", code)
+	}
+	var kept int
+	if err := s.db.QueryRow(t.Context(), `SELECT count(*) FROM alert_receipts WHERE alert_id = $1`, old).Scan(&kept); err != nil || kept != 0 {
+		t.Errorf("a receipt from 2020 was stored (%d, %v), want it ignored", kept, err)
+	}
+
 	for name, c := range map[string]struct {
 		uid, body string
 		want      int
 	}{
 		"malformed":       {alice, `{"receipts": [{"alert_id": "x"}]}`, 400},
 		"bad timestamp":   {alice, `{"receipts": [` + receiptJSON(a1, "yesterday", "foreground") + `]}`, 400},
-		"far in the past": {alice, `{"receipts": [` + receiptJSON(a1, "2020-01-01T00:00:00Z", "foreground") + `]}`, 204},
 		"no token":        {"", `{"receipts": []}`, 401},
 		"not on staff":    {"uid-nobody", `{"receipts": []}`, 403},
 		"an empty batch":  {alice, `{"receipts": []}`, 204},
@@ -117,8 +127,18 @@ func TestIntegrationAlertReceiptsAreCapped(t *testing.T) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	two := `{"receipts": [` + receiptJSON(fmt.Sprintf("%032x", rand.Uint64()), now, "foreground") + `, ` + //nolint:gosec // not security-sensitive
 		receiptJSON(fmt.Sprintf("%032x", rand.Uint64()), now, "foreground") + `]}` //nolint:gosec // not security-sensitive
-	if code := call(t, srv, uid, "POST", "/v1/me/alert-receipts", two, nil); code != http.StatusTooManyRequests {
-		t.Errorf("a batch over the cap = %d, want 429", code)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/v1/me/alert-receipts", strings.NewReader(two))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token(t, uid))
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") != "60" {
+		t.Errorf("a batch over the cap = %d, Retry-After %q; want 429, 60", resp.StatusCode, resp.Header.Get("Retry-After"))
 	}
 	var n int
 	if err := s.db.QueryRow(t.Context(), `SELECT count(*) FROM alert_receipts WHERE user_id = $1`, uid).Scan(&n); err != nil || n != maxReceiptsPerHour-1 {

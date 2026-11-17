@@ -7,6 +7,8 @@ import (
 	"io"
 	"regexp"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -88,20 +90,36 @@ func parseReceipts(r io.Reader, now time.Time) (receipts []Receipt, ignored int,
 
 // storeReceipts records uid's receipts, keeping the first received_at per
 // alert: a repeat is ignored. It returns how many were new, or
-// errTooManyReceipts if uid has reported maxReceiptsPerHour in the last
-// hour. Concurrent batches can overshoot the cap by a batch each.
+// errTooManyReceipts if they'd take uid past maxReceiptsPerHour in the last
+// hour. One user's batches are counted and stored one at a time, under a
+// per-user lock, so concurrent requests can't all pass the count before any
+// of them inserts.
 func (s *store) storeReceipts(ctx context.Context, uid string, receipts []Receipt) (int64, error) {
 	if len(receipts) == 0 {
 		return 0, nil
 	}
-	var recent int
-	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM alert_receipts
-		WHERE user_id = $1 AND reported_at > now() - interval '1 hour'`, uid).Scan(&recent); err != nil {
-		return 0, fmt.Errorf("count receipts: %w", err)
-	}
-	if recent+len(receipts) > maxReceiptsPerHour {
-		return 0, errTooManyReceipts
-	}
+	var stored int64
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('pulsesync.receipts:' || $1, 0))`, uid); err != nil {
+			return err
+		}
+		var recent int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM alert_receipts
+			WHERE user_id = $1 AND reported_at > now() - interval '1 hour'`, uid).Scan(&recent); err != nil {
+			return fmt.Errorf("count receipts: %w", err)
+		}
+		if recent+len(receipts) > maxReceiptsPerHour {
+			return errTooManyReceipts
+		}
+		var err error
+		stored, err = insertReceipts(ctx, tx, uid, receipts)
+		return err
+	})
+	return stored, err
+}
+
+// insertReceipts inserts uid's receipts, skipping those already stored.
+func insertReceipts(ctx context.Context, tx pgx.Tx, uid string, receipts []Receipt) (int64, error) {
 	ids := make([]string, len(receipts))
 	at := make([]time.Time, len(receipts))
 	delivery := make([]string, len(receipts))
@@ -110,7 +128,7 @@ func (s *store) storeReceipts(ctx context.Context, uid string, receipts []Receip
 	}
 	// A batch repeating an alert keeps its first: ON CONFLICT can't touch a
 	// row twice in one statement, so duplicates are dropped first.
-	tag, err := s.pool.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		INSERT INTO alert_receipts (user_id, alert_id, received_at, delivery)
 		SELECT DISTINCT ON (alert_id) $1, alert_id, received_at, delivery
 		FROM unnest($2::text[], $3::timestamptz[], $4::text[]) WITH ORDINALITY AS r (alert_id, received_at, delivery, n)
@@ -123,7 +141,8 @@ func (s *store) storeReceipts(ctx context.Context, uid string, receipts []Receip
 }
 
 // countReceipts records a stored batch in the metrics: of the receipts
-// parsed, stored were new, the rest repeats; ignored weren't alerts.
+// parsed, stored were new, the rest repeats; ignored weren't alerts. A
+// batch refused at the hourly cap is counted as capped instead.
 func countReceipts(m *metrics, parsed int, stored int64, ignored int) {
 	m.alertReceipts.WithLabelValues("stored").Add(float64(stored))
 	m.alertReceipts.WithLabelValues("repeat").Add(float64(int64(parsed) - stored))

@@ -232,6 +232,9 @@ func (h *handlers) alertReceipts(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	stored, err := h.store.storeReceipts(ctx, principalFrom(r.Context()).uid, receipts)
 	if err != nil {
+		if errors.Is(err, errTooManyReceipts) {
+			h.m.alertReceipts.WithLabelValues("capped").Add(float64(len(receipts)))
+		}
 		h.fail(w, r, err, "")
 		return
 	}

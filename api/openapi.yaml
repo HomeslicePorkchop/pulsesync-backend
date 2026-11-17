@@ -186,9 +186,13 @@ paths:
         For Experiment 1's received_at hop (#52). The mobile app sends up to
         100 receipts at a time. The first `received_at` per user and alert is
         kept; repeats are ignored. A receipt whose `alert_id` can't be an
-        alert ID is ignored, and the batch still gets 204, so one bad ID
-        never rejects the batch. The app treats 400 and 422 as a permanent
-        rejection of the whole batch, so 400 is only for a malformed body.
+        alert ID, or whose `received_at` is more than 7 days before or 5
+        minutes after the server's clock, is ignored, and the batch still
+        gets 204, so one bad receipt never rejects the batch. The app treats
+        400 and 422 as a permanent rejection of the whole batch, so 400 is
+        only for a malformed body. Each user can add at most 2,000 receipts
+        an hour; over that the batch gets 429 and should be sent again
+        after `Retry-After`.
       operationId: reportAlertReceipts
       requestBody:
         required: true
@@ -219,11 +223,27 @@ paths:
             example:
               receipts: [{ alert_id: 0123456789abcdef0123456789abcdef, received_at: "2026-11-16T09:30:00.250Z", delivery: foreground }]
       responses:
-        "204": { description: The receipts are recorded (repeats and non-alert IDs ignored) }
+        "204": { description: "The receipts are recorded (repeats, non-alert IDs and implausible times ignored)" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "413": { $ref: "#/components/responses/TooLarge" }
-        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "429":
+          description: |
+            Either the user's hourly cap (from the API: `too_many_receipts`,
+            with `Retry-After: 60`, in the Error schema) or Kong's per-IP
+            limit (Kong's body, with `message` but no `error`). Send the batch
+            again after `Retry-After`.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [message]
+                properties:
+                  error: { type: string, example: too_many_receipts }
+                  message: { type: string }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
         "403": { $ref: "#/components/responses/Forbidden" }
