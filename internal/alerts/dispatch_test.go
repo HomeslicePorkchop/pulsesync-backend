@@ -66,14 +66,14 @@ type fakeSender struct {
 	sent   map[string][]message
 }
 
-func (f *fakeSender) send(_ context.Context, token string, msg message) error {
+func (f *fakeSender) send(_ context.Context, to recipients.Recipient, msg message) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if errs := f.script[token]; len(errs) > 0 {
-		f.script[token] = errs[1:]
+	if errs := f.script[to.Token]; len(errs) > 0 {
+		f.script[to.Token] = errs[1:]
 		return errs[0]
 	}
-	f.sent[token] = append(f.sent[token], msg)
+	f.sent[to.Token] = append(f.sent[to.Token], msg)
 	return nil
 }
 
@@ -99,9 +99,13 @@ func TestDispatchPushesOnceAndStampsDispatchedAt(t *testing.T) {
 	if !d.dispatch(t.Context(), a) {
 		t.Fatal("dispatch returned false")
 	}
-	for _, tok := range []string{"a", "b"} {
-		if len(s.sent[tok]) != 1 || s.sent[tok][0].data["dispatched_at"] != "2026-11-16T09:00:01Z" {
-			t.Errorf("token %s got %v, want one push stamped dispatched_at", tok, s.sent[tok])
+	for _, r := range to {
+		if len(s.sent[r.Token]) != 1 {
+			t.Fatalf("token %s got %d pushes, want 1", r.Token, len(s.sent[r.Token]))
+		}
+		_, got := decodePush(t, s.sent[r.Token][0].body(r))
+		if !got.GetHops().GetDispatchedAt().AsTime().Equal(t0.Add(time.Second)) {
+			t.Errorf("token %s's push has dispatched_at %v, want %v", r.Token, got.GetHops().GetDispatchedAt().AsTime(), t0.Add(time.Second))
 		}
 	}
 	if a.GetHops().GetDispatchedAt() != nil {

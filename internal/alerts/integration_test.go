@@ -2,6 +2,7 @@ package alerts
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -235,17 +236,25 @@ func TestIntegrationAlertsAreDispatchedOnce(t *testing.T) {
 	if len(pushes) != 1 {
 		t.Fatalf("the follower's token got %d pushes, want 1 for an alert delivered three times", len(pushes))
 	}
-	got := pushes[0]
-	if got["alert_id"] != alertID || got["severity"] != "critical" {
-		t.Errorf("push data = %v", got)
+	data := pushes[0]
+	if data["type"] != "alert" || data["user_id"] != staff {
+		t.Errorf("push data = %v, want type alert for user %s", data, staff)
 	}
-	for _, hop := range []string{"sent_at", "ingested_at", "consumed_at", "detected_at", "dispatched_at"} {
-		if _, err := time.Parse(time.RFC3339Nano, got[hop]); err != nil {
-			t.Errorf("push %s = %q, want an RFC 3339 time", hop, got[hop])
+	got := pushedAlert(t, data)
+	if got.GetAlertId() != alertID || got.GetSeverity() != pulsesyncv1.Severity_SEVERITY_CRITICAL {
+		t.Errorf("pushed alert = %v", got)
+	}
+	h := got.GetHops()
+	for name, ts := range map[string]*timestamppb.Timestamp{
+		"sent_at": h.GetSentAt(), "ingested_at": h.GetIngestedAt(), "consumed_at": h.GetConsumedAt(),
+		"detected_at": h.GetDetectedAt(), "dispatched_at": h.GetDispatchedAt(),
+	} {
+		if !ts.IsValid() {
+			t.Errorf("the pushed alert has no %s", name)
 		}
 	}
-	if _, ok := got["patient_id"]; ok {
-		t.Error("the push carries the patient ID")
+	if got.GetPatientId() != "" || got.GetValue() != 0 || got.GetThreshold() != 0 {
+		t.Errorf("the push carries patient data: %v", got)
 	}
 	if len(fcm.pushes) != 1 {
 		t.Errorf("pushes went to %d tokens, want only the follower's", len(fcm.pushes))
@@ -339,7 +348,7 @@ func TestIntegrationCutBatchesLoseNothing(t *testing.T) {
 	defer fcm.mu.Unlock()
 	got := map[string]int{}
 	for _, p := range fcm.pushes[tok] {
-		got[p["alert_id"]]++
+		got[pushedAlert(t, p).GetAlertId()]++
 	}
 	for _, id := range ids {
 		if got[id] != 1 {
@@ -374,4 +383,18 @@ func TestIntegrationCutBatchesLoseNothing(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// pushedAlert decodes a push's alert (base64 Protobuf).
+func pushedAlert(t *testing.T, data map[string]string) *pulsesyncv1.Alert {
+	t.Helper()
+	b, err := base64.StdEncoding.DecodeString(data["alert"])
+	if err != nil {
+		t.Fatalf("the push's alert isn't base64: %v", err)
+	}
+	var a pulsesyncv1.Alert
+	if err := proto.Unmarshal(b, &a); err != nil {
+		t.Fatalf("the push's alert isn't a pulsesync.v1.Alert: %v", err)
+	}
+	return &a
 }

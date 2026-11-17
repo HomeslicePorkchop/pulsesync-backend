@@ -3,6 +3,7 @@ package alerts
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,70 +13,67 @@ import (
 	"time"
 
 	"golang.org/x/oauth2"
+	"google.golang.org/protobuf/proto"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/recipients"
 )
 
 // fcmScope is the OAuth scope for sending through FCM's HTTP v1 API.
 const fcmScope = "https://www.googleapis.com/auth/firebase.messaging"
 
-// AndroidChannel is the Android notification channel alerts are posted to.
-// The mobile app (mobile #2) must create it, with high importance, before the
-// first alert arrives; Android otherwise uses a default channel.
-const AndroidChannel = "pulsesync_alerts"
-
-// sender sends one push to one registration token.
+// sender sends one push to one recipient's registration token.
 type sender interface {
-	send(ctx context.Context, token string, msg message) error
+	send(ctx context.Context, to recipients.Recipient, msg message) error
 }
 
-// message is what every recipient of an alert is sent: no patient ID, name
-// or reading, since pushes pass through Google's servers and can be shown on
-// a locked phone (#2's review). The app fetches the alert's details over the
-// authenticated API.
+// message is what every recipient of an alert is sent, in the format the
+// app expects (pulsesync-mobile's README, "Alert pushes"; #52): a data-only
+// push whose `alert` is a pulsesync.v1.Alert in Protobuf binary, base64.
+// The Alert carries only its ID, severity, metric and hop timestamps, not
+// the patient ID or the reading: pushes pass through Google's servers (#2's
+// review, #42). The app shows a generic alert and fetches the details over
+// the authenticated API.
 type message struct {
+	alertID  string
 	severity pulsesyncv1.Severity
-	// data is the push's data payload: alert_id, severity and the alert's hop
-	// timestamps (RFC 3339, UTC), for Experiment 1's latency breakdown.
-	data map[string]string
+	// alert is the stripped Alert, encoded.
+	alert string
 }
 
 // newMessage builds the push for a, whose hops must include dispatched_at.
-func newMessage(a *pulsesyncv1.Alert) message {
-	data := map[string]string{"alert_id": a.GetAlertId(), "severity": severityLabel(a.GetSeverity())}
-	h := a.GetHops()
-	for key, ts := range map[string]interface {
-		IsValid() bool
-		AsTime() time.Time
-	}{
-		"sent_at": h.GetSentAt(), "ingested_at": h.GetIngestedAt(), "consumed_at": h.GetConsumedAt(),
-		"detected_at": h.GetDetectedAt(), "dispatched_at": h.GetDispatchedAt(),
-	} {
-		if ts.IsValid() {
-			data[key] = ts.AsTime().UTC().Format(time.RFC3339Nano)
-		}
+func newMessage(a *pulsesyncv1.Alert) (message, error) {
+	b, err := proto.Marshal(&pulsesyncv1.Alert{
+		AlertId:  a.GetAlertId(),
+		Severity: a.GetSeverity(),
+		Metric:   a.GetMetric(),
+		Hops:     a.GetHops(),
+	})
+	if err != nil {
+		return message{}, fmt.Errorf("alert: %w", err)
 	}
-	return message{severity: a.GetSeverity(), data: data}
+	return message{alertID: a.GetAlertId(), severity: a.GetSeverity(), alert: base64.StdEncoding.EncodeToString(b)}, nil
 }
 
-// body is msg as an FCM HTTP v1 request to token. Critical alerts go at high
-// priority on every platform, so they wake the phone; warnings at normal.
-func (msg message) body(token string) map[string]any {
-	title, androidPriority, apnsPriority, urgency := "Patient warning", "NORMAL", "5", "normal"
+// body is msg as an FCM HTTP v1 request to a recipient: data only, with no
+// notification block, so the app's code runs on arrival and shows the alert
+// itself, on its own channel, with the content hidden on a secure lock
+// screen. user_id is the token's owner: the app drops a push meant for
+// anyone but the user signed in, as when a phone still has a previous
+// user's token. Critical alerts go at high priority, so they wake the phone;
+// warnings at normal. APNs requires priority 5 for a background push.
+func (msg message) body(to recipients.Recipient) map[string]any {
+	androidPriority, urgency := "NORMAL", "normal"
 	if msg.severity == pulsesyncv1.Severity_SEVERITY_CRITICAL {
-		title, androidPriority, apnsPriority, urgency = "Critical alert", "HIGH", "10", "high"
+		androidPriority, urgency = "HIGH", "high"
 	}
-	notification := map[string]any{"title": title, "body": "A patient needs attention. Open PulseSync for details."}
 	return map[string]any{"message": map[string]any{
-		"token":        token,
-		"notification": notification,
-		"data":         msg.data,
-		"android": map[string]any{
-			"priority":     androidPriority,
-			"notification": map[string]any{"channel_id": AndroidChannel},
-		},
+		"token":   to.Token,
+		"data":    map[string]string{"type": "alert", "user_id": to.UserID, "alert": msg.alert},
+		"android": map[string]any{"priority": androidPriority},
 		"apns": map[string]any{
-			"headers": map[string]string{"apns-priority": apnsPriority, "apns-push-type": "alert"},
+			"headers": map[string]string{"apns-priority": "5", "apns-push-type": "background"},
+			"payload": map[string]any{"aps": map[string]any{"content-available": 1}},
 		},
 		"webpush": map[string]any{"headers": map[string]string{"Urgency": urgency}},
 	}}
@@ -152,8 +150,8 @@ func (e *sendError) Unwrap() error { return e.err }
 // maxErrorBody bounds the error response read.
 const maxErrorBody = 64 << 10
 
-func (c *fcmClient) send(ctx context.Context, token string, msg message) error {
-	b, err := json.Marshal(msg.body(token))
+func (c *fcmClient) send(ctx context.Context, to recipients.Recipient, msg message) error {
+	b, err := json.Marshal(msg.body(to))
 	if err != nil {
 		return &sendError{err: err}
 	}
@@ -268,11 +266,11 @@ func classify(status int, retryAfter string, body []byte) *sendError {
 
 // dryRun logs instead of sending, when there's no service account key.
 type dryRun struct {
-	sent func(token string, msg message)
+	sent func(to recipients.Recipient, msg message)
 }
 
-func (d dryRun) send(_ context.Context, token string, msg message) error {
-	d.sent(token, msg)
+func (d dryRun) send(_ context.Context, to recipients.Recipient, msg message) error {
+	d.sent(to, msg)
 	return nil
 }
 

@@ -2,6 +2,7 @@ package alerts
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,9 +13,11 @@ import (
 	"time"
 
 	"golang.org/x/oauth2"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/recipients"
 )
 
 var t0 = time.Date(2026, 11, 16, 9, 0, 0, 0, time.UTC)
@@ -31,50 +34,74 @@ func testAlert(id string, severity pulsesyncv1.Severity) *pulsesyncv1.Alert {
 	}
 }
 
-func TestMessageCarriesNoPatientData(t *testing.T) {
-	msg := newMessage(testAlert("alert-1", pulsesyncv1.Severity_SEVERITY_CRITICAL))
-	want := map[string]string{
-		"alert_id": "alert-1", "severity": "critical",
-		"sent_at": "2026-11-16T09:00:00Z", "ingested_at": "2026-11-16T09:00:00.001Z", "consumed_at": "2026-11-16T09:00:00.003Z",
-		"detected_at": "2026-11-16T09:00:00.004Z", "dispatched_at": "2026-11-16T09:00:00.006Z",
-	}
-	if len(msg.data) != len(want) {
-		t.Errorf("data = %v, want exactly %v", msg.data, want)
-	}
-	for k, v := range want {
-		if msg.data[k] != v {
-			t.Errorf("data[%s] = %q, want %q", k, msg.data[k], v)
-		}
-	}
-	b, err := json.Marshal(msg.body("tok"))
+// msgFor builds a's push, failing the test if it can't.
+func msgFor(t *testing.T, a *pulsesyncv1.Alert) message {
+	t.Helper()
+	msg, err := newMessage(a)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, leak := range []string{"pat-secret", "84", "spo2", "SPO2", "90"} {
-		// "90" could appear in a timestamp; none of these ones has it.
-		if strings.Contains(string(b), leak) {
-			t.Errorf("the push contains %q: %s", leak, b)
-		}
+	return msg
+}
+
+// decodePush returns the data of an FCM request body, and its alert.
+func decodePush(t *testing.T, body map[string]any) (map[string]string, *pulsesyncv1.Alert) {
+	t.Helper()
+	data := body["message"].(map[string]any)["data"].(map[string]string)
+	b, err := base64.StdEncoding.DecodeString(data["alert"])
+	if err != nil {
+		t.Fatalf("alert isn't base64: %v", err)
+	}
+	var a pulsesyncv1.Alert
+	if err := proto.Unmarshal(b, &a); err != nil {
+		t.Fatalf("alert isn't a pulsesync.v1.Alert: %v", err)
+	}
+	return data, &a
+}
+
+var alice = recipients.Recipient{Token: "tok", Platform: "ANDROID", UserID: "uid-alice"}
+
+// TestPushFormat checks the push is what the app expects (pulsesync-mobile's
+// README, "Alert pushes"; #52), and carries no patient data.
+func TestPushFormat(t *testing.T) {
+	in := testAlert("alert-1", pulsesyncv1.Severity_SEVERITY_CRITICAL)
+	body := msgFor(t, in).body(alice)
+	m := body["message"].(map[string]any)
+	if _, ok := m["notification"]; ok {
+		t.Error("the push has a notification block; the app shows alerts itself")
+	}
+	if m["token"] != "tok" {
+		t.Errorf("token %v", m["token"])
+	}
+	data, a := decodePush(t, body)
+	if len(data) != 3 || data["type"] != "alert" || data["user_id"] != "uid-alice" {
+		t.Errorf("data = %v, want exactly type, user_id and alert", data)
+	}
+	if a.GetAlertId() != "alert-1" || a.GetSeverity() != pulsesyncv1.Severity_SEVERITY_CRITICAL || a.GetMetric() != pulsesyncv1.Metric_METRIC_SPO2 {
+		t.Errorf("alert = %v, want its ID, severity and metric", a)
+	}
+	if !proto.Equal(a.GetHops(), in.GetHops()) {
+		t.Errorf("hops = %v, want %v", a.GetHops(), in.GetHops())
+	}
+	if a.GetPatientId() != "" || a.GetValue() != 0 || a.GetThreshold() != 0 || a.GetWindow() != nil {
+		t.Errorf("the push carries patient data: %v", a)
 	}
 }
 
-func TestMessagePriority(t *testing.T) {
-	for severity, want := range map[pulsesyncv1.Severity][3]string{
-		pulsesyncv1.Severity_SEVERITY_CRITICAL: {"HIGH", "10", "high"},
-		pulsesyncv1.Severity_SEVERITY_WARNING:  {"NORMAL", "5", "normal"},
+func TestPushPriority(t *testing.T) {
+	for severity, want := range map[pulsesyncv1.Severity][2]string{
+		pulsesyncv1.Severity_SEVERITY_CRITICAL: {"HIGH", "high"},
+		pulsesyncv1.Severity_SEVERITY_WARNING:  {"NORMAL", "normal"},
 	} {
-		m := newMessage(testAlert("a", severity)).body("tok")["message"].(map[string]any)
+		m := msgFor(t, testAlert("a", severity)).body(alice)["message"].(map[string]any)
 		android := m["android"].(map[string]any)
-		apns := m["apns"].(map[string]any)["headers"].(map[string]string)
 		web := m["webpush"].(map[string]any)["headers"].(map[string]string)
-		if got := [3]string{android["priority"].(string), apns["apns-priority"], web["Urgency"]}; got != want {
+		if got := [2]string{android["priority"].(string), web["Urgency"]}; got != want {
 			t.Errorf("%v: priorities %v, want %v", severity, got, want)
 		}
-		if ch := android["notification"].(map[string]any)["channel_id"]; ch != AndroidChannel {
-			t.Errorf("%v: channel %v, want %s", severity, ch, AndroidChannel)
-		}
-		if m["token"] != "tok" {
-			t.Errorf("%v: token %v", severity, m["token"])
+		apns := m["apns"].(map[string]any)
+		if h := apns["headers"].(map[string]string); h["apns-push-type"] != "background" || h["apns-priority"] != "5" {
+			t.Errorf("%v: APNs headers %v, want a background push at priority 5", severity, h)
 		}
 	}
 }
@@ -154,34 +181,34 @@ func TestFCMClientSend(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := &fcmClient{http: srv.Client(), endpoint: srv.URL, project: "proj-1"}
-	msg := newMessage(testAlert("alert-1", pulsesyncv1.Severity_SEVERITY_CRITICAL))
-	if err := c.send(t.Context(), "tok-1", msg); err != nil {
+	msg := msgFor(t, testAlert("alert-1", pulsesyncv1.Severity_SEVERITY_CRITICAL))
+	if err := c.send(t.Context(), recipients.Recipient{Token: "tok-1", UserID: "u"}, msg); err != nil {
 		t.Fatal(err)
 	}
 	if got.path != "/v1/projects/proj-1/messages:send" || got.contentType != "application/json" {
 		t.Errorf("request to %s (%s)", got.path, got.contentType)
 	}
-	if m, _ := got.body["message"].(map[string]any); m["token"] != "tok-1" || m["data"].(map[string]any)["alert_id"] != "alert-1" {
+	if m, _ := got.body["message"].(map[string]any); m["token"] != "tok-1" || m["data"].(map[string]any)["type"] != "alert" {
 		t.Errorf("body = %v", got.body)
 	}
 	reply = http.StatusNotFound
 	var se *sendError
-	if err := c.send(t.Context(), "tok-1", msg); !errors.As(err, &se) || !se.removeToken {
+	if err := c.send(t.Context(), recipients.Recipient{Token: "tok-1"}, msg); !errors.As(err, &se) || !se.removeToken {
 		t.Errorf("an UNREGISTERED reply = %v, want a sendError removing the token", err)
 	}
 	if strings.Contains(se.Error(), "tok-1") {
 		t.Errorf("the error names the token: %s", se)
 	}
 	srv.Close()
-	if se := asSendError(c.send(t.Context(), "tok-1", msg)); !se.retryable || se.code != "transport" {
+	if se := asSendError(c.send(t.Context(), recipients.Recipient{Token: "tok-1"}, msg)); !se.retryable || se.code != "transport" {
 		t.Errorf("an unreachable FCM = %+v, want retryable, code transport", se)
 	}
 }
 
 func TestDryRunSendsNothing(t *testing.T) {
 	var n int
-	d := dryRun{sent: func(string, message) { n++ }}
-	if err := d.send(context.Background(), "tok", message{}); err != nil || n != 1 || !isDryRun(d) {
+	d := dryRun{sent: func(recipients.Recipient, message) { n++ }}
+	if err := d.send(context.Background(), alice, message{}); err != nil || n != 1 || !isDryRun(d) {
 		t.Errorf("dry run: err %v, logged %d", err, n)
 	}
 }
@@ -200,14 +227,14 @@ func TestRefusedKeyIsServiceLevel(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := &fcmClient{http: srv.Client(), tokens: refusedSource{status: http.StatusBadRequest}, endpoint: srv.URL, project: "p"}
-	msg := newMessage(testAlert("a", pulsesyncv1.Severity_SEVERITY_CRITICAL))
-	se := asSendError(c.send(t.Context(), "tok", msg))
+	msg := msgFor(t, testAlert("a", pulsesyncv1.Severity_SEVERITY_CRITICAL))
+	se := asSendError(c.send(t.Context(), alice, msg))
 	if se.code != "token_refused" || !se.serviceLevel || !se.retryable || se.status != http.StatusBadRequest {
 		t.Errorf("a refused key = %+v, want token_refused, service-level, retryable", se)
 	}
 	// Google's own error is retried, but isn't the key's fault.
 	c.tokens = refusedSource{status: http.StatusServiceUnavailable}
-	if se := asSendError(c.send(t.Context(), "tok", msg)); se.code != "transport" || se.serviceLevel || !se.retryable {
+	if se := asSendError(c.send(t.Context(), alice, msg)); se.code != "transport" || se.serviceLevel || !se.retryable {
 		t.Errorf("a token endpoint 503 = %+v, want a retryable transport error", se)
 	}
 }
@@ -227,7 +254,7 @@ func TestStalledTokenFetchEndsAtTheDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	se := asSendError(c.send(ctx, "tok", newMessage(testAlert("a", pulsesyncv1.Severity_SEVERITY_CRITICAL))))
+	se := asSendError(c.send(ctx, alice, msgFor(t, testAlert("a", pulsesyncv1.Severity_SEVERITY_CRITICAL))))
 	if took := time.Since(start); took > time.Second || !se.retryable || se.code != "transport" {
 		t.Errorf("a stalled token fetch: %+v after %v, want a retryable transport error at the 100 ms deadline", se, took)
 	}

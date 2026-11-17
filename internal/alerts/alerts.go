@@ -230,9 +230,9 @@ func newSender(ctx context.Context, cfg Config, m *metrics, log *slog.Logger) (s
 	if len(strings.TrimSpace(string(key))) == 0 {
 		m.dryRun.Set(1)
 		log.Warn("no Firebase service account key (FCM_CREDENTIALS_FILE): dry run, pushes are logged, not sent")
-		return dryRun{sent: func(_ string, msg message) {
+		return dryRun{sent: func(_ recipients.Recipient, msg message) {
 			m.pushes.WithLabelValues("dry_run").Inc()
-			log.Info("push not sent (dry run)", slog.String("alert_id", msg.data["alert_id"]), slog.String("severity", msg.data["severity"]))
+			log.Info("push not sent (dry run)", slog.String("alert_id", msg.alertID), slog.String("severity", severityLabel(msg.severity)))
 		}}, nil
 	}
 	// The token source fetches access tokens with the client in this
@@ -359,7 +359,13 @@ func (d *dispatcher) dispatch(ctx context.Context, a *pulsesyncv1.Alert) bool {
 	}
 	now := d.now()
 	a.Hops.DispatchedAt = timestamppb.New(now)
-	msg := newMessage(a)
+	msg, err := newMessage(a)
+	if err != nil {
+		// Can't happen for a decoded Alert; skip rather than retry forever.
+		d.log.Error("alert not dispatched: can't encode its push", slog.String("alert_id", a.GetAlertId()), slog.Any("error", err))
+		d.m.invalid.Inc()
+		return true
+	}
 
 	stale, ok := d.pushAll(ctx, to, msg, time.Now().Add(d.pushDeadline))
 	if !ok {
@@ -446,7 +452,7 @@ func (d *dispatcher) push(ctx context.Context, r recipients.Recipient, msg messa
 		return false, true
 	}
 	for attempt := 1; ; attempt++ {
-		attrs := []any{slog.String("alert_id", msg.data["alert_id"]), slog.String("platform", r.Platform), slog.Int("attempt", attempt)}
+		attrs := []any{slog.String("alert_id", msg.alertID), slog.String("platform", r.Platform), slog.Int("attempt", attempt)}
 		// Also catches a push that waited for a slot past the deadline.
 		if time.Until(deadline) < minAttempt {
 			return giveUp(attrs)
@@ -456,7 +462,7 @@ func (d *dispatcher) push(ctx context.Context, r recipients.Recipient, msg messa
 			attemptEnd = deadline
 		}
 		sendCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), attemptEnd)
-		err := d.sender.send(sendCtx, r.Token, msg)
+		err := d.sender.send(sendCtx, r, msg)
 		cancel()
 		if err == nil {
 			d.fcmDown.Store(false)
