@@ -26,7 +26,7 @@ API_TEST_URL            ?= http://127.0.0.1:8000
 # Git ref that proto-breaking compares the schemas against.
 BREAKING_AGAINST ?= main
 
-.PHONY: all build $(SERVICES) test test-integration lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking up down seed-sim seed-staff docker clean
+.PHONY: all build $(SERVICES) test test-integration lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking up down seed-sim seed-staff alert-timeline docker clean
 
 all: build
 
@@ -132,6 +132,13 @@ seed-staff:
 	@test -n "$$STAFF_UID" && test -n "$$STAFF_EMAIL" || { echo "usage: make seed-staff STAFF_UID=<Firebase UID> STAFF_EMAIL=<email> [STAFF_ROLE=clinician|viewer]"; exit 2; }
 	$(COMPOSE) exec -T -e STAFF_UID -e STAFF_EMAIL -e STAFF_ROLE timescaledb \
 		sh -c 'psql -q -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v uid="$$STAFF_UID" -v email="$$STAFF_EMAIL" -v role="$$STAFF_ROLE"' < infra/seed-staff.sql
+
+## alert-timeline: print one alert's hops, sent_at to each phone's received_at: make alert-timeline [ALERT_ID=<id>] (default: the latest dispatched)
+# As in seed-staff, the ID reaches psql through the environment.
+alert-timeline: export ALERT_ID := $(ALERT_ID)
+alert-timeline:
+	@$(COMPOSE) exec -T -e ALERT_ID timescaledb \
+		sh -c 'psql -q -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v id="$$ALERT_ID"' < infra/alert-timeline.sql
 
 ## down: stop local infrastructure (data volumes are kept; see infra/README.md to wipe them).
 ## Uses the project name only, so it works even if infra/.env is missing.

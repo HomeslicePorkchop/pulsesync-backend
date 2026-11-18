@@ -1,7 +1,7 @@
 {
   "uid": "pulsesync-stack",
   "title": "PulseSync stack overview",
-  "description": "Health of the local infrastructure. Per-hop latency panels arrive with #11.",
+  "description": "Health of the local infrastructure. Per-hop alert latency is on the PulseSync alert latency dashboard.",
   "tags": ["pulsesync"],
   "timezone": "browser",
   "schemaVersion": 41,

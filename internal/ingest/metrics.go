@@ -14,6 +14,8 @@ type metrics struct {
 	rejected        *prometheus.CounterVec
 	accepted        prometheus.Counter
 	produceDuration *prometheus.HistogramVec
+	transitDelay    prometheus.Histogram
+	transitNegative prometheus.Counter
 	registryDevices prometheus.Gauge
 	registryErrors  prometheus.Counter
 }
@@ -38,6 +40,15 @@ func newMetrics() *metrics {
 			Help:    "Time to produce a frame to Kafka until acknowledged, by result: ok, error (503) or abandoned (the client left first).",
 			Buckets: []float64{.001, .002, .005, .01, .02, .05, .1, .2, .5, 1, 2, 5},
 		}, []string{"result"}),
+		transitDelay: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "ingest_transit_delay_seconds",
+			Help:    "Time from the device sending a frame (sent_at, the device's clock) to ingest accepting it (ingested_at), for frames Kafka acknowledged.",
+			Buckets: []float64{.001, .002, .005, .01, .02, .05, .1, .2, .5, 1, 2, 5, 10, 30},
+		}),
+		transitNegative: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "ingest_transit_negative_total",
+			Help: "Acknowledged frames sent after ingest accepted them, by the clocks: the device's is ahead of ingest's. Left out of ingest_transit_delay_seconds.",
+		}),
 		registryDevices: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "ingest_registry_devices",
 			Help: "Devices with an assigned patient in the cached device registry.",
@@ -47,7 +58,8 @@ func newMetrics() *metrics {
 			Help: "Failed reloads of the device registry; the previous copy stays in use.",
 		}),
 	}
-	m.reg.MustRegister(m.requests, m.rejected, m.accepted, m.produceDuration, m.registryDevices, m.registryErrors,
+	m.reg.MustRegister(m.requests, m.rejected, m.accepted, m.produceDuration, m.transitDelay, m.transitNegative,
+		m.registryDevices, m.registryErrors,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }

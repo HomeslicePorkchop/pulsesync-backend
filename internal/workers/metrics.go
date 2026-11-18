@@ -94,7 +94,7 @@ func newMetrics() *metrics {
 		}),
 		detectDelay: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "workers_detect_delay_seconds",
-			Help:    "Time from ingest accepting the triggering frame (ingested_at) to the alert being detected (detected_at).",
+			Help:    "Time from a worker polling the triggering frame (consumed_at) to the alert being detected (detected_at): evaluating its batch, claiming the condition and publishing.",
 			Buckets: []float64{.001, .002, .005, .01, .02, .05, .1, .2, .5, 1, 2, 5, 10, 30},
 		}),
 		rules: prometheus.NewGauge(prometheus.GaugeOpts{

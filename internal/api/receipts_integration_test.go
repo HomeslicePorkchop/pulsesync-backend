@@ -149,3 +149,46 @@ func TestIntegrationAlertReceiptsAreCapped(t *testing.T) {
 		t.Errorf("a batch up to the cap = %d, want 204", code)
 	}
 }
+
+// TestIntegrationReceiptsJoinHops checks a stored receipt comes back with its
+// alert's sent_at and dispatched_at from alert_hops (#11), for the latency
+// metrics; one with no hops row has none; and a repeat isn't returned, so
+// it isn't measured twice.
+func TestIntegrationReceiptsJoinHops(t *testing.T) {
+	s := integrationStack(t)
+	uid := s.testStaff(t)
+	timed, untimed := fmt.Sprintf("%032x", rand.Uint64()), fmt.Sprintf("%032x", rand.Uint64()) //nolint:gosec // not security-sensitive
+	received := time.Now().UTC().Truncate(time.Microsecond)
+	sent, dispatched := received.Add(-3*time.Second), received.Add(-time.Second)
+	if _, err := s.db.Exec(t.Context(), `INSERT INTO alert_hops (alert_id, sent_at, dispatched_at) VALUES ($1, $2, $3)`, timed, sent, dispatched); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = s.db.Exec(ctx, `DELETE FROM alert_receipts WHERE user_id = $1`, uid)
+		_, _ = s.db.Exec(ctx, `DELETE FROM alert_hops WHERE alert_id = $1`, timed)
+	})
+	st := newStore(s.db)
+	batch := []Receipt{{AlertID: timed, ReceivedAt: received, Delivery: "foreground"}, {AlertID: untimed, ReceivedAt: received, Delivery: "background"}}
+	stored, err := st.storeReceipts(t.Context(), uid, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]storedReceipt{}
+	for _, r := range stored {
+		got[r.AlertID] = r
+	}
+	if len(got) != 2 {
+		t.Fatalf("stored %+v, want both receipts", stored)
+	}
+	if r := got[timed]; r.SentAt == nil || !r.SentAt.Equal(sent) || r.DispatchedAt == nil || !r.DispatchedAt.Equal(dispatched) || !r.ReceivedAt.Equal(received) {
+		t.Errorf("the timed receipt = %+v, want sent_at %v and dispatched_at %v", r, sent, dispatched)
+	}
+	if r := got[untimed]; r.SentAt != nil || r.DispatchedAt != nil {
+		t.Errorf("a receipt with no hops row = %+v, want no hops", r)
+	}
+	again, err := st.storeReceipts(t.Context(), uid, batch)
+	if err != nil || len(again) != 0 {
+		t.Errorf("a repeat returned %+v, %v; want nothing new", again, err)
+	}
+}

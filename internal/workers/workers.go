@@ -350,7 +350,7 @@ func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryF
 	}
 	for _, a := range alerts {
 		c.m.alerts.WithLabelValues(metricLabel(a.GetMetric()), severityLabel(a.GetSeverity())).Inc()
-		c.m.detectDelay.Observe(a.GetHops().GetDetectedAt().AsTime().Sub(a.GetHops().GetIngestedAt().AsTime()).Seconds())
+		c.m.detectDelay.Observe(a.GetHops().GetDetectedAt().AsTime().Sub(a.GetHops().GetConsumedAt().AsTime()).Seconds())
 		c.log.Info("alert published", slog.Any("alert", a))
 	}
 	return true

@@ -20,7 +20,7 @@ All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash wi
 | TimescaleDB (PostgreSQL 18) | `timescale/timescaledb` | 5432 | User/password/database from `infra/.env`. |
 | Kong (DB-less) | `kong` | 8000 proxy | Routes `POST /v1/telemetry` to ingest, with fleet API keys and rate limiting, and relays the dashboard's API and live feed to `api` (see [Kong](#kong) below). The admin API isn't published (it has no auth and accepts cross-origin requests); inspect it from inside the container (see below). |
 | Prometheus | `prom/prometheus` | 9090 | Scrape config in `prometheus/prometheus.yml`; 7-day retention. |
-| Grafana | `grafana/grafana` | 3000 | Log in as `admin` / `GRAFANA_ADMIN_PASSWORD`. The "PulseSync stack overview" dashboard is provisioned from `grafana/dashboards/`. |
+| Grafana | `grafana/grafana` | 3000 | Log in as `admin` / `GRAFANA_ADMIN_PASSWORD`. The "PulseSync stack overview" and "PulseSync alert latency" dashboards are provisioned from `grafana/dashboards/`. |
 | Kafka UI (Redpanda Console) | `redpandadata/console` | 8080 | Browse topics and messages. No authentication: only use it with synthetic data (#17). |
 | Ingest | built from `cmd/ingest` | 9101 metrics | `POST /v1/telemetry` on 8081, reachable only through Kong. `/metrics` and `/healthz` on 9101; Prometheus scrapes it as job `ingest`. |
 | Persist | built from `cmd/persist` | 9102 metrics | Stores every frame from `telemetry` in TimescaleDB (consumer group `persist`). `/metrics` and `/healthz` on 9102; Prometheus scrapes it as job `persist`. |
@@ -127,7 +127,7 @@ After writing a batch to the windows, the workers evaluate every frame against i
   - **One case still loses an alert.** If the breach is transient (a single critical reading, with no later breach to take the condition over), its worker crashes after claiming the condition but before Kafka acknowledges the alert, and the batch is redelivered more than `WORKERS_ALERT_MAX_AGE` (30 s) later, the trigger is too old to alert and the condition expires unpublished. A crashed worker's partitions normally move within the 10 s session timeout, well inside that.
 - **No alerts from a backlog.** A frame that arrived more than `WORKERS_ALERT_MAX_AGE` (30 s) before a worker evaluates it (after an outage, or while a batch's steps were retrying) still updates the windows but raises no alert (`workers_frames_late_total`).
 - **Alerts carry** the reading (or the window's average), the threshold crossed, the severity, the window for windowed rules, and the frame's `sent_at`, `ingested_at`, `consumed_at` and `detected_at`.
-- **Metrics:** `workers_alerts_total{metric,severity}`, `workers_detect_delay_seconds` (from `ingested_at` to `detected_at`), `workers_alert_produce_errors_total`, `workers_rules` (the global defaults plus the merged rules of each patient whose rules differ, so it grows with the patients on wards with rules of their own) and `workers_thresholds_refresh_errors_total`.
+- **Metrics:** `workers_alerts_total{metric,severity}`, `workers_detect_delay_seconds` (from `consumed_at` to `detected_at`), `workers_alert_produce_errors_total`, `workers_rules` (the global defaults plus the merged rules of each patient whose rules differ, so it grows with the patients on wards with rules of their own) and `workers_thresholds_refresh_errors_total`.
 
 To watch the alerts topic:
 
@@ -164,11 +164,11 @@ The `api` service, reached through Kong at `http://localhost:8000`, serves the R
   - The first `received_at` per user and alert is kept in `alert_receipts`, and repeats are ignored: the app's background handler and the app itself can both report one.
   - A receipt whose ID can't be an alert ID (32 hex characters) is ignored, and the batch still gets 204. The app drops a batch answered 400 or 422 for good, so 400 is only for a malformed body.
   - `received_at` is the phone's clock, so keep the phone's automatic time on for experiment runs. `delivery` says whether the push reached the running app or FCM's background handler; analyse the two separately.
-  - To read one alert's receipts: `SELECT user_id, received_at, delivery FROM alert_receipts WHERE alert_id = '<id>'`.
+  - To read one alert's receipts with the rest of its timeline: `make alert-timeline ALERT_ID=<id>` (see [Alert latency](#alert-latency)).
   - Each user can add at most 2,000 receipts an hour; over that the batch gets 429 with `Retry-After`, and the app tries again later. A `received_at` more than 7 days before, or 5 minutes after, the server's clock is ignored.
   - Receipts are personal data about staff (when each person's phone got each alert) and aren't deleted yet, even when someone leaves staff. Clear them after an experiment; a retention rule is tracked on #22.
 - **Live feed.** `GET /v1/live` upgrades to a WebSocket that sends a subscriber's patients' telemetry, alerts (once per `alert_id`) and device status as protojson `pulsesync.v1.LiveEvent`s. The client authenticates with its first message, not a header or the URL: browsers can't set headers on a WebSocket, and Kong logs URLs. Browsers may connect only from `API_LIVE_ORIGINS` (the dashboard's dev server, `localhost:5173`, by default). Each API instance reads the topics itself, without a consumer group, from the newest record.
-- **Metrics:** `api_requests_total{route,code}`, `api_request_duration_seconds` (not for `/v1/live`, whose requests last as long as the connection), `api_auth_failures_total{reason}`, `api_threshold_edits_total`, `api_registry_changes_total{action}`, `api_alert_receipts_total{result}` (`stored`, `repeat`, `ignored`), `api_live_connections`, `api_live_events_sent_total{type}`, `api_live_delay_seconds` (from `ingested_at` to a live event being queued) and `api_live_closed_total{reason}`.
+- **Metrics:** `api_requests_total{route,code}`, `api_request_duration_seconds` (not for `/v1/live`, whose requests last as long as the connection), `api_auth_failures_total{reason}`, `api_threshold_edits_total`, `api_registry_changes_total{action}`, `api_alert_receipts_total{result}` (`stored`, `repeat`, `ignored`, `capped`), `api_alert_receive_delay_seconds{delivery}` and `api_alert_end_to_end_seconds{delivery}` (see [Alert latency](#alert-latency)), `api_alert_hop_negative_total{hop}`, `api_live_connections`, `api_live_events_sent_total{type}`, `api_live_delay_seconds` (from `ingested_at` to a live event being queued) and `api_live_closed_total{reason}`.
 
 ## Alert delivery
 
@@ -181,13 +181,59 @@ The `alerts` service (#10) consumes the `alerts` topic and pushes each alert thr
 
   There's no patient ID, value or threshold, because pushes pass through Google's servers (#42), so the app shows a generic alert ("Critical SpO₂ alert"). It will be able to fetch the details once the API serves alerts (#39). Google does see which vital alerted, and when each device got it. Every alert goes at Android priority `HIGH` and web push `Urgency: high`, warnings too, since a normal-priority data message can wait out Doze.
   - **iOS is best-effort.** A data-only push on iOS is a background push (APNs priority 5, as Apple requires). iOS throttles those and never delivers them to an app the user has force-quit. Reliable iOS alerts would need a visible push that the app's notification service extension rewrites. The app has no iOS build yet.
+- **Hops.** Before pushing, the service records the alert's hop timestamps, `sent_at` to `dispatched_at`, in `alert_hops`, so its timeline can be read back with the phones' receipts (see [Alert latency](#alert-latency)). This is tried once and never holds up the pushes: if it fails, the alert is pushed anyway and counted in `alerts_hops_unrecorded_total`, and its receipts give no latency.
 - **Once per alert.** After an alert's pushes, `alert-dispatched:{<alert_id>}` is set in Redis for `ALERTS_DEDUPE_FOR` (24 h), so an alert the workers republish, or Kafka delivers again, isn't pushed twice. Offsets are committed only after a batch's alerts are dispatched. If the service stops between pushing and marking, the alert is pushed again, which beats not at all.
-- **Failures.** Overload and server errors (429, 5xx) are retried with backoff, honouring `Retry-After`. A token FCM reports as `UNREGISTERED`, `SENDER_ID_MISMATCH` or invalid (`INVALID_ARGUMENT` naming the token) is deleted. `THIRD_PARTY_AUTH_ERROR` (the project's APNs or web push credentials are missing) fails that push, counted as `platform_auth`, and keeps the token. Each alert's pushes stop after 30 s, counted as `timed_out`, so one failing recipient or an FCM outage can't hold up the alerts behind it; a condition that lasts alerts again every `WORKERS_ALERT_RENOTIFY` (5 min). Redis and database steps are retried until they succeed. A batch stops starting new alerts after 15 s and leaves the rest for the next poll, so it finishes inside the consumer group's 90 s rebalance timeout.
+- **Failures.** Overload and server errors (429, 5xx) are retried with backoff, honouring `Retry-After`. A token FCM reports as `UNREGISTERED`, `SENDER_ID_MISMATCH` or invalid (`INVALID_ARGUMENT` naming the token) is deleted. `THIRD_PARTY_AUTH_ERROR` (the project's APNs or web push credentials are missing) fails that push, counted as `platform_auth`, and keeps the token. Each alert's pushes stop after 30 s, counted as `timed_out`, so one failing recipient or an FCM outage can't hold up the alerts behind it; a condition that lasts alerts again every `WORKERS_ALERT_RENOTIFY` (5 min). Redis and database steps, except recording the hops, are retried until they succeed. A batch stops starting new alerts after 15 s and leaves the rest for the next poll, so it finishes inside the consumer group's 90 s rebalance timeout.
 - **When FCM refuses the service itself** (401, 403 or 404 that isn't about a token: a revoked key, a missing role, a wrong endpoint), pushes are retried until the deadline, counted as `service_error`, and `/healthz` fails until a push succeeds, so the container shows as unhealthy.
 - **The key.** Set `FCM_CREDENTIALS_FILE` in `infra/.env` to the absolute path of a Firebase service account's JSON key, outside the repo, and `make up`. See `infra/.env.example` for the role to give the account and how to make the key readable by the container (uid 65532) without opening it to everyone. The key must belong to `FIREBASE_PROJECT_ID`, or the service won't start. Without a key the service runs **dry**: it consumes, deduplicates and logs what it would send, `alerts_dry_run` is 1, and nothing reaches a phone. Alerts consumed in dry run are committed, so they aren't sent later when a key is added.
 - **Settings:** `ALERTS_GROUP` (`alerts`), `ALERTS_BATCH_SIZE` (100), `ALERTS_DEDUPE_FOR` (`24h`), `FCM_ENDPOINT` (FCM's; https only, or http to a loopback address for tests), plus `KAFKA_BROKERS`, `REDIS_*`, `DATABASE_URL` and `FIREBASE_PROJECT_ID`.
-- **Metrics:** `alerts_dispatched_total{severity}`, `alerts_pushes_total{result}` (`sent`, `dry_run`, `token_invalid`, `failed`, `platform_auth`, `timed_out`, `service_error`), `alerts_batches_cut_total` (batches cut at their 15 s budget, the rest fetched again), `alerts_fcm_errors_total{code}`, `alerts_tokens_removed_total`, `alerts_duplicates_total`, `alerts_no_recipients_total`, `alerts_invalid_total`, `alerts_dispatch_delay_seconds` (`detected_at` to `dispatched_at`), `alerts_consumer_lag`, `alerts_dry_run` and `alerts_step_errors_total{step}`.
+- **Metrics:** `alerts_dispatched_total{severity}`, `alerts_pushes_total{result}` (`sent`, `dry_run`, `token_invalid`, `failed`, `platform_auth`, `timed_out`, `service_error`), `alerts_batches_cut_total` (batches cut at their 15 s budget, the rest fetched again), `alerts_fcm_errors_total{code}`, `alerts_tokens_removed_total`, `alerts_duplicates_total`, `alerts_no_recipients_total`, `alerts_invalid_total`, `alerts_dispatch_delay_seconds` (`detected_at` to `dispatched_at`), `alerts_consumer_lag`, `alerts_dry_run` and `alerts_step_errors_total{step}` (`dedupe check`, `recipients lookup`, `token removal`, `mark dispatched`), and `alerts_hops_unrecorded_total`.
 - **Not yet:** the app can't fetch an alert's details by `alert_id` until the API serves alerts (#39).
+
+## Alert latency
+
+Experiment 1 asks where the time goes between the simulator sending a critical frame and the alert reaching a phone (#11). Each alert carries a timestamp per hop (`pulsesync.v1.HopTimestamps`), each hop has a Prometheus histogram, and one alert's timeline can be read back from the database.
+
+| # | Hop | From → to | Set by | Histogram | Clocks |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Network and Kong | `sent_at` → `ingested_at` | simulator, ingest | `ingest_transit_delay_seconds` (per frame) | simulator's → server's |
+| 2 | Kafka | `ingested_at` → `consumed_at` | ingest, workers | `workers_consume_delay_seconds` (per frame) | server's |
+| 3 | Rules | `consumed_at` → `detected_at` | workers | `workers_detect_delay_seconds` (per alert) | server's |
+| 4 | Alerts topic and dispatch | `detected_at` → `dispatched_at` | workers, alert service | `alerts_dispatch_delay_seconds` (per alert) | server's |
+| 5 | FCM and the phone | `dispatched_at` → `received_at` | alert service, app | `api_alert_receive_delay_seconds{delivery}` (per receipt) | server's → phone's |
+| | End to end | `sent_at` → `received_at` | | `api_alert_end_to_end_seconds{delivery}` (per receipt) | simulator's → phone's |
+
+- **Dashboard.** "PulseSync alert latency" in Grafana shows p50, p95 and p99 for each hop and end to end, hop 5 by `delivery`, and how many alerts and receipts the range holds. Its rate window (5 m by default) is a dashboard variable: widen it for sparse alerts.
+- **One alert's timeline.** `make alert-timeline ALERT_ID=<alert_id>` (without `ALERT_ID`, the latest dispatched alert) prints each hop's time, the time since the previous hop and since `sent_at`, and a `received_at` row for each phone that reported the alert:
+
+  ```text
+        hop      | user_id | delivery |              at               | since_previous_ms | since_sent_ms
+  ---------------+---------+----------+-------------------------------+-------------------+---------------
+   sent_at       |         |          | 2026-11-18 01:22:41.32592+00  |                   |           0.0
+   ingested_at   |         |          | 2026-11-18 01:22:41.327314+00 |               1.4 |           1.4
+   consumed_at   |         |          | 2026-11-18 01:22:41.33489+00  |               7.6 |           9.0
+   detected_at   |         |          | 2026-11-18 01:22:41.335356+00 |               0.5 |           9.4
+   dispatched_at |         |          | 2026-11-18 01:22:41.36304+00  |              27.7 |          37.1
+   received_at   | <uid>   | background | …                           |                 … |             …
+  ```
+
+  The backend's hops are in `alert_hops`, written by the alert service before it pushes, and `received_at` in `alert_receipts` (see the API's alert receipts). `alert_hops` holds timestamps only, no patient or reading. The script exits non-zero if the alert isn't there.
+- **Populations differ.** Hops 1 and 2 count every frame, hops 3 and 4 every alert, and hop 5 and end to end every receipt, so a hop's quantiles aren't those of the alerts alone. For Experiment 1's numbers per alert, use the timelines.
+- **Backlogs show up.** An alert the alert service picks up late (it was stopped, or started on an old topic) has a long hop 4, which lands in the histogram's top bucket. Clear or skip those before a run.
+- **Hop 5 starts before the hops are stored.** `dispatched_at` is taken just before the alert service writes `alert_hops`, so hop 5 includes that write: a few milliseconds, and at most its 5 s timeout while the database struggles.
+- **Dispatched again.** An alert the alert service dispatches a second time (it stopped before marking the first, or its 24 h dedupe mark expired) keeps the first `dispatched_at` once that attempt pushed, so each phone's receipt is measured from the push that reached it first. It takes the new one only if the earlier attempt stopped before pushing. If the service is killed in the middle of its pushes, before noting them in `alert_hops`, the next attempt takes over the row, and a phone that got the first push then shows a short or negative hop 5.
+- **Receipts come from the app.** Any staff member can report a receipt for an alert ID they know, with any `received_at` in the accepted window, and the first per user and alert counts. For Experiment 1's figures, use the timelines of the test accounts' phones, not the histograms alone.
+- **Negative hops.** Hops 1 and 5, and end to end, compare two machines' clocks. When one comes out negative it's clock skew, not latency: it's left out of the histogram and counted in `ingest_transit_negative_total` or `api_alert_hop_negative_total{hop}` (`receive`, `end_to_end`), shown on the dashboard. Any count there almost always means a clock is off (the rare exception is the kill in the middle of pushes above).
+
+### Clock synchronisation
+
+Hops 2 to 4 are measured on one clock when the stack runs on one host: every container reads the host kernel's clock. Hops 1 and 5, and end to end, cross machines, so each includes the offset between two clocks. An offset of 20 ms is an error of 20 ms in those hops, and a large one shows up as negative hops. Before each Experiment 1 run:
+
+1. **The simulator's host and the servers** keep time with NTP. On Linux, `timedatectl status` should say `System clock synchronized: yes`, and `chronyc tracking` (if chrony is the client) shows the current offset, which should be a few milliseconds at most. In a cloud deployment (#15), each VM must sync too: Compute Engine's images sync with `metadata.google.internal` by default.
+2. **WSL 2 and Docker Desktop** can fall behind after the PC sleeps or hibernates. Compare `date -u +%T.%N` in WSL with `docker run --rm busybox date -u` and with an NTP reference. If they've drifted, run `sudo hwclock -s` in WSL, or `wsl --shutdown` and start Docker Desktop again. With the simulator on the same PC, hop 1's p50 of a millisecond or two (as above) also bounds the offset between the simulator and the stack.
+3. **The test phone** uses automatic network time (Settings → System → Date & time → Set time automatically). Android doesn't report its offset, which is often tens of milliseconds and can be more. Before and after a run, measure it with an NTP client app against the same servers as the hosts, and record it with the results, so hop 5 and end to end can be corrected or given an error bar.
+
+Record each offset with the run's results.
 
 ## Simulated devices
 

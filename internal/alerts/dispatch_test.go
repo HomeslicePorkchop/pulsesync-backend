@@ -59,6 +59,35 @@ func (f *fakeRecipients) Remove(_ context.Context, tokens ...string) (int64, err
 	return int64(len(tokens)), nil
 }
 
+type fakeHops struct {
+	mu       sync.Mutex
+	recorded []*pulsesyncv1.Alert
+	pushed   []string
+	calls    int   // record calls
+	err      error // what every call returns, if set
+}
+
+func (f *fakeHops) record(_ context.Context, a *pulsesyncv1.Alert) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.err != nil {
+		return f.err
+	}
+	f.recorded = append(f.recorded, a)
+	return nil
+}
+
+func (f *fakeHops) markPushed(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
+	}
+	f.pushed = append(f.pushed, id)
+	return nil
+}
+
 // fakeSender answers each token with its scripted errors in turn, then nil.
 type fakeSender struct {
 	mu     sync.Mutex
@@ -85,7 +114,7 @@ func newTestDispatcher(to []recipients.Recipient, script map[string][]error) (*d
 		s.script = map[string][]error{}
 	}
 	d := &dispatcher{
-		dedupe: dd, recipients: rs, sender: s, fcmDown: &atomic.Bool{}, pushDeadline: pushDeadline,
+		dedupe: dd, recipients: rs, hops: &fakeHops{}, sender: s, fcmDown: &atomic.Bool{}, pushDeadline: pushDeadline,
 		now: func() time.Time { return t0.Add(time.Second) }, m: newMetrics(), log: slog.New(slog.DiscardHandler),
 	}
 	return d, dd, rs, s
@@ -142,6 +171,69 @@ func TestDispatchRetriesAndRemovesTokens(t *testing.T) {
 	if !dd.done["alert-2"] {
 		t.Error("the alert wasn't marked dispatched after a refused push")
 	}
+}
+
+// TestDispatchRecordsHopsBeforePushing checks each alert's hops are stored
+// (#11) before any push, so a phone's receipt never arrives before its
+// alert's row.
+func TestDispatchRecordsHopsBeforePushing(t *testing.T) {
+	to := []recipients.Recipient{{Token: "a"}}
+	d, _, _, s := newTestDispatcher(to, nil)
+	hops := &fakeHops{}
+	ordered := &orderedHops{fakeHops: hops, pushed: func() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.sent["a"]) }}
+	d.hops = ordered
+	if !d.dispatch(t.Context(), testAlert("alert-hops", pulsesyncv1.Severity_SEVERITY_CRITICAL)) {
+		t.Fatal("dispatch returned false")
+	}
+	if len(hops.recorded) != 1 {
+		t.Fatalf("hops recorded %d times, want once", len(hops.recorded))
+	}
+	if got := hops.recorded[0].GetHops().GetDispatchedAt().AsTime(); !got.Equal(t0.Add(time.Second)) {
+		t.Errorf("recorded dispatched_at = %v, want %v", got, t0.Add(time.Second))
+	}
+	if ordered.pushedFirst != 0 {
+		t.Errorf("%d pushes went out before the hops were recorded", ordered.pushedFirst)
+	}
+	if len(s.sent["a"]) != 1 {
+		t.Errorf("got %d pushes, want 1", len(s.sent["a"]))
+	}
+	if !slices.Equal(hops.pushed, []string{"alert-hops"}) {
+		t.Errorf("marked pushed %v, want the alert once its pushes went out", hops.pushed)
+	}
+}
+
+// TestDispatchPushesWhenHopsFail checks a failure to store the hops (the
+// table missing, the database refusing) is tried once and doesn't hold up
+// the alert: it's pushed and marked, and the failure counted.
+func TestDispatchPushesWhenHopsFail(t *testing.T) {
+	d, dd, _, s := newTestDispatcher([]recipients.Recipient{{Token: "a"}}, nil)
+	hops := &fakeHops{err: errors.New("relation \"alert_hops\" does not exist")}
+	d.hops = hops
+	if !d.dispatch(t.Context(), testAlert("alert-no-hops", pulsesyncv1.Severity_SEVERITY_CRITICAL)) {
+		t.Fatal("dispatch returned false")
+	}
+	if len(s.sent["a"]) != 1 || !dd.done["alert-no-hops"] {
+		t.Errorf("got %d pushes, marked %v; want the alert pushed once and marked", len(s.sent["a"]), dd.done["alert-no-hops"])
+	}
+	if hops.calls != 1 {
+		t.Errorf("the hops were tried %d times, want once", hops.calls)
+	}
+	if n := testutil.ToFloat64(d.m.hopsUnrecorded); n != 1 {
+		t.Errorf("alerts_hops_unrecorded_total = %v, want 1", n)
+	}
+}
+
+// orderedHops notes how many pushes had gone out when the hops were
+// recorded.
+type orderedHops struct {
+	*fakeHops
+	pushed      func() int
+	pushedFirst int
+}
+
+func (o *orderedHops) record(ctx context.Context, a *pulsesyncv1.Alert) error {
+	o.pushedFirst = o.pushed()
+	return o.fakeHops.record(ctx, a)
 }
 
 func TestDispatchStopsAtShutdownWithoutMarking(t *testing.T) {

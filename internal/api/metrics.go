@@ -15,7 +15,11 @@ type metrics struct {
 	thresholdEdits  *prometheus.CounterVec
 	registryChanges *prometheus.CounterVec
 	alertReceipts   *prometheus.CounterVec
-	cacheErrors     *prometheus.CounterVec
+	// The last hop and the whole alert, from the phone's receipts (#11).
+	alertReceiveDelay *prometheus.HistogramVec
+	alertEndToEnd     *prometheus.HistogramVec
+	alertHopNegative  *prometheus.CounterVec
+	cacheErrors       *prometheus.CounterVec
 
 	liveConnections prometheus.Gauge
 	liveEvents      *prometheus.CounterVec
@@ -24,6 +28,10 @@ type metrics struct {
 	liveDuplicates  prometheus.Counter
 	liveDelay       prometheus.Histogram
 }
+
+// alertLatencyBuckets cover a push from well under a second to a phone in
+// Doze or with the app's process starting, which can take minutes.
+var alertLatencyBuckets = []float64{.05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120, 300}
 
 func newMetrics() *metrics {
 	m := &metrics{
@@ -53,6 +61,20 @@ func newMetrics() *metrics {
 			Name: "api_alert_receipts_total",
 			Help: "Alert receipts reported by the mobile app, by result: stored, repeat (already stored for that user and alert, or repeated in the batch) ignored (not an alert ID, or received_at outside 7 days before to 5 minutes after the server's clock), or capped (refused with 429: the user's hourly cap).",
 		}, []string{"result"}),
+		alertReceiveDelay: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "api_alert_receive_delay_seconds",
+			Help:    "Time from the alert service dispatching an alert (dispatched_at) to a phone receiving it (received_at, the phone's clock), by delivery: foreground or background. Once per stored receipt.",
+			Buckets: alertLatencyBuckets,
+		}, []string{"delivery"}),
+		alertEndToEnd: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "api_alert_end_to_end_seconds",
+			Help:    "Time from the device sending the triggering frame (sent_at, the simulator's clock) to a phone receiving the alert (received_at, the phone's clock), by delivery. Once per stored receipt.",
+			Buckets: alertLatencyBuckets,
+		}, []string{"delivery"}),
+		alertHopNegative: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "api_alert_hop_negative_total",
+			Help: "Receipts whose received_at came before their alert's dispatched_at (hop receive) or sent_at (hop end_to_end): the clocks disagree. Left out of the latency histograms.",
+		}, []string{"hop"}),
 		cacheErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "api_cache_refresh_errors_total",
 			Help: "Failed reloads of the staff list or the device and ward directory; the previous copy is kept.",
@@ -83,8 +105,12 @@ func newMetrics() *metrics {
 			Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5},
 		}),
 	}
+	// Both hops from the start, so a dashboard shows 0 rather than no data.
+	m.alertHopNegative.WithLabelValues("receive")
+	m.alertHopNegative.WithLabelValues("end_to_end")
 	m.reg.MustRegister(
-		m.requests, m.requestDuration, m.authFailures, m.thresholdEdits, m.registryChanges, m.alertReceipts, m.cacheErrors,
+		m.requests, m.requestDuration, m.authFailures, m.thresholdEdits, m.registryChanges, m.alertReceipts,
+		m.alertReceiveDelay, m.alertEndToEnd, m.alertHopNegative, m.cacheErrors,
 		m.liveConnections, m.liveEvents, m.liveClosed, m.liveInvalid, m.liveDuplicates, m.liveDelay,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),

@@ -187,6 +187,7 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 		d: &dispatcher{
 			dedupe:       redisDedupe{rdb: rdb, prefix: dedupePrefix, ttl: cfg.DedupeFor},
 			recipients:   recipients.New(pool),
+			hops:         pgHops{pool: pool},
 			sender:       snd,
 			fcmDown:      &fcmDown,
 			pushDeadline: pushDeadline,
@@ -315,6 +316,7 @@ type recipientStore interface {
 type dispatcher struct {
 	dedupe     dedupeStore
 	recipients recipientStore
+	hops       hopStore
 	sender     sender
 	// fcmDown is set while pushes fail at the service level (see
 	// sendError.serviceLevel), and cleared by a push FCM accepts.
@@ -326,8 +328,8 @@ type dispatcher struct {
 	log          *slog.Logger
 }
 
-// dispatch pushes a to everyone following its patient, unless it was
-// dispatched already, then removes the tokens FCM rejected and marks a
+// dispatch records a's hops and pushes a to everyone following its patient,
+// unless it was dispatched already, then removes the tokens FCM rejected and marks a
 // dispatched. Each step is retried until it succeeds, and each push until
 // FCM accepts it, refuses it for good, or pushDeadline passes. It returns
 // false only if ctx is cancelled first, leaving a undispatched, to be
@@ -366,8 +368,11 @@ func (d *dispatcher) dispatch(ctx context.Context, a *pulsesyncv1.Alert) bool {
 		d.m.invalid.Inc()
 		return true
 	}
+	d.recordHops(ctx, a)
 
 	stale, ok := d.pushAll(ctx, to, msg, time.Now().Add(d.pushDeadline))
+	// Even if stopped part way: some pushes may have gone out.
+	d.markHopsPushed(ctx, a.GetAlertId())
 	if !ok {
 		return false
 	}
@@ -504,6 +509,31 @@ func (d *dispatcher) push(ctx context.Context, r recipients.Recipient, msg messa
 		case <-time.After(wait):
 		}
 		backoff = min(2*backoff, maxBackoff)
+	}
+}
+
+// recordHops stores a's hops before its pushes, so their receipts find
+// them. It's tried once, within stepTimeout, and a failure is counted and
+// logged but doesn't hold up the pushes: an alert matters more than its
+// latency figures, which that alert's receipts then go without.
+func (d *dispatcher) recordHops(ctx context.Context, a *pulsesyncv1.Alert) {
+	stepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stepTimeout)
+	defer cancel()
+	if err := d.hops.record(stepCtx, a); err != nil {
+		d.m.hopsUnrecorded.Inc()
+		d.log.Warn("alert's hops not recorded; pushing anyway", slog.String("alert_id", a.GetAlertId()), slog.Any("error", err))
+	}
+}
+
+// markHopsPushed notes in alert_hops that alertID's pushes have gone out,
+// so a later dispatch keeps this one's dispatched_at. Like recordHops it's
+// tried once; if it fails, a later dispatch may take over the row, and the
+// receipts of this one's phones would be measured from that.
+func (d *dispatcher) markHopsPushed(ctx context.Context, alertID string) {
+	stepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stepTimeout)
+	defer cancel()
+	if err := d.hops.markPushed(stepCtx, alertID); err != nil {
+		d.log.Warn("alert's hops not marked pushed", slog.String("alert_id", alertID), slog.Any("error", err))
 	}
 }
 
