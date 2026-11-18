@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -262,23 +263,46 @@ func unknownMessage(e *unknownFollowsError) string {
 func (h *handlers) wards(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := queryCtx(r)
 	defer cancel()
-	wards, err := h.store.wards(ctx)
+	wards, unassigned, err := h.store.wards(ctx)
 	if err != nil {
 		h.fail(w, r, err, "")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"wards": nonNil(wards)})
+	writeJSON(w, http.StatusOK, map[string]any{"wards": nonNil(wards), "unassigned": unassigned})
 }
 
 func (h *handlers) patients(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	unassigned, msg := patientsFilter(q)
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, "invalid_filter", msg)
+		return
+	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
-	patients, err := h.store.patients(ctx, r.URL.Query().Get("ward"))
+	patients, err := h.store.patients(ctx, q.Get("ward"), unassigned)
 	if err != nil {
 		h.fail(w, r, err, "")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"patients": nonNil(patients)})
+}
+
+// patientsFilter reads unassigned (true or false; by default false) from a
+// patients request, which can't be true alongside ward. It returns a message
+// for the client if they're invalid.
+func patientsFilter(q url.Values) (unassigned bool, msg string) {
+	switch q.Get("unassigned") {
+	case "", "false":
+		return false, ""
+	case "true":
+		if q.Has("ward") {
+			return false, "unassigned=true can't be combined with ward"
+		}
+		return true, ""
+	default:
+		return false, "unassigned must be true or false"
+	}
 }
 
 func (h *handlers) patient(w http.ResponseWriter, r *http.Request) {

@@ -209,6 +209,7 @@ func TestIntegrationREST(t *testing.T) {
 	if !found {
 		t.Errorf("GET /v1/wards doesn't list %s with 1 patient", ward)
 	}
+	assertPatientFilters(t, s, srv, patient, ward)
 	var devices struct{ Devices []Device }
 	if call(t, srv, "uid-v", "GET", "/v1/devices?patient="+patient, "", &devices); len(devices.Devices) != 1 || devices.Devices[0].ID != device {
 		t.Errorf("GET /v1/devices?patient= = %+v", devices)
@@ -228,6 +229,99 @@ func TestIntegrationREST(t *testing.T) {
 	}
 	if code := call(t, srv, "uid-nobody", "GET", "/v1/patients", "", nil); code != 403 {
 		t.Errorf("GET /v1/patients as a non-staff user = %d, want 403", code)
+	}
+}
+
+// assertPatientFilters checks GET /v1/patients lists everyone by default,
+// only the ward's patients with ward, and only those in no ward with
+// unassigned=true, which GET /v1/wards counts (#61).
+func assertPatientFilters(t *testing.T, s stack, srv *httptest.Server, patient, ward string) {
+	t.Helper()
+	n := rand.Uint32() //nolint:gosec // not security-sensitive
+	noWard := fmt.Sprintf("it-api-pat-%08x", n)
+	if _, err := s.db.Exec(t.Context(), `INSERT INTO patients (id, display_name, ward) VALUES ($1, 'Integration test', NULL)`, noWard); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = s.db.Exec(context.Background(), `DELETE FROM patients WHERE id = $1`, noWard) })
+
+	list := func(path string) []Patient {
+		t.Helper()
+		var patients struct{ Patients []Patient }
+		if code := call(t, srv, "uid-v", "GET", path, "", &patients); code != 200 {
+			t.Fatalf("GET %s = %d", path, code)
+		}
+		return patients.Patients
+	}
+	ids := func(path string) []string {
+		t.Helper()
+		var ids []string
+		for _, p := range list(path) {
+			ids = append(ids, p.ID)
+		}
+		return ids
+	}
+	unassignedCount := func() int {
+		t.Helper()
+		var wards struct{ Unassigned *int }
+		if code := call(t, srv, "uid-v", "GET", "/v1/wards", "", &wards); code != 200 || wards.Unassigned == nil {
+			t.Fatalf("GET /v1/wards = %d with unassigned %v", code, wards.Unassigned)
+		}
+		return *wards.Unassigned
+	}
+	setWard := func(ward *string) {
+		t.Helper()
+		if _, err := s.db.Exec(t.Context(), `UPDATE patients SET ward = $2 WHERE id = $1`, noWard, ward); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Other packages' integration tests add and remove patients meanwhile,
+	// so these check only this test's patients, not whole lists or counts.
+	for _, path := range []string{"/v1/patients", "/v1/patients?ward=", "/v1/patients?unassigned=false"} {
+		got := ids(path)
+		if !slices.Contains(got, patient) || !slices.Contains(got, noWard) {
+			t.Errorf("GET %s doesn't list both %s and %s", path, patient, noWard)
+		}
+	}
+	if got := ids("/v1/patients?ward=" + url.QueryEscape(ward)); !slices.Equal(got, []string{patient}) {
+		t.Errorf("GET /v1/patients?ward= = %v, want only %s", got, patient)
+	}
+	unassigned := list("/v1/patients?unassigned=true")
+	if !slices.ContainsFunc(unassigned, func(p Patient) bool { return p.ID == noWard }) ||
+		slices.ContainsFunc(unassigned, func(p Patient) bool { return p.ID == patient }) {
+		t.Errorf("GET /v1/patients?unassigned=true doesn't list %s, or lists %s", noWard, patient)
+	}
+	for _, p := range unassigned {
+		if p.Ward != nil {
+			t.Errorf("GET /v1/patients?unassigned=true lists %s, in ward %s", p.ID, *p.Ward)
+		}
+	}
+	// Giving the patient a ward counts one fewer, unless another test adds
+	// or removes a wardless patient in between, so it tries a few times.
+	counted := false
+	for range 5 {
+		before := unassignedCount()
+		setWard(&ward)
+		after := unassignedCount()
+		if counted = before-after == 1; counted {
+			break
+		}
+		setWard(nil)
+	}
+	if !counted {
+		t.Errorf("GET /v1/wards didn't count one fewer unassigned patient when one got a ward")
+	} else if got := ids("/v1/patients?unassigned=true"); slices.Contains(got, noWard) {
+		t.Errorf("GET /v1/patients?unassigned=true lists %s after it got a ward", noWard)
+	}
+
+	for _, path := range []string{
+		"/v1/patients?unassigned=true&ward=" + url.QueryEscape(ward),
+		"/v1/patients?unassigned=true&ward=",
+		"/v1/patients?unassigned=yes",
+	} {
+		if code := call(t, srv, "uid-v", "GET", path, "", nil); code != 400 {
+			t.Errorf("GET %s = %d, want 400", path, code)
+		}
 	}
 }
 
