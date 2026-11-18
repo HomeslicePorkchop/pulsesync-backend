@@ -12,12 +12,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
@@ -502,5 +504,53 @@ func TestIntegrationRedeliveredAlertHops(t *testing.T) {
 	third := deliver(3)
 	if got := stored(); !got.Equal(third) {
 		t.Errorf("dispatched_at = %v after an attempt that never pushed, want the new push's %v", got, third)
+	}
+}
+
+// TestIntegrationStaleTokensArePurged checks the alert service deletes tokens
+// not registered within recipients.StaleAfter, and counts them, while a
+// current token stays (#42).
+func TestIntegrationStaleTokensArePurged(t *testing.T) {
+	s := integrationStack(t)
+	n := rand.Uint32() //nolint:gosec // not security-sensitive
+	staff, fresh, stale := fmt.Sprintf("it-alerts-staff-%08x", n), fmt.Sprintf("it-alerts-tok-fresh-%08x", n), fmt.Sprintf("it-alerts-tok-stale-%08x", n)
+	s.exec(t, `INSERT INTO staff (uid, email, role) VALUES ($1, 'it@example.com', 'viewer')`, staff)
+	t.Cleanup(func() { _, _ = s.db.Exec(context.Background(), `DELETE FROM staff WHERE uid = $1`, staff) }) // its tokens go too
+	// An hour either side of the cutoff, so clock drift between here and the
+	// database doesn't matter.
+	now := time.Now()
+	s.exec(t, `INSERT INTO fcm_tokens (token, user_id, platform, last_seen_at) VALUES ($1, $3, 'ANDROID', $4), ($2, $3, 'ANDROID', $5)`,
+		fresh, stale, staff, now.Add(-recipients.StaleAfter+time.Hour), now.Add(-recipients.StaleAfter-time.Hour))
+
+	m := newMetrics()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		purgeStaleTokens(ctx, recipients.New(s.db), time.Hour, m, slog.New(slog.DiscardHandler))
+		close(done)
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+
+	tokens := func() []string {
+		rows, err := s.db.Query(t.Context(), `SELECT token FROM fcm_tokens WHERE user_id = $1 ORDER BY token`, staff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for testutil.ToFloat64(m.tokensPurged) < 1 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	// Other tests' stale tokens may be purged too, so at least this one.
+	if got := testutil.ToFloat64(m.tokensPurged); got < 1 {
+		t.Errorf("alerts_tokens_purged_total = %v, want at least 1", got)
+	}
+	if got := tokens(); !slices.Equal(got, []string{fresh}) {
+		t.Errorf("tokens left = %v, want only the current one %s", got, fresh)
 	}
 }
