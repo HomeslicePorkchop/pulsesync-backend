@@ -1,11 +1,13 @@
 package ingest
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -22,10 +24,12 @@ import (
 // The integration tests run against the stack from `make up`: requests go
 // through Kong to the ingest container, with Kafka and Postgres and the
 // simulated devices registered. Run them with `make test-integration`; they're
-// skipped otherwise.
+// skipped otherwise. Ingest's metrics are read through Prometheus, which
+// scrapes every instance: no metrics port is published, so ingest can be
+// scaled.
 type stack struct {
-	url, metricsURL string
-	brokers         []string
+	url, promURL string
+	brokers      []string
 	// env holds infra/.env, which has the fleet's API key. It's read from the
 	// file so the key never appears on a command line or in CI logs.
 	env map[string]string
@@ -43,13 +47,13 @@ func (s stack) setting(key string) string {
 func integrationStack(t *testing.T) stack {
 	t.Helper()
 	s := stack{
-		url:        os.Getenv("INGEST_TEST_URL"),
-		metricsURL: os.Getenv("INGEST_TEST_METRICS_URL"),
-		brokers:    strings.Split(os.Getenv("KAFKA_TEST_BROKERS"), ","),
+		url:     os.Getenv("INGEST_TEST_URL"),
+		promURL: os.Getenv("INGEST_TEST_PROMETHEUS_URL"),
+		brokers: strings.Split(os.Getenv("KAFKA_TEST_BROKERS"), ","),
 	}
 	envFile := os.Getenv("INGEST_TEST_ENV_FILE")
 	for name, v := range map[string]string{
-		"INGEST_TEST_URL": s.url, "INGEST_TEST_METRICS_URL": s.metricsURL,
+		"INGEST_TEST_URL": s.url, "INGEST_TEST_PROMETHEUS_URL": s.promURL,
 		"KAFKA_TEST_BROKERS": s.brokers[0], "INGEST_TEST_ENV_FILE": envFile,
 	} {
 		if v == "" {
@@ -62,18 +66,46 @@ func integrationStack(t *testing.T) stack {
 	}
 	deadline := time.Now().Add(60 * time.Second)
 	for {
-		resp, err := http.Get(s.metricsURL + "/healthz") //nolint:gosec,noctx // test URL from the environment
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return s
-			}
+		// Every instance Prometheus knows of answered its last scrape.
+		up, ok, err := s.query(`min(up{job="ingest"})`)
+		if err == nil && ok && up == 1 {
+			return s
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("ingest isn't healthy at %s: %v", s.metricsURL, err)
+			t.Fatalf("Prometheus at %s doesn't see ingest up (got %v, %v): %v", s.promURL, up, ok, err)
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+}
+
+// query runs an instant PromQL query that returns at most one series, and
+// returns its value; ok is false if it returned none.
+func (s stack) query(q string) (v float64, ok bool, err error) {
+	resp, err := http.Get(s.promURL + "/api/v1/query?query=" + url.QueryEscape(q)) //nolint:gosec,noctx // test URL from the environment
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var body struct {
+		Data struct {
+			Result []struct {
+				Value [2]any `json:"value"`
+			} `json:"result"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return 0, false, err
+	}
+	switch len(body.Data.Result) {
+	case 0:
+		return 0, false, nil
+	case 1:
+	default:
+		return 0, false, fmt.Errorf("%s returned %d series, want one", q, len(body.Data.Result))
+	}
+	str, _ := body.Data.Result[0].Value[1].(string)
+	v, err = strconv.ParseFloat(str, 64)
+	return v, err == nil, err
 }
 
 // readEnvFile parses KEY=value lines, ignoring comments and blank lines.
@@ -128,25 +160,38 @@ func (s stack) postTo(t *testing.T, path, key, contentType string, body []byte) 
 	return resp.StatusCode, strings.TrimSpace(reply.String()), resp.Header
 }
 
-// metric returns the value of one sample line from /metrics, or 0 if absent.
+// metric returns sample, a PromQL selector, summed over the ingest instances
+// Prometheus scrapes (0 if absent), as of a scrape of each that started after
+// the call: so it counts every request they answered before it. The instances
+// must stay the same for the length of a test: one Prometheus hasn't found yet
+// isn't counted, and one removed takes its counts with it.
 func (s stack) metric(t *testing.T, sample string) float64 {
 	t.Helper()
-	resp, err := http.Get(s.metricsURL + "/metrics") //nolint:gosec,noctx // test URL from the environment
-	if err != nil {
-		t.Fatal(err)
+	// Prometheus's clock, which its scrape times are on, not this machine's
+	// (Docker may run in a VM whose clock drifts).
+	since, ok, err := s.query("vector(time())")
+	if err != nil || !ok {
+		t.Fatalf("no time from Prometheus (error: %v)", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	sc := bufio.NewScanner(resp.Body)
-	for sc.Scan() {
-		if v, ok := strings.CutPrefix(sc.Text(), sample+" "); ok {
-			f, err := strconv.ParseFloat(v, 64)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		// The oldest of the instances' last scrapes.
+		scraped, ok, err := s.query(`min(timestamp(up{job="ingest"}))`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok && scraped > since {
+			v, _, err := s.query("sum(" + sample + ")")
 			if err != nil {
 				t.Fatal(err)
 			}
-			return f
+			return v
 		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Prometheus hasn't scraped every ingest instance in 30 s")
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
-	return 0
 }
 
 // liveFrame is a valid frame for a simulated device, stamped now, with a
@@ -307,5 +352,49 @@ func TestIntegrationKongRejectsLargeBodies(t *testing.T) {
 	}
 	if after := s.metric(t, sample); after != before {
 		t.Errorf("the body reached ingest (%s went from %v to %v); Kong should reject it first", sample, before, after)
+	}
+}
+
+// TestIntegrationKongUpstreamsHaveEveryInstance checks that Kong balances
+// across every ingest and API instance Prometheus scrapes, each passing its
+// health check (#58). Kong probes /healthz on the port it proxies to.
+func TestIntegrationKongUpstreamsHaveEveryInstance(t *testing.T) {
+	s := integrationStack(t)
+	// Kong reports an upstream's health once it has proxied a request
+	// through it; the API answers these without a token with 401.
+	s.post(t, "application/x-protobuf", marshal(t, liveFrame()))
+	for _, path := range []string{"/v1/me", "/v1/live"} {
+		resp, err := http.Get(s.url + path) //nolint:gosec,noctx // test URL from the environment
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	for upstream, job := range map[string]string{"ingest.upstream": "ingest", "api.upstream": "api", "api-live.upstream": "api"} {
+		t.Run(upstream, func(t *testing.T) {
+			queries := map[string]string{
+				"instances": `count(up{job="` + job + `"} == 1)`,
+				"addresses": `count(kong_upstream_target_health{upstream="` + upstream + `"} == 1)`,
+				"healthy":   `count(kong_upstream_target_health{upstream="` + upstream + `",state="healthy"} == 1)`,
+			}
+			deadline := time.Now().Add(30 * time.Second)
+			for {
+				got := map[string]float64{}
+				for name, q := range queries {
+					v, _, err := s.query(q)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got[name] = v
+				}
+				if got["instances"] > 0 && got["addresses"] == got["instances"] && got["healthy"] == got["instances"] {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("after 30 s, %v: want every instance of %s as a healthy address", got, job)
+				}
+				time.Sleep(time.Second)
+			}
+		})
 	}
 }

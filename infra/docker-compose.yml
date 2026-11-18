@@ -120,6 +120,11 @@ services:
 
   # The PulseSync services (profile "app") are built from cmd/*/Dockerfile and
   # started by `make up` after the topics and migrations exist.
+  #
+  # Ingest receives device telemetry through Kong (#4, #5). Scale with
+  # `docker compose --profile app up -d --scale ingest=N`: no port is
+  # published, Kong balances across every instance (kong.yml's upstreams) and
+  # Prometheus scrapes each one as job `ingest`.
   ingest:
     profiles: [app]
     build:
@@ -139,10 +144,6 @@ services:
       LOG_HASH_KEY: ${LOG_HASH_KEY:-}
       KAFKA_BROKERS: kafka:9092
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
-    ports:
-      # Only the metrics port is published: devices reach the API (8081)
-      # through Kong, which checks their fleet's API key (#5).
-      - "127.0.0.1:${INGEST_METRICS_HOST_PORT:-9101}:9101"
     healthcheck:
       test: ["CMD", "/ingest", "healthcheck"]
       interval: 5s
@@ -286,7 +287,7 @@ services:
 
   # The read/config API and live WebSocket feed (#12) for the dashboard and
   # the mobile app. Every request needs a Firebase ID token from a user on the
-  # staff list (`make seed-staff`).
+  # staff list (`make seed-staff`). Scale with `--scale api=N`, like ingest.
   api:
     profiles: [app]
     build:
@@ -307,9 +308,6 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
       FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-pulsesync-48c25}
       API_LIVE_ORIGINS: ${API_LIVE_ORIGINS:-localhost:5173,127.0.0.1:5173}
-    ports:
-      # Only the metrics port: clients reach the API through Kong (#25).
-      - "127.0.0.1:${API_METRICS_HOST_PORT:-9104}:9104"
     healthcheck:
       test: ["CMD", "/api", "healthcheck"]
       interval: 5s
@@ -348,6 +346,23 @@ services:
       # Kong Manager (the admin web UI) is useless without a reachable admin API.
       KONG_ADMIN_GUI_LISTEN: "off"
       KONG_ANONYMOUS_REPORTS: "off"
+      # How Kong resolves the upstreams' targets, ingest and api (#44, #58).
+      # By default it keeps compose DNS's answer for the record's TTL, which
+      # Docker sets to 600 s, so a scaled-out instance or a recreated
+      # container's new IP went unseen for minutes. Re-resolving every 5 s
+      # finds them within seconds; the health checks take an instance that's
+      # gone out of the rotation sooner.
+      # When a lookup fails because no container has the name (one stopped,
+      # crashed or being recreated), Kong's balancer empties the upstream and
+      # looks again only after a fixed 30 s, even if the container is back.
+      # The newer DNS client (off by default in 3.9) keeps serving its last
+      # answer for KONG_RESOLVER_STALE_TTL past expiry, so a gap of up to
+      # about 5-10 s goes unnoticed; the old client failed on any lookup
+      # during a gap. A longer stale TTL would cover longer gaps but, by
+      # Kong's source, slow down noticing a scaled-out instance.
+      KONG_NEW_DNS_CLIENT: "on"
+      KONG_RESOLVER_VALID_TTL: "5"
+      KONG_RESOLVER_STALE_TTL: "5"
       # Serves /metrics for Prometheus; only reachable on the compose network.
       KONG_STATUS_LISTEN: 0.0.0.0:8100
       KONG_PROXY_ACCESS_LOG: /dev/stdout

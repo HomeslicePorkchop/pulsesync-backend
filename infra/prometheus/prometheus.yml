@@ -18,8 +18,11 @@ scrape_configs:
       - targets: ["grafana:3000"]
 
   - job_name: ingest
-    static_configs:
-      - targets: ["ingest:9101"]
+    dns_sd_configs:
+      - names: ["ingest"]
+        type: A
+        port: 9101
+        refresh_interval: 15s
 
   # Every instance, if persist or the workers are scaled: compose DNS returns
   # one A record per container.
@@ -38,8 +41,11 @@ scrape_configs:
         refresh_interval: 15s
 
   - job_name: api
-    static_configs:
-      - targets: ["api:9104"]
+    dns_sd_configs:
+      - names: ["api"]
+        type: A
+        port: 9104
+        refresh_interval: 15s
 
   - job_name: alerts
     dns_sd_configs:

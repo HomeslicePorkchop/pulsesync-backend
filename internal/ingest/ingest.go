@@ -83,6 +83,7 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 	}
 	api := http.NewServeMux()
 	api.Handle("/v1/telemetry", h)
+	api.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	ops := http.NewServeMux()
 	ops.Handle("GET /metrics", promhttp.HandlerFor(m.reg, promhttp.HandlerOpts{}))
 	ops.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
