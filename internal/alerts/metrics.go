@@ -17,7 +17,10 @@ type metrics struct {
 	pushes        *prometheus.CounterVec
 	fcmErrors     *prometheus.CounterVec
 	tokensRemoved prometheus.Counter
-	stepErrors    *prometheus.CounterVec
+	// tokensPurged counts tokens deleted for not being registered within
+	// recipients.StaleAfter (#42).
+	tokensPurged prometheus.Counter
+	stepErrors   *prometheus.CounterVec
 	// hopsUnrecorded counts alerts pushed without their alert_hops row.
 	hopsUnrecorded prometheus.Counter
 	dispatchDelay  prometheus.Histogram
@@ -62,6 +65,10 @@ func newMetrics() *metrics {
 			Name: "alerts_tokens_removed_total",
 			Help: "Registration tokens deleted because FCM said they are no longer valid.",
 		}),
+		tokensPurged: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "alerts_tokens_purged_total",
+			Help: "Registration tokens deleted because they weren't registered again within 60 days (recipients.StaleAfter).",
+		}),
 		stepErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "alerts_step_errors_total",
 			Help: "Failed attempts at a Redis or database step, which are retried, by step.",
@@ -94,7 +101,7 @@ func newMetrics() *metrics {
 	}
 	m.reg.MustRegister(
 		m.consumed, m.invalid, m.duplicates, m.dispatched, m.noRecipients, m.pushes, m.fcmErrors,
-		m.tokensRemoved, m.stepErrors, m.hopsUnrecorded, m.dispatchDelay, m.backlog, m.backlogErrors, m.dryRun, m.batchesCut,
+		m.tokensRemoved, m.tokensPurged, m.stepErrors, m.hopsUnrecorded, m.dispatchDelay, m.backlog, m.backlogErrors, m.dryRun, m.batchesCut,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)

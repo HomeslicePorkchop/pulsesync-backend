@@ -25,15 +25,17 @@ type Recipient struct {
 	UserID   string
 }
 
-// Registry reads and prunes the FCM token registry.
+// Registry reads and prunes the FCM token registry. Its cutoffs use the
+// database's clock, which wrote last_seen_at, not this host's: a host clock
+// running fast must not make every token stale, least of all for Purge,
+// which can't be undone (#42).
 type Registry struct {
 	pool *pgxpool.Pool
-	now  func() time.Time
 }
 
 // New returns a Registry using pool.
 func New(pool *pgxpool.Pool) *Registry {
-	return &Registry{pool: pool, now: time.Now}
+	return &Registry{pool: pool}
 }
 
 // ForPatient returns the tokens to send patientID's alerts to: those of
@@ -46,8 +48,8 @@ func (r *Registry) ForPatient(ctx context.Context, patientID string) ([]Recipien
 		FROM fcm_tokens t
 		JOIN follows f ON f.user_id = t.user_id
 		WHERE (f.patient_id = $1 OR f.ward = (SELECT ward FROM patients WHERE id = $1))
-			AND t.last_seen_at > $2
-		ORDER BY t.token`, patientID, r.now().Add(-StaleAfter))
+			AND t.last_seen_at > now() - make_interval(secs => $2)
+		ORDER BY t.token`, patientID, StaleAfter.Seconds())
 	if err != nil {
 		return nil, err
 	}
@@ -67,5 +69,14 @@ func (r *Registry) Remove(ctx context.Context, tokens ...string) (int64, error) 
 		return 0, nil
 	}
 	tag, err := r.pool.Exec(ctx, `DELETE FROM fcm_tokens WHERE token = ANY($1)`, tokens)
+	return tag.RowsAffected(), err
+}
+
+// Purge deletes the tokens ForPatient no longer uses: those not registered
+// within StaleAfter. They're personal data with no other use (#42). It
+// returns how many were deleted. Its cutoff is ForPatient's, so at any one
+// time the two are exact complements: a token is either used or purged.
+func (r *Registry) Purge(ctx context.Context) (int64, error) {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM fcm_tokens WHERE last_seen_at <= now() - make_interval(secs => $1)`, StaleAfter.Seconds())
 	return tag.RowsAffected(), err
 }

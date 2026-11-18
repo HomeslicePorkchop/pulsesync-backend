@@ -177,6 +177,8 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	go kafkagroup.MeasureLag(runCtx, kadm.NewClient(kafka), cfg.Group, backlogInterval, m.backlog.Set, m.backlogErrors.Inc)
+	registry := recipients.New(pool)
+	go purgeStaleTokens(runCtx, registry, purgeInterval, m, log)
 
 	log.Info("consuming", slog.String("topic", Topic), slog.String("group", cfg.Group),
 		slog.Bool("dry_run", isDryRun(snd)), slog.String("metrics_addr", cfg.MetricsAddr))
@@ -186,7 +188,7 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 		batchBudget: batchBudget,
 		d: &dispatcher{
 			dedupe:       redisDedupe{rdb: rdb, prefix: dedupePrefix, ttl: cfg.DedupeFor},
-			recipients:   recipients.New(pool),
+			recipients:   registry,
 			hops:         pgHops{pool: pool},
 			sender:       snd,
 			fcmDown:      &fcmDown,
