@@ -18,11 +18,13 @@ type metrics struct {
 	fcmErrors     *prometheus.CounterVec
 	tokensRemoved prometheus.Counter
 	stepErrors    *prometheus.CounterVec
-	dispatchDelay prometheus.Histogram
-	backlog       prometheus.Gauge
-	backlogErrors prometheus.Counter
-	dryRun        prometheus.Gauge
-	batchesCut    prometheus.Counter
+	// hopsUnrecorded counts alerts pushed without their alert_hops row.
+	hopsUnrecorded prometheus.Counter
+	dispatchDelay  prometheus.Histogram
+	backlog        prometheus.Gauge
+	backlogErrors  prometheus.Counter
+	dryRun         prometheus.Gauge
+	batchesCut     prometheus.Counter
 }
 
 func newMetrics() *metrics {
@@ -64,6 +66,10 @@ func newMetrics() *metrics {
 			Name: "alerts_step_errors_total",
 			Help: "Failed attempts at a Redis or database step, which are retried, by step.",
 		}, []string{"step"}),
+		hopsUnrecorded: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "alerts_hops_unrecorded_total",
+			Help: "Alerts whose hops couldn't be stored in alert_hops (tried once, then pushed anyway): their receipts give no latency.",
+		}),
 		dispatchDelay: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "alerts_dispatch_delay_seconds",
 			Help:    "Time from the workers detecting an alert (detected_at) to the alert service dispatching it (dispatched_at).",
@@ -88,7 +94,7 @@ func newMetrics() *metrics {
 	}
 	m.reg.MustRegister(
 		m.consumed, m.invalid, m.duplicates, m.dispatched, m.noRecipients, m.pushes, m.fcmErrors,
-		m.tokensRemoved, m.stepErrors, m.dispatchDelay, m.backlog, m.backlogErrors, m.dryRun, m.batchesCut,
+		m.tokensRemoved, m.stepErrors, m.hopsUnrecorded, m.dispatchDelay, m.backlog, m.backlogErrors, m.dryRun, m.batchesCut,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)

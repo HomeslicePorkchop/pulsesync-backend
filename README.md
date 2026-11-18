@@ -48,7 +48,7 @@ Devices reach ingest through Kong (`http://localhost:8000/v1/telemetry`) with th
 | `405`, `413`, `415` | a fixed reason | Not a POST, body over 4 KiB, or another content type. |
 | `503` | `unavailable` | Kafka didn't acknowledge within 4 s, or too many frames are waiting for it. Retry with the same frame: storage (#8) deduplicates on `(device_id, seq, sent_at)`, so a frame that arrives twice is stored once. |
 
-Ingest overwrites `ingested_at`. Settings: `DATABASE_URL` (required), `KAFKA_BROKERS` (default `kafka:9092`), `INGEST_ADDR` (`:8081`), `INGEST_METRICS_ADDR` (`:9101`, serves `/metrics` and `/healthz`), `INGEST_MAX_SKEW` (`5m`), `INGEST_REGISTRY_REFRESH` (`30s`).
+Ingest overwrites `ingested_at`, and measures `sent_at` to `ingested_at` in `ingest_transit_delay_seconds` (see [Alert latency](infra/README.md#alert-latency)). Settings: `DATABASE_URL` (required), `KAFKA_BROKERS` (default `kafka:9092`), `INGEST_ADDR` (`:8081`), `INGEST_METRICS_ADDR` (`:9101`, serves `/metrics` and `/healthz`), `INGEST_MAX_SKEW` (`5m`), `INGEST_REGISTRY_REFRESH` (`30s`).
 
 ### Persist
 

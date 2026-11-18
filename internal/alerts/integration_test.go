@@ -159,7 +159,8 @@ func (f *fakeFCM) count(token string) int {
 // TestIntegrationAlertsAreDispatchedOnce checks the alert service end to end
 // (#10): an alert on the topic is pushed to its followers' tokens with every
 // hop timestamp, once however often it's delivered; a token FCM says is
-// unregistered is removed; another patient's alert reaches nobody here.
+// unregistered is removed; another patient's alert reaches nobody here. Its
+// hops are recorded once, with the dispatched_at the push carried (#11).
 func TestIntegrationAlertsAreDispatchedOnce(t *testing.T) {
 	s := integrationStack(t)
 	n := rand.Uint32() //nolint:gosec // not security-sensitive
@@ -177,6 +178,7 @@ func TestIntegrationAlertsAreDispatchedOnce(t *testing.T) {
 		_, _ = s.db.Exec(ctx, `DELETE FROM staff WHERE uid = $1`, staff) // its tokens and follows go too
 		_, _ = s.db.Exec(ctx, `DELETE FROM patients WHERE id = $1`, patient)
 		_ = s.rdb.Del(ctx, dedupe.key(alertID), dedupe.key(otherID)).Err()
+		_, _ = s.db.Exec(ctx, `DELETE FROM alert_hops WHERE alert_id = ANY($1)`, []string{alertID, otherID})
 	})
 
 	fcm := &fakeFCM{pushes: map[string][]map[string]string{}, gone: map[string]bool{tokGone: true}}
@@ -259,6 +261,27 @@ func TestIntegrationAlertsAreDispatchedOnce(t *testing.T) {
 	if len(fcm.pushes) != 1 {
 		t.Errorf("pushes went to %d tokens, want only the follower's", len(fcm.pushes))
 	}
+
+	// One row, from the first dispatch, with every hop the push carried.
+	var sent, ingested, consumed, detected, dispatched time.Time
+	if err := s.db.QueryRow(t.Context(), `SELECT sent_at, ingested_at, consumed_at, detected_at, dispatched_at
+		FROM alert_hops WHERE alert_id = $1`, alertID).Scan(&sent, &ingested, &consumed, &detected, &dispatched); err != nil {
+		t.Fatalf("the alert's hops: %v", err)
+	}
+	for name, at := range map[string]time.Time{"sent_at": sent, "ingested_at": ingested, "consumed_at": consumed, "detected_at": detected} {
+		if !at.Equal(now.Truncate(time.Microsecond)) {
+			t.Errorf("stored %s = %v, want %v", name, at, now)
+		}
+	}
+	if !dispatched.Equal(h.GetDispatchedAt().AsTime().Truncate(time.Microsecond)) {
+		t.Errorf("stored dispatched_at = %v, want the pushed %v", dispatched, h.GetDispatchedAt().AsTime())
+	}
+	// Recorded even with nobody to push to, so its timeline still reads back.
+	var others int
+	_ = s.db.QueryRow(t.Context(), `SELECT count(*) FROM alert_hops WHERE alert_id = $1`, otherID).Scan(&others)
+	if others != 1 {
+		t.Errorf("the other patient's alert has %d hop rows, want 1", others)
+	}
 }
 
 // runConsumer runs the alert service's consumer on the test topic in group
@@ -276,6 +299,7 @@ func (s stack) runConsumer(t *testing.T, group string, dedupe redisDedupe, fcmUR
 		d: &dispatcher{
 			dedupe:     dedupe,
 			recipients: recipients.New(s.db),
+			hops:       pgHops{pool: s.db},
 			sender:     &fcmClient{http: http.DefaultClient, endpoint: fcmURL, project: "it-project"},
 			fcmDown:    &atomic.Bool{}, pushDeadline: pushDeadline,
 			now: time.Now, m: m, log: slog.New(slog.DiscardHandler),
@@ -325,6 +349,7 @@ func TestIntegrationCutBatchesLoseNothing(t *testing.T) {
 		for _, id := range ids {
 			_ = s.rdb.Del(ctx, dedupe.key(id)).Err()
 		}
+		_, _ = s.db.Exec(ctx, `DELETE FROM alert_hops WHERE alert_id = ANY($1)`, ids)
 	})
 	// All four land in one partition before the consumer starts, so its
 	// first poll gets them as one batch.
@@ -397,4 +422,85 @@ func pushedAlert(t *testing.T, data map[string]string) *pulsesyncv1.Alert {
 		t.Fatalf("the push's alert isn't a pulsesync.v1.Alert: %v", err)
 	}
 	return &a
+}
+
+// TestIntegrationRedeliveredAlertHops checks an alert dispatched again (its
+// dedupe mark gone) keeps its hops row's dispatched_at once an earlier
+// attempt pushed, and takes the new one if that attempt never got to its
+// pushes (#11).
+func TestIntegrationRedeliveredAlertHops(t *testing.T) {
+	s := integrationStack(t)
+	n := rand.Uint32() //nolint:gosec // not security-sensitive
+	patient, staff, tok := fmt.Sprintf("it-alerts-pat-%08x", n), fmt.Sprintf("it-alerts-staff-%08x", n), fmt.Sprintf("it-alerts-tok-%08x", n)
+	s.exec(t, `INSERT INTO patients (id, display_name) VALUES ($1, 'Integration test')`, patient)
+	s.exec(t, `INSERT INTO staff (uid, email, role) VALUES ($1, 'it@example.com', 'viewer')`, staff)
+	s.exec(t, `INSERT INTO fcm_tokens (token, user_id, platform) VALUES ($1, $2, 'ANDROID')`, tok, staff)
+	s.exec(t, `INSERT INTO follows (user_id, patient_id) VALUES ($1, $2)`, staff, patient)
+	dedupe := redisDedupe{rdb: s.rdb, prefix: fmt.Sprintf("it-alerts-%08x-dispatched:", n), ttl: time.Minute}
+	id := fmt.Sprintf("%032x", rand.Uint64()) //nolint:gosec // not security-sensitive
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = s.db.Exec(ctx, `DELETE FROM staff WHERE uid = $1`, staff)
+		_, _ = s.db.Exec(ctx, `DELETE FROM patients WHERE id = $1`, patient)
+		_, _ = s.db.Exec(ctx, `DELETE FROM alert_hops WHERE alert_id = $1`, id)
+		_ = s.rdb.Del(ctx, dedupe.key(id)).Err()
+	})
+	b, err := proto.Marshal(&pulsesyncv1.Alert{AlertId: id, PatientId: patient, Severity: pulsesyncv1.Severity_SEVERITY_CRITICAL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fcm := &fakeFCM{pushes: map[string][]map[string]string{}, gone: map[string]bool{}}
+	srv := httptest.NewServer(fcm)
+	t.Cleanup(srv.Close)
+	s.runConsumer(t, fmt.Sprintf("it-alerts-group-%08x", n), dedupe, srv.URL, batchBudget)
+
+	// deliver produces the alert, with its dedupe mark cleared, and returns
+	// the dispatched_at of its push number want.
+	deliver := func(want int) time.Time {
+		t.Helper()
+		if err := s.rdb.Del(t.Context(), dedupe.key(id)).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.kafka.ProduceSync(t.Context(), &kgo.Record{Key: []byte(patient), Value: b}).FirstErr(); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(20 * time.Second)
+		for fcm.count(tok) < want {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for push %d", want)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		fcm.mu.Lock()
+		defer fcm.mu.Unlock()
+		return pushedAlert(t, fcm.pushes[tok][want-1]).GetHops().GetDispatchedAt().AsTime().Truncate(time.Microsecond)
+	}
+	stored := func() time.Time {
+		t.Helper()
+		var rows int
+		var at time.Time
+		if err := s.db.QueryRow(t.Context(), `SELECT count(*), max(dispatched_at) FROM alert_hops WHERE alert_id = $1`, id).Scan(&rows, &at); err != nil || rows != 1 {
+			t.Fatalf("hops rows = %d (%v), want 1", rows, err)
+		}
+		return at
+	}
+
+	first := deliver(1)
+	if got := stored(); !got.Equal(first) {
+		t.Errorf("dispatched_at = %v, want the first push's %v", got, first)
+	}
+	// Dispatched again after its pushes went out (the service stopped
+	// before marking it): phones got the first push, so the row keeps it.
+	if second := deliver(2); !second.After(first) {
+		t.Fatalf("the second push's dispatched_at %v isn't after the first's %v", second, first)
+	}
+	if got := stored(); !got.Equal(first) {
+		t.Errorf("dispatched_at = %v after a dispatch that followed a push, want the first %v", got, first)
+	}
+	// As if an attempt had stopped before pushing: the next takes over.
+	s.exec(t, `UPDATE alert_hops SET pushed = false WHERE alert_id = $1`, id)
+	third := deliver(3)
+	if got := stored(); !got.Equal(third) {
+		t.Errorf("dispatched_at = %v after an attempt that never pushed, want the new push's %v", got, third)
+	}
 }

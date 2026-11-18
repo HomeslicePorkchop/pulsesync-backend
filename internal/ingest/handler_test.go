@@ -114,6 +114,34 @@ func TestAcceptedFrameIsProducedKeyedByDevice(t *testing.T) {
 	}
 }
 
+// TestTransitDelay checks sent_at to ingested_at is measured for accepted
+// frames (#11), and a frame from a device whose clock is ahead is counted
+// apart rather than as a latency.
+func TestTransitDelay(t *testing.T) {
+	var got []record
+	h := newTestHandler(&got, nil)
+	late, early := validFrame(), validFrame() // sent 1 s before testNow
+	early.SentAt = timestamppb.New(testNow.Add(2 * time.Second))
+	for _, f := range []*pulsesyncv1.TelemetryFrame{late, early} {
+		if rec := post(t, h, "application/x-protobuf", marshal(t, f)); rec.Code != http.StatusAccepted {
+			t.Fatalf("status = %d, want 202", rec.Code)
+		}
+	}
+	if n := testutil.CollectAndCount(h.m.transitDelay); n != 1 {
+		t.Fatalf("transit delay has %d series, want 1", n)
+	}
+	var pb dto.Metric
+	if err := h.m.transitDelay.Write(&pb); err != nil {
+		t.Fatal(err)
+	}
+	if c, sum := pb.GetHistogram().GetSampleCount(), pb.GetHistogram().GetSampleSum(); c != 1 || sum != 1 {
+		t.Errorf("transit delay = %d observations summing to %v s, want one of 1 s", c, sum)
+	}
+	if v := testutil.ToFloat64(h.m.transitNegative); v != 1 {
+		t.Errorf("transit negative = %v, want 1", v)
+	}
+}
+
 func TestProtobufAliasIsAccepted(t *testing.T) {
 	var got []record
 	h := newTestHandler(&got, nil)

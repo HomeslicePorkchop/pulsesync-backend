@@ -54,3 +54,6 @@ gen/dart/pubspec.lock
 # backstop if one is saved here by mistake.
 *service-account*.json
 *firebase-adminsdk*.json
+
+# Frame logs the simulator writes when run from here.
+/logs/

@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 )
 
 const goodID = "0123456789abcdef0123456789abcdef"
@@ -86,10 +88,47 @@ func TestParseReceiptsIgnoresImplausibleTimes(t *testing.T) {
 
 func TestCountReceipts(t *testing.T) {
 	m := newMetrics()
-	countReceipts(m, 5, 3, 2) // 5 parsed, 3 new, 2 not alerts
+	sent := receiptsNow.Add(-2 * time.Second)
+	dispatched := receiptsNow.Add(-time.Second)
+	ahead := receiptsNow.Add(time.Second) // the phone's clock is behind
+	stored := []storedReceipt{
+		{Receipt: Receipt{ReceivedAt: receiptsNow, Delivery: "foreground"}, SentAt: &sent, DispatchedAt: &dispatched},
+		{Receipt: Receipt{ReceivedAt: receiptsNow, Delivery: "background"}, SentAt: &sent, DispatchedAt: &ahead},
+		{Receipt: Receipt{ReceivedAt: receiptsNow, Delivery: "foreground"}}, // no hops recorded
+	}
+	countReceipts(m, 5, stored, 2) // 5 parsed, 3 new, 2 not alerts
 	for result, want := range map[string]float64{"stored": 3, "repeat": 2, "ignored": 2} {
 		if got := testutil.ToFloat64(m.alertReceipts.WithLabelValues(result)); got != want {
 			t.Errorf("%s = %v, want %v", result, got, want)
 		}
 	}
+	// The first receipt's two latencies, and the second's end to end; its
+	// negative last hop is counted apart.
+	for name, h := range map[string]*prometheus.HistogramVec{"receive": m.alertReceiveDelay, "end_to_end": m.alertEndToEnd} {
+		if n := testutil.CollectAndCount(h); n != map[string]int{"receive": 1, "end_to_end": 2}[name] {
+			t.Errorf("%s has %d series, want one per delivery observed", name, n)
+		}
+	}
+	if got := histogramSum(t, m.alertReceiveDelay, "foreground"); got != 1 {
+		t.Errorf("receive delay sum = %v s, want 1", got)
+	}
+	if got := histogramSum(t, m.alertEndToEnd, "foreground") + histogramSum(t, m.alertEndToEnd, "background"); got != 4 {
+		t.Errorf("end to end sum = %v s, want 2 + 2", got)
+	}
+	if got := testutil.ToFloat64(m.alertHopNegative.WithLabelValues("receive")); got != 1 {
+		t.Errorf("negative receive hops = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.alertHopNegative.WithLabelValues("end_to_end")); got != 0 {
+		t.Errorf("negative end-to-end hops = %v, want 0", got)
+	}
+}
+
+// histogramSum is the sum of h's observations for delivery.
+func histogramSum(t *testing.T, h *prometheus.HistogramVec, delivery string) float64 {
+	t.Helper()
+	var pb dto.Metric
+	if err := h.WithLabelValues(delivery).(prometheus.Metric).Write(&pb); err != nil {
+		t.Fatal(err)
+	}
+	return pb.GetHistogram().GetSampleSum()
 }

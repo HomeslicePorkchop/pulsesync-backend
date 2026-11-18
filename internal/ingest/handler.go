@@ -126,6 +126,13 @@ func (h *handler) handle(w http.ResponseWriter, r *http.Request) (int, string) {
 	h.failures.recovered()
 	h.m.produceDuration.WithLabelValues("ok").Observe(time.Since(start).Seconds())
 	h.m.accepted.Inc()
+	// Across two clocks: a negative transit is the device's clock running
+	// ahead, not a latency.
+	if transit := now.Sub(frame.GetSentAt().AsTime()); transit >= 0 {
+		h.m.transitDelay.Observe(transit.Seconds())
+	} else {
+		h.m.transitNegative.Inc()
+	}
 	return http.StatusAccepted, ""
 }
 

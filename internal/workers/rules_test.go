@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -423,6 +424,15 @@ func TestProcessPublishesAlertsAfterWriting(t *testing.T) {
 	}
 	if testutil.ToFloat64(c.m.alerts.WithLabelValues("spo2", "critical")) != 1 || testutil.ToFloat64(c.m.produceErrors) != 1 {
 		t.Error("want 1 alert and 1 retried publish counted")
+	}
+	// Consumed at testTime, detected a second later (#11's consumed_at to
+	// detected_at hop).
+	var pb dto.Metric
+	if err := c.m.detectDelay.Write(&pb); err != nil {
+		t.Fatal(err)
+	}
+	if n, sum := pb.GetHistogram().GetSampleCount(), pb.GetHistogram().GetSampleSum(); n != 1 || sum != 1 {
+		t.Errorf("detect delay = %d observations summing to %v s, want one of 1 s", n, sum)
 	}
 }
 
