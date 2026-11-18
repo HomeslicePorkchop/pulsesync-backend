@@ -376,9 +376,12 @@ func (d *dispatcher) dispatch(ctx context.Context, a *pulsesyncv1.Alert) bool {
 	if !ok {
 		return false
 	}
+	// removed can be fewer than len(stale): tokens already gone are ignored.
+	var removed int64
 	if len(stale) > 0 && !d.retry(ctx, "token removal", func(ctx context.Context) error {
 		n, err := d.recipients.Remove(ctx, stale...)
 		if err == nil {
+			removed = n
 			d.m.tokensRemoved.Add(float64(n))
 		}
 		return err
@@ -397,7 +400,8 @@ func (d *dispatcher) dispatch(ctx context.Context, a *pulsesyncv1.Alert) bool {
 	if len(to) == 0 {
 		d.m.noRecipients.Inc()
 	}
-	d.log.Info("alert dispatched", slog.String("alert_id", a.GetAlertId()), slog.Int("recipients", len(to)), slog.Int("tokens_removed", len(stale)))
+	// Not "tokens_removed": the log redacts any key with "token" in it (#60).
+	d.log.Info("alert dispatched", slog.String("alert_id", a.GetAlertId()), slog.Int("recipients", len(to)), slog.Int64("registrations_removed", removed))
 	return true
 }
 

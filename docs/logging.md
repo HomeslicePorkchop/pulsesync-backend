@@ -69,6 +69,7 @@ Logging a `pulsesync.v1` message (`slog.Any("frame", frame)`, or a slice of them
 3. **Log Protobuf messages, scalars or chosen fields, not raw requests, headers, bodies or structs.** Those are redacted to `[REDACTED <type>]`, so logging them gains nothing.
 4. **A domain type carrying PHI should implement `slog.LogValuer`** and return a group whose member keys are themselves standard keys (e.g. `patient_id`, `heart_rate_bpm`) or are inside a `patient` group. Add a test showing its sensitive values don't reach the output.
 5. If you add a new kind of sensitive data, add its key to `internal/logging/redact.go` and a case to `logging_test.go`.
+6. **Keep secret words out of keys for values that aren't secret.** A key containing `token`, `auth`, `session` or another secret word is redacted whatever its value, so a count under `tokens_removed` logs as `[REDACTED]` (#60): name it for what it counts, such as `registrations_removed`. The reverse doesn't hold: never log a token or other secret under any key, since a harmless-looking key isn't redacted.
 
 ## Log level
 
