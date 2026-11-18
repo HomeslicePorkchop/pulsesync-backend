@@ -101,6 +101,42 @@ func TestHistoryParams(t *testing.T) {
 	}
 }
 
+func TestPatientsFilter(t *testing.T) {
+	for query, want := range map[string]struct {
+		unassigned bool
+		err        string
+	}{
+		"":                          {},
+		"ward=ICU":                  {},
+		"ward=":                     {},
+		"unassigned=false":          {},
+		"unassigned=false&ward=ICU": {},
+		"unassigned=":               {},
+		"unassigned=true":           {unassigned: true},
+		"unassigned=true&ward=ICU":  {err: "can't be combined"},
+		"ward=&unassigned=true":     {err: "can't be combined"},
+		"unassigned=yes":            {err: "true or false"},
+		"unassigned=1":              {err: "true or false"},
+		"unassigned=TRUE&ward=ICU":  {err: "true or false"},
+	} {
+		q, err := url.ParseQuery(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unassigned, msg := patientsFilter(q)
+		switch {
+		case want.err != "":
+			if !strings.Contains(msg, want.err) {
+				t.Errorf("%q: message %q, want one containing %q", query, msg, want.err)
+			}
+		case msg != "":
+			t.Errorf("%q: %s", query, msg)
+		case unassigned != want.unassigned:
+			t.Errorf("%q: unassigned %v, want %v", query, unassigned, want.unassigned)
+		}
+	}
+}
+
 func TestHistoryQueriesAreBounded(t *testing.T) {
 	s := newStore(nil)
 	for range maxHistoryQueries {

@@ -114,15 +114,26 @@ func newStore(pool *pgxpool.Pool) *store {
 	return &store{pool: pool, historySlots: make(chan struct{}, maxHistoryQueries), slotWait: historySlotWait}
 }
 
-func (s *store) wards(ctx context.Context) ([]Ward, error) {
-	rows, err := s.pool.Query(ctx, `SELECT ward, count(*) FROM patients WHERE ward IS NOT NULL GROUP BY ward ORDER BY ward`)
+// wards lists the wards with patients in them, and counts the patients in
+// none.
+func (s *store) wards(ctx context.Context) ([]Ward, int, error) {
+	rows, err := s.pool.Query(ctx, `SELECT ward, count(*) FROM patients GROUP BY ward ORDER BY ward`)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Ward, error) {
-		var w Ward
-		return w, r.Scan(&w.Name, &w.Patients)
+	var wards []Ward
+	unassigned := 0
+	var name *string
+	var n int
+	_, err = pgx.ForEachRow(rows, []any{&name, &n}, func() error {
+		if name == nil {
+			unassigned = n
+		} else {
+			wards = append(wards, Ward{Name: *name, Patients: n})
+		}
+		return nil
 	})
+	return wards, unassigned, err
 }
 
 const patientColumns = `p.id, p.display_name, p.ward,
@@ -133,10 +144,11 @@ func scanPatient(r pgx.CollectableRow) (Patient, error) {
 	return p, r.Scan(&p.ID, &p.DisplayName, &p.Ward, &p.DeviceIDs)
 }
 
-// patients lists patients, in ward if it isn't empty.
-func (s *store) patients(ctx context.Context, ward string) ([]Patient, error) {
+// patients lists patients: those in no ward if unassigned, else those in
+// ward if it isn't empty.
+func (s *store) patients(ctx context.Context, ward string, unassigned bool) ([]Patient, error) {
 	rows, err := s.pool.Query(ctx, `SELECT `+patientColumns+` FROM patients p
-		WHERE $1 = '' OR p.ward = $1 ORDER BY p.id`, ward)
+		WHERE CASE WHEN $2 THEN p.ward IS NULL ELSE $1 = '' OR p.ward = $1 END ORDER BY p.id`, ward, unassigned)
 	if err != nil {
 		return nil, err
 	}

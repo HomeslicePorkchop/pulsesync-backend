@@ -259,11 +259,15 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [wards]
+                required: [wards, unassigned]
                 properties:
                   wards:
                     type: array
                     items: { $ref: "#/components/schemas/Ward" }
+                  unassigned:
+                    type: integer
+                    minimum: 0
+                    description: How many patients are in no ward; `GET /v1/patients?unassigned=true` lists them
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
@@ -398,8 +402,12 @@ paths:
       parameters:
         - name: ward
           in: query
-          description: Only patients in this ward
+          description: Only patients in this ward; empty or left out for all patients
           schema: { type: string }
+        - name: unassigned
+          in: query
+          description: If `true`, only patients in no ward; `false`, empty or left out for no such filter. `true` can't be combined with `ward`, even an empty one (400).
+          schema: { type: boolean, default: false }
       responses:
         "200":
           description: Patients, by ID
@@ -412,6 +420,7 @@ paths:
                   patients:
                     type: array
                     items: { $ref: "#/components/schemas/Patient" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
