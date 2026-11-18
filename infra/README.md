@@ -22,9 +22,9 @@ All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash wi
 | Prometheus | `prom/prometheus` | 9090 | Scrape config in `prometheus/prometheus.yml`; 7-day retention. |
 | Grafana | `grafana/grafana` | 3000 | Log in as `admin` / `GRAFANA_ADMIN_PASSWORD`. The "PulseSync stack overview" and "PulseSync alert latency" dashboards are provisioned from `grafana/dashboards/`. |
 | Kafka UI (Redpanda Console) | `redpandadata/console` | 8080 | Browse topics and messages. No authentication: only use it with synthetic data (#17). |
-| Ingest | built from `cmd/ingest` | 9101 metrics | `POST /v1/telemetry` on 8081, reachable only through Kong. `/metrics` and `/healthz` on 9101; Prometheus scrapes it as job `ingest`. |
+| Ingest | built from `cmd/ingest` | none | `POST /v1/telemetry` on 8081, reachable only through Kong. `/metrics` and `/healthz` on 9101 inside the compose network only, so ingest can be scaled (see [Scaling ingest and the API](#scaling-ingest-and-the-api)); Prometheus scrapes every instance as job `ingest`. |
 | Persist | built from `cmd/persist` | 9102 metrics | Stores every frame from `telemetry` in TimescaleDB (consumer group `persist`). `/metrics` and `/healthz` on 9102; Prometheus scrapes it as job `persist`. |
-| API | built from `cmd/api` | 9104 metrics | The read/config REST API and live WebSocket feed (see [API](#api) below), on 8082, reachable only through Kong. `/metrics` and `/healthz` on 9104; Prometheus scrapes it as job `api`. |
+| API | built from `cmd/api` | none | The read/config REST API and live WebSocket feed (see [API](#api) below), on 8082, reachable only through Kong. `/metrics` and `/healthz` on 9104 inside the compose network only, so the API can be scaled; Prometheus scrapes every instance as job `api`. |
 | Stream workers | built from `cmd/workers` | none | Keep each patient's sliding windows of vitals in Redis and publish threshold alerts to `alerts` (consumer group `workers`). `/metrics` and `/healthz` on 9103 inside the compose network only, so the workers can be scaled; Prometheus scrapes every instance as job `workers`. |
 | Alert service | built from `cmd/alerts` | none | Push each alert on `alerts` to its followers' phones and browsers through FCM (consumer group `alerts`; see [Alert delivery](#alert-delivery)). `/metrics` and `/healthz` on 9105 inside the compose network only, so it can be scaled; Prometheus scrapes every instance as job `alerts`. |
 
@@ -47,6 +47,7 @@ Kong's config is `kong/kong.yml`. It's a template: `kong/render.sh` fills in the
 - **The API's routes have no key-auth.** Kong passes `Authorization` through and the API checks the Firebase ID token itself (see [API](#api)), so a request with no token, a bad one, or only a device's fleet key gets `401` from the API.
 - **CORS.** Kong answers browser preflights for the REST routes itself, allowing only the origins in `DASHBOARD_ORIGINS` (default `http://localhost:5173,http://127.0.0.1:5173`, the dashboard's dev server); a preflight from any other origin gets no `Access-Control-Allow-Origin`. It allows `GET`, `POST`, `PUT` and `DELETE` with `Authorization` and `Content-Type`, without credentials (tokens never go in cookies). The live feed has no CORS: browsers don't preflight WebSockets, and the API checks `Origin` against `API_LIVE_ORIGINS`, so keep the two lists in step.
 - **The API's routes are rate-limited per client IP,** separately from telemetry: `API_RATE_LIMIT` REST requests per minute (default 600) and `API_LIVE_RATE_LIMIT` live-feed upgrades per minute (default 30, which bounds connections that never authenticate). Over a limit, Kong replies `429` with `Retry-After` and a `{"message": …}` body. Everyone behind one address shares its budget: on a dev machine the dashboard and `make test-integration` count together, and so would every workstation behind a hospital's NAT. Kong counts the address that connects to it, so behind a load balancer (#15) it needs `trusted_ips` and `real_ip_header` set to see the client's.
+- **Load balancing.** Each service goes to an upstream that lists every instance, with health checks (see [Scaling ingest and the API](#scaling-ingest-and-the-api)).
 - **Live-feed timeouts.** `api-live` allows 75 s between reads or writes; the API pings every 30 s, so an idle feed stays open (checked for 5+ minutes through Kong).
 - **Each fleet is rate-limited** to `SIM_FLEET_RATE_LIMIT` requests per second (default 20,000, twice Experiment 2's peak), counted per Kong node. Over the limit, Kong replies `429` with `Retry-After`. Responses carry `X-RateLimit-Limit-Second` and `X-RateLimit-Remaining-Second`.
 - **To add a fleet** (for example one per load generator), add a consumer with its own key placeholder in `kong.yml`, check and substitute it in `render.sh`, pass it in `docker-compose.yml` and add it to `.env.example` with the value `generate`.
@@ -66,6 +67,8 @@ So Kong adds about 0.5 ms at the median (0.3–0.6 ms across runs) and under 1 m
 histogram_quantile(0.99, sum by (le) (rate(kong_kong_latency_ms_bucket{service="ingest"}[1m])))
 ```
 
+Rechecked after Kong moved to upstreams with health checks and a 5 s DNS lifetime (#58), the same way, against the previous config on the same day. Runs alternated, two each after a warm-up run. Through Kong, p50 was 3.62–3.70 ms with either config and p99 4.3–4.4 ms (4.4–4.5 ms before). One run in four with the upstreams had a p99 of 43 ms, from a few slow requests; none of the previous config's did, so watch the tail in Experiment 2. With Kong's newer DNS client, which the stack now uses, three runs after a warm-up gave p50 3.72–3.77 ms and p99 4.5–4.6 ms, with one more run at 38 ms.
+
 For the API (#25), measured the same way: a client inside the compose network sent `GET /v1/me` with a real Firebase ID token at 20 requests/s for 20 s, once directly to the API and once through Kong, two runs each (all 200s):
 
 | Path | p50 | p90 | p99 |
@@ -74,6 +77,49 @@ For the API (#25), measured the same way: a client inside the compose network se
 | Through Kong | 1.37–1.38 ms | 1.50–1.51 ms | 1.73–1.76 ms |
 
 So Kong adds about 0.75 ms at the median and under 1 ms at p99, and all 1,209 requests in `kong_kong_latency_ms{service="api"}` spent 1 ms or less in Kong. Use `service="api"` in the query above for the REST routes (`api-live` for the live feed, whose requests last as long as the connection).
+
+## Scaling ingest and the API
+
+```sh
+docker compose -f infra/docker-compose.yml --profile app up -d --wait --scale ingest=2 --scale api=2
+```
+
+Run it again with other counts to scale up or down. Give `--scale` for every service you've scaled: without it (and in `make up`), compose goes back to one instance. Neither service publishes a port, so instances don't clash, and nothing else needs editing:
+
+- **Kong** sends each service to an upstream (`kong/kong.yml`) whose target is the compose service name. Kong resolves it to one address per container and re-resolves every 5 s (`KONG_RESOLVER_VALID_TTL`, with Kong's newer DNS client), so a new instance gets traffic within about 10 s. Telemetry and the REST routes are spread round-robin; a new live-feed connection goes to the API instance holding the fewest (`least-connections`). Kong's worker processes (one per CPU) each balance their own share of requests and count their own connections, so the spread is even overall but not exact. `api` and `api-live` still retry a failed request once (`retries: 1`).
+- **Health checks.** Kong probes `/healthz` on each address every 5 s, on the port it proxies to (8081 or 8082; Kong can't probe another port, and doesn't route `/healthz`). Two failed probes in a row, or two connection failures or timeouts on proxied requests, take an address out of the rotation; one good probe puts it back. A 500 or 503 doesn't count against an instance.
+- **Prometheus** finds every instance through DNS, as jobs `ingest` and `api`. `sum()` their counters.
+
+To check that every instance is in Kong's upstreams and healthy (Kong reports an upstream once it has proxied a request through it):
+
+```promql
+kong_upstream_target_health{state="healthy"} == 1
+```
+
+This gives one series per upstream (`ingest.upstream`, `api.upstream`, `api-live.upstream`) and address. To check Prometheus scrapes every instance: `up{job=~"ingest|api"}`.
+
+Scaling down while traffic flows: compose stops an instance, which finishes its in-flight requests, and Kong stops sending to it once its address fails a probe or the next DNS answer drops it. 150 telemetry requests sent through Kong while ingest went from three instances to two all reached ingest. A request can still fail in a narrow race: Kong retries a request that couldn't connect, but not a POST it had already sent on a reused connection the instance was just closing, which gets a `502`.
+
+**Caveats:**
+
+- **Caches are per instance.** Ingest reloads the device registry every `INGEST_REGISTRY_REFRESH` (30 s), and the API its staff list and device and ward directory every 30 s, each instance on its own timer. For up to 30 s after a change, instances can disagree: a newly registered device may be accepted by one ingest instance and refused by another, and a removed staff member may still be let in by one API instance.
+- **A live-feed subscription lives on one API instance.** Every instance reads every event from Kafka, so any one can serve any subscription, but a client that reconnects (after an instance stops, say) may reach another instance, so a client must authenticate and subscribe again after every reconnect.
+- **Kong's rate limits are per Kong node** (`policy: local`). There's one node here; scaling Kong would multiply every limit by the number of nodes.
+
+**A recreated container** (for example by `make up` after a code change) gets a new IP. Kong picks it up within about 10 s, without a restart (#44). With one instance, requests can get `503` while the old container stops and the new one starts (for 9 s in one of five tests; the other four lost at most one request). A container out of DNS for longer than about 5–10 s (stopped, crashed, or slow to be recreated) can come back up to 30 s late: once a lookup finds no container with the name, Kong's balancer empties the upstream and looks again only after a fixed 30 s. Stopping the API for 8 s cost nothing extra; stopping it for 20 s gave 16 s more of `503` after it was healthy. Kong's newer DNS client, which the stack uses, covers the shorter gaps by serving its last answer for 5 s more (`KONG_RESOLVER_STALE_TTL`); with the older client, the default, any lookup during a gap triggered the 30 s wait. To check a recreate while Kong keeps running (add your `--scale` flags if you've scaled, or this goes back to one instance of each):
+
+```sh
+docker compose -f infra/docker-compose.yml --profile app up -d --force-recreate --no-deps --wait ingest api
+( key=$(sed -n 's/^SIM_FLEET_API_KEY=//p' infra/.env)
+  for i in $(seq 10); do
+    curl -s -o /dev/null -w "%{http_code} " localhost:8000/v1/me
+    printf 'apikey: %s\n' "$key" | curl -s -o /dev/null -w "%{http_code}\n" -X POST -H @- \
+      -H "Content-Type: application/x-protobuf" --data-binary x localhost:8000/v1/telemetry
+    sleep 1
+  done )
+```
+
+Each line should read `401 400` within 10 s of the containers being healthy: the API's reply to a missing token, then ingest's to a malformed frame. Anything else means Kong isn't reaching the new container yet: `502` or a dropped connection (`000`) while it still sends to an old address, `503` while the upstream has no healthy address. The key goes to curl on its standard input (`printf` is a shell builtin), so it never appears in a command line, and the subshell keeps it out of your shell.
 
 ## Stored telemetry
 

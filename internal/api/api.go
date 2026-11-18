@@ -103,8 +103,13 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 	shuttingDown := make(chan struct{})
 	lv := &live{hub: h, auth: auth, origins: cfg.LiveOrigins, authTimeout: liveAuthTimeout, done: shuttingDown, m: m, log: log}
 	handler, _ := routes(&handlers{store: st, now: time.Now, maxSkew: cfg.MaxSkew, m: m, log: log}, auth, lv, m)
+	// Kong's health checks probe this port, as they can't use another one.
+	// Kong doesn't route /healthz, and it's left out of the request metrics.
+	public := http.NewServeMux()
+	public.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	public.Handle("/", handler)
 	apiSrv := &http.Server{
-		Addr: cfg.Addr, Handler: handler,
+		Addr: cfg.Addr, Handler: public,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,
 		// No WriteTimeout: it would cut off live feed connections, which set
 		// their own per-message deadline.
