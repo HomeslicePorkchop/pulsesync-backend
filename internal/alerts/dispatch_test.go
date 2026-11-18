@@ -1,11 +1,14 @@
 package alerts
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/logging"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/recipients"
 )
 
@@ -46,6 +50,7 @@ type fakeRecipients struct {
 	mu      sync.Mutex
 	to      []recipients.Recipient
 	removed []string
+	gone    int64 // how many of the tokens Remove is given are already gone
 }
 
 func (f *fakeRecipients) ForPatient(context.Context, string) ([]recipients.Recipient, error) {
@@ -56,7 +61,7 @@ func (f *fakeRecipients) Remove(_ context.Context, tokens ...string) (int64, err
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.removed = append(f.removed, tokens...)
-	return int64(len(tokens)), nil
+	return int64(len(tokens)) - f.gone, nil
 }
 
 type fakeHops struct {
@@ -170,6 +175,53 @@ func TestDispatchRetriesAndRemovesTokens(t *testing.T) {
 	}
 	if !dd.done["alert-2"] {
 		t.Error("the alert wasn't marked dispatched after a refused push")
+	}
+}
+
+// TestDispatchLogsRemovedRegistrations checks the count of removed tokens
+// reaches the log through the redacting logger, which hides any key with
+// "token" in it (#60).
+func TestDispatchLogsRemovedRegistrations(t *testing.T) {
+	to := []recipients.Recipient{{Token: "kept-phone"}, {Token: "gone-phone"}, {Token: "refused-phone"}}
+	d, _, rs, _ := newTestDispatcher(to, map[string][]error{
+		"gone-phone":    {&sendError{status: 404, code: "UNREGISTERED", removeToken: true}},
+		"refused-phone": {&sendError{status: 400, code: "INVALID_ARGUMENT", removeToken: true}},
+	})
+	// One of the two refused tokens was already deleted (say, by a sign-out
+	// during the push), so only one row goes: the log counts that, as the
+	// metric does, not the tokens FCM refused.
+	rs.gone = 1
+	var buf bytes.Buffer
+	d.log = logging.New(&buf, "alerts", slog.LevelInfo, []byte("0123456789abcdef0123456789abcdef"))
+	if !d.dispatch(t.Context(), testAlert("alert-log", pulsesyncv1.Severity_SEVERITY_CRITICAL)) {
+		t.Fatal("dispatch returned false")
+	}
+	var dispatched map[string]any
+	for line := range strings.Lines(buf.String()) {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("invalid JSON log line %q: %v", line, err)
+		}
+		if rec["msg"] == "alert dispatched" {
+			dispatched = rec
+		}
+	}
+	if dispatched == nil {
+		t.Fatalf("no \"alert dispatched\" line in %s", buf.String())
+	}
+	if got := dispatched["registrations_removed"]; got != float64(1) {
+		t.Errorf("registrations_removed = %v, want 1 in %v", got, dispatched)
+	}
+	if got := testutil.ToFloat64(d.m.tokensRemoved); got != 1 {
+		t.Errorf("alerts_tokens_removed_total = %v, want 1 like the log", got)
+	}
+	if got := dispatched["recipients"]; got != float64(3) {
+		t.Errorf("recipients = %v, want 3", got)
+	}
+	for _, r := range to {
+		if strings.Contains(buf.String(), r.Token) {
+			t.Errorf("token %s reached the log: %s", r.Token, buf.String())
+		}
 	}
 }
 
