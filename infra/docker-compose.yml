@@ -156,8 +156,8 @@ services:
   # Stores every frame from the telemetry topic in TimescaleDB (#8), in its
   # own consumer group so it never slows the stream workers. Scale with
   # `docker compose --profile app up -d --scale persist=N`; instances share
-  # the 12 partitions. Scaled instances would clash on the published metrics
-  # port, so remove it first; Prometheus finds every instance through DNS.
+  # the 12 partitions. No port is published, so instances don't clash;
+  # Prometheus scrapes each one as job `persist`.
   persist:
     profiles: [app]
     build:
@@ -176,8 +176,6 @@ services:
       LOG_HASH_KEY: ${LOG_HASH_KEY:-}
       KAFKA_BROKERS: kafka:9092
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
-    ports:
-      - "127.0.0.1:${PERSIST_METRICS_HOST_PORT:-9102}:9102"
     healthcheck:
       test: ["CMD", "/persist", "healthcheck"]
       interval: 5s

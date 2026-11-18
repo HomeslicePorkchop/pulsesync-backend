@@ -15,10 +15,11 @@ STAFF_ROLE ?= clinician
 
 # Where test-integration finds the stack started by `make up`. Telemetry and
 # the API go through Kong; the fleet's API key is read from infra/.env by the
-# tests. Ingest's metrics are read through Prometheus, as no port is published.
+# tests. Ingest's and persist's metrics are read through Prometheus, as no port
+# is published.
 INGEST_TEST_URL         ?= http://127.0.0.1:8000
 INGEST_TEST_PROMETHEUS_URL ?= http://127.0.0.1:9090
-PERSIST_TEST_METRICS_URL ?= http://127.0.0.1:9102
+PERSIST_TEST_PROMETHEUS_URL ?= http://127.0.0.1:9090
 WORKERS_TEST_REDIS_ADDR ?= 127.0.0.1:6379
 WORKERS_TEST_PROMETHEUS_URL ?= http://127.0.0.1:9090
 KAFKA_TEST_BROKERS      ?= 127.0.0.1:9094
@@ -44,7 +45,7 @@ test:
 ## test-integration: run the tests that need the stack from `make up` (real Kong, Kafka, Postgres, Redis, ingest, persist, workers, api and alerts)
 test-integration:
 	INGEST_TEST_URL=$(INGEST_TEST_URL) INGEST_TEST_PROMETHEUS_URL=$(INGEST_TEST_PROMETHEUS_URL) \
-		PERSIST_TEST_METRICS_URL=$(PERSIST_TEST_METRICS_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) \
+		PERSIST_TEST_PROMETHEUS_URL=$(PERSIST_TEST_PROMETHEUS_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) \
 		WORKERS_TEST_PROMETHEUS_URL=$(WORKERS_TEST_PROMETHEUS_URL) \
 		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) API_TEST_URL=$(API_TEST_URL) INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
 		go test -count=1 -run Integration ./...

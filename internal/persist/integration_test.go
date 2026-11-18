@@ -1,8 +1,8 @@
 package persist
 
 import (
-	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -25,18 +25,19 @@ import (
 // The integration tests run against the stack from `make up`: they produce
 // records straight to the telemetry topic and check what the persist
 // container stores. Run them with `make test-integration`; they're skipped
-// otherwise.
+// otherwise. Persist's metrics are read through Prometheus, which scrapes
+// every instance: no metrics port is published, so persist can be scaled.
 type stack struct {
-	brokers    []string
-	kafka      *kgo.Client
-	db         *pgxpool.Pool
-	metricsURL string
+	brokers []string
+	kafka   *kgo.Client
+	db      *pgxpool.Pool
+	promURL string
 }
 
 func integrationStack(t *testing.T) stack {
 	t.Helper()
-	brokers, metricsURL, envFile := os.Getenv("KAFKA_TEST_BROKERS"), os.Getenv("PERSIST_TEST_METRICS_URL"), os.Getenv("INGEST_TEST_ENV_FILE")
-	for name, v := range map[string]string{"KAFKA_TEST_BROKERS": brokers, "PERSIST_TEST_METRICS_URL": metricsURL, "INGEST_TEST_ENV_FILE": envFile} {
+	brokers, promURL, envFile := os.Getenv("KAFKA_TEST_BROKERS"), os.Getenv("PERSIST_TEST_PROMETHEUS_URL"), os.Getenv("INGEST_TEST_ENV_FILE")
+	for name, v := range map[string]string{"KAFKA_TEST_BROKERS": brokers, "PERSIST_TEST_PROMETHEUS_URL": promURL, "INGEST_TEST_ENV_FILE": envFile} {
 		if v == "" {
 			t.Skipf("%s isn't set: these tests need the stack from `make up`; run `make test-integration`", name)
 		}
@@ -69,7 +70,49 @@ func integrationStack(t *testing.T) stack {
 		t.Fatal(err)
 	}
 	t.Cleanup(kafka.Close)
-	return stack{brokers: strings.Split(brokers, ","), kafka: kafka, db: db, metricsURL: metricsURL}
+	s := stack{brokers: strings.Split(brokers, ","), kafka: kafka, db: db, promURL: promURL}
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		// Every instance Prometheus knows of answered its last scrape.
+		up, ok, err := s.query(`min(up{job="persist"})`)
+		if err == nil && ok && up == 1 {
+			return s
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Prometheus at %s doesn't see persist up (got %v, %v): %v", s.promURL, up, ok, err)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// query runs an instant PromQL query that returns at most one series, and
+// returns its value; ok is false if it returned none.
+func (s stack) query(q string) (v float64, ok bool, err error) {
+	resp, err := http.Get(s.promURL + "/api/v1/query?query=" + url.QueryEscape(q)) //nolint:gosec,noctx // test URL from the environment
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var body struct {
+		Data struct {
+			Result []struct {
+				Value [2]any `json:"value"`
+			} `json:"result"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return 0, false, err
+	}
+	switch len(body.Data.Result) {
+	case 0:
+		return 0, false, nil
+	case 1:
+	default:
+		return 0, false, fmt.Errorf("%s returned %d series, want one", q, len(body.Data.Result))
+	}
+	str, _ := body.Data.Result[0].Value[1].(string)
+	v, err = strconv.ParseFloat(str, 64)
+	return v, err == nil, err
 }
 
 // readEnvFile parses KEY=value lines, ignoring comments and blank lines.
@@ -115,25 +158,38 @@ func (s stack) rows(t *testing.T, device string, want int) int {
 	}
 }
 
-// metric returns the value of one sample line from /metrics, or 0 if absent.
+// metric returns sample, a PromQL selector, summed over the persist instances
+// Prometheus scrapes (0 if absent), as of a scrape of each that started after
+// the call: so it counts every record they handled before it. The instances
+// must stay the same for the length of a test: one Prometheus hasn't found yet
+// isn't counted, and one removed takes its counts with it.
 func (s stack) metric(t *testing.T, sample string) float64 {
 	t.Helper()
-	resp, err := http.Get(s.metricsURL + "/metrics") //nolint:gosec,noctx // test URL from the environment
-	if err != nil {
-		t.Fatal(err)
+	// Prometheus's clock, which its scrape times are on, not this machine's
+	// (Docker may run in a VM whose clock drifts).
+	since, ok, err := s.query("vector(time())")
+	if err != nil || !ok {
+		t.Fatalf("no time from Prometheus (error: %v)", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	sc := bufio.NewScanner(resp.Body)
-	for sc.Scan() {
-		if v, ok := strings.CutPrefix(sc.Text(), sample+" "); ok {
-			f, err := strconv.ParseFloat(v, 64)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		// The oldest of the instances' last scrapes.
+		scraped, ok, err := s.query(`min(timestamp(up{job="persist"}))`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok && scraped > since {
+			v, _, err := s.query("sum(" + sample + ")")
 			if err != nil {
 				t.Fatal(err)
 			}
-			return f
+			return v
 		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Prometheus hasn't scraped every persist instance in 30 s")
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
-	return 0
 }
 
 // testDevice returns a device ID no other test or simulator uses, and deletes
