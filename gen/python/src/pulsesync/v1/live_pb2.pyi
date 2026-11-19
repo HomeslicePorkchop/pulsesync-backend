@@ -32,19 +32,23 @@ class LiveSubscribe(_message.Message):
     def __init__(self, patient_ids: _Optional[_Iterable[str]] = ..., wards: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class LiveEvent(_message.Message):
-    __slots__ = ("telemetry", "alert", "device_status", "subscribed")
+    __slots__ = ("telemetry", "alert", "device_status", "subscribed", "alert_cleared")
     TELEMETRY_FIELD_NUMBER: _ClassVar[int]
     ALERT_FIELD_NUMBER: _ClassVar[int]
     DEVICE_STATUS_FIELD_NUMBER: _ClassVar[int]
     SUBSCRIBED_FIELD_NUMBER: _ClassVar[int]
+    ALERT_CLEARED_FIELD_NUMBER: _ClassVar[int]
     telemetry: _telemetry_pb2.TelemetryFrame
     alert: _alert_pb2.Alert
     device_status: _device_status_pb2.DeviceStatus
     subscribed: LiveSubscribed
-    def __init__(self, telemetry: _Optional[_Union[_telemetry_pb2.TelemetryFrame, _Mapping]] = ..., alert: _Optional[_Union[_alert_pb2.Alert, _Mapping]] = ..., device_status: _Optional[_Union[_device_status_pb2.DeviceStatus, _Mapping]] = ..., subscribed: _Optional[_Union[LiveSubscribed, _Mapping]] = ...) -> None: ...
+    alert_cleared: _alert_pb2.AlertCleared
+    def __init__(self, telemetry: _Optional[_Union[_telemetry_pb2.TelemetryFrame, _Mapping]] = ..., alert: _Optional[_Union[_alert_pb2.Alert, _Mapping]] = ..., device_status: _Optional[_Union[_device_status_pb2.DeviceStatus, _Mapping]] = ..., subscribed: _Optional[_Union[LiveSubscribed, _Mapping]] = ..., alert_cleared: _Optional[_Union[_alert_pb2.AlertCleared, _Mapping]] = ...) -> None: ...
 
 class LiveSubscribed(_message.Message):
-    __slots__ = ("patient_ids",)
+    __slots__ = ("patient_ids", "open_alerts")
     PATIENT_IDS_FIELD_NUMBER: _ClassVar[int]
+    OPEN_ALERTS_FIELD_NUMBER: _ClassVar[int]
     patient_ids: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, patient_ids: _Optional[_Iterable[str]] = ...) -> None: ...
+    open_alerts: _containers.RepeatedCompositeFieldContainer[_alert_pb2.Alert]
+    def __init__(self, patient_ids: _Optional[_Iterable[str]] = ..., open_alerts: _Optional[_Iterable[_Union[_alert_pb2.Alert, _Mapping]]] = ...) -> None: ...

@@ -231,7 +231,14 @@ class LiveSubscribe extends $pb.GeneratedMessage {
   $pb.PbList<$core.String> get wards => $_getList(1);
 }
 
-enum LiveEvent_Event { telemetry, alert, deviceStatus, subscribed, notSet }
+enum LiveEvent_Event {
+  telemetry,
+  alert,
+  deviceStatus,
+  subscribed,
+  alertCleared,
+  notSet
+}
 
 /// LiveEvent is a message from the API's live feed to a client.
 class LiveEvent extends $pb.GeneratedMessage {
@@ -240,12 +247,14 @@ class LiveEvent extends $pb.GeneratedMessage {
     $1.Alert? alert,
     $2.DeviceStatus? deviceStatus,
     LiveSubscribed? subscribed,
+    $1.AlertCleared? alertCleared,
   }) {
     final result = LiveEvent._();
     if (telemetry != null) result.telemetry = telemetry;
     if (alert != null) result.alert = alert;
     if (deviceStatus != null) result.deviceStatus = deviceStatus;
     if (subscribed != null) result.subscribed = subscribed;
+    if (alertCleared != null) result.alertCleared = alertCleared;
     return result;
   }
 
@@ -263,13 +272,14 @@ class LiveEvent extends $pb.GeneratedMessage {
     2: LiveEvent_Event.alert,
     3: LiveEvent_Event.deviceStatus,
     4: LiveEvent_Event.subscribed,
+    5: LiveEvent_Event.alertCleared,
     0: LiveEvent_Event.notSet
   };
   static final $pb.BuilderInfo _i = $pb.BuilderInfo(
       _omitMessageNames ? '' : 'LiveEvent',
       package: const $pb.PackageName(_omitMessageNames ? '' : 'pulsesync.v1'),
       createEmptyInstance: LiveEvent.$_createMessage)
-    ..oo(0, [1, 2, 3, 4])
+    ..oo(0, [1, 2, 3, 4, 5])
     ..aOM<$0.TelemetryFrame>(1, _omitFieldNames ? '' : 'telemetry',
         subBuilder: $0.TelemetryFrame.$_createMessage)
     ..aOM<$1.Alert>(2, _omitFieldNames ? '' : 'alert',
@@ -278,6 +288,8 @@ class LiveEvent extends $pb.GeneratedMessage {
         subBuilder: $2.DeviceStatus.$_createMessage)
     ..aOM<LiveSubscribed>(4, _omitFieldNames ? '' : 'subscribed',
         subBuilder: LiveSubscribed.$_createMessage)
+    ..aOM<$1.AlertCleared>(5, _omitFieldNames ? '' : 'alertCleared',
+        subBuilder: $1.AlertCleared.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -304,11 +316,13 @@ class LiveEvent extends $pb.GeneratedMessage {
   @$pb.TagNumber(2)
   @$pb.TagNumber(3)
   @$pb.TagNumber(4)
+  @$pb.TagNumber(5)
   LiveEvent_Event whichEvent() => _LiveEvent_EventByTag[$_whichOneof(0)]!;
   @$pb.TagNumber(1)
   @$pb.TagNumber(2)
   @$pb.TagNumber(3)
   @$pb.TagNumber(4)
+  @$pb.TagNumber(5)
   void clearEvent() => $_clearField($_whichOneof(0));
 
   /// A validated frame from a subscribed patient's device.
@@ -358,16 +372,32 @@ class LiveEvent extends $pb.GeneratedMessage {
   void clearSubscribed() => $_clearField(4);
   @$pb.TagNumber(4)
   LiveSubscribed ensureSubscribed() => $_ensure(3);
+
+  /// A subscribed patient's alert condition closed.
+  @$pb.TagNumber(5)
+  $1.AlertCleared get alertCleared => $_getN(4);
+  @$pb.TagNumber(5)
+  set alertCleared($1.AlertCleared value) => $_setField(5, value);
+  @$pb.TagNumber(5)
+  $core.bool hasAlertCleared() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearAlertCleared() => $_clearField(5);
+  @$pb.TagNumber(5)
+  $1.AlertCleared ensureAlertCleared() => $_ensure(4);
 }
 
 /// LiveSubscribed confirms the connection's subscriptions after an auth or
-/// subscribe request: the patients it currently receives events for.
+/// subscribe request: the patients it currently receives events for, and
+/// their alert conditions open at that moment. Every event after it is newer
+/// than this state.
 class LiveSubscribed extends $pb.GeneratedMessage {
   factory LiveSubscribed({
     $core.Iterable<$core.String>? patientIds,
+    $core.Iterable<$1.Alert>? openAlerts,
   }) {
     final result = LiveSubscribed._();
     if (patientIds != null) result.patientIds.addAll(patientIds);
+    if (openAlerts != null) result.openAlerts.addAll(openAlerts);
     return result;
   }
 
@@ -385,6 +415,8 @@ class LiveSubscribed extends $pb.GeneratedMessage {
       package: const $pb.PackageName(_omitMessageNames ? '' : 'pulsesync.v1'),
       createEmptyInstance: LiveSubscribed.$_createMessage)
     ..pPS(1, _omitFieldNames ? '' : 'patientIds')
+    ..pPM<$1.Alert>(2, _omitFieldNames ? '' : 'openAlerts',
+        subBuilder: $1.Alert.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -411,6 +443,13 @@ class LiveSubscribed extends $pb.GeneratedMessage {
 
   @$pb.TagNumber(1)
   $pb.PbList<$core.String> get patientIds => $_getList(0);
+
+  /// The latest alert of each open condition of those patients, one per
+  /// condition (patient, metric, severity and window). A later AlertCleared
+  /// with the same alert_id closes it; a later Alert for the same condition
+  /// replaces it.
+  @$pb.TagNumber(2)
+  $pb.PbList<$1.Alert> get openAlerts => $_getList(1);
 }
 
 const $core.bool _omitFieldNames =

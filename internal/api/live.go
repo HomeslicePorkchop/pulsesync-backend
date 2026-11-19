@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,9 +13,11 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/telemetry"
@@ -24,6 +27,7 @@ import (
 const (
 	telemetryTopic    = "telemetry"
 	alertsTopic       = "alerts"
+	clearsTopic       = "alert-clears"
 	deviceStatusTopic = "device-status"
 )
 
@@ -126,18 +130,193 @@ func (c *liveConn) close(r closeReason) {
 	}
 }
 
-// hub routes events from Kafka to the connections subscribed to them.
+// hub routes events from Kafka to the connections subscribed to them, and
+// keeps the open alert conditions for acks to report (#36).
 type hub struct {
 	mu    sync.RWMutex
 	conns map[*liveConn]struct{}
 	dir   atomic.Pointer[directory]
 	m     *metrics
+
+	// alertsMu orders changes to open with the events that report them, and
+	// with acks: an ack reports open as it was when it was queued, and every
+	// alert or clear queued after it is newer.
+	alertsMu sync.Mutex
+	// open holds each patient's open conditions' latest alerts.
+	open map[string]map[condition]openAlert
+	// closed holds the alerts cleared within the lookback, by alert_id, so
+	// an alert handled after its own clear doesn't reopen its condition:
+	// Kafka keeps no order between the alerts and clears topics.
+	closed map[string]closedAlert
+	// lookback is how long a condition stays open without a newer alert, in
+	// case its clear never comes (Config.OpenAlertsLookback).
+	lookback time.Duration
+	now      func() time.Time
 }
 
-func newHub(m *metrics) *hub {
-	h := &hub{conns: map[*liveConn]struct{}{}, m: m}
+// condition identifies an alert condition within a patient's, as the
+// workers' rules do.
+type condition struct {
+	metric   pulsesyncv1.Metric
+	severity pulsesyncv1.Severity
+	window   time.Duration
+}
+
+func conditionOf(metric pulsesyncv1.Metric, severity pulsesyncv1.Severity, window *durationpb.Duration) condition {
+	return condition{metric, severity, window.AsDuration()}
+}
+
+// openAlert is an open condition's latest alert, and when it was published.
+type openAlert struct {
+	alert *pulsesyncv1.Alert
+	at    time.Time
+}
+
+// closedAlert is a cleared alert's clear event, when it was published, and
+// when the workers closed the condition.
+type closedAlert struct {
+	e         liveEvent
+	at        time.Time
+	clearedAt time.Time
+}
+
+func newHub(m *metrics, lookback time.Duration) *hub {
+	h := &hub{
+		conns: map[*liveConn]struct{}{}, m: m, open: map[string]map[condition]openAlert{}, closed: map[string]closedAlert{},
+		lookback: lookback, now: time.Now,
+	}
 	h.dir.Store(&directory{})
 	return h
+}
+
+// alerted records a's condition as open, as of at, and sends the event to
+// subscribers if live. If a was cleared already, its condition is closed,
+// and subscribers are sent the clear again after it.
+func (h *hub) alerted(a *pulsesyncv1.Alert, at time.Time, e liveEvent, live bool) {
+	h.alertsMu.Lock()
+	defer h.alertsMu.Unlock()
+	if cl, ok := h.closed[a.GetAlertId()]; ok {
+		// a's clear closed the condition, so an alert holding it from
+		// before the close (one a replaced) is closed too. One detected
+		// after it reopened the condition: a's produce may have been held up
+		// past its close, landing after the newer alert. detected_at is the
+		// worker's clock and cleared_at Redis's, but a replaced alert is a
+		// renotify time or more older than the close.
+		cond := conditionOf(a.GetMetric(), a.GetSeverity(), a.GetWindow())
+		byCondition := h.open[a.GetPatientId()]
+		if o, ok := byCondition[cond]; ok && o.alert.GetHops().GetDetectedAt().AsTime().Before(cl.clearedAt) {
+			delete(byCondition, cond)
+			if len(byCondition) == 0 {
+				delete(h.open, a.GetPatientId())
+			}
+		}
+		if live {
+			h.publish(e)
+			h.publish(cl.e)
+		}
+		return
+	}
+	byCondition := h.open[a.GetPatientId()]
+	if byCondition == nil {
+		byCondition = map[condition]openAlert{}
+		h.open[a.GetPatientId()] = byCondition
+	}
+	byCondition[conditionOf(a.GetMetric(), a.GetSeverity(), a.GetWindow())] = openAlert{a, at}
+	if live {
+		h.publish(e)
+	}
+}
+
+// cleared records c's alert as cleared, as of at, closes its condition if
+// that's still the alert holding it, and sends the event to subscribers if
+// live. A clear for a condition a newer alert reopened is sent too; clients
+// ignore it. It reports false, sending nothing, for a repeated clear.
+func (h *hub) cleared(c *pulsesyncv1.AlertCleared, at time.Time, e liveEvent, live bool) bool {
+	h.alertsMu.Lock()
+	defer h.alertsMu.Unlock()
+	if _, ok := h.closed[c.GetAlertId()]; ok {
+		return false
+	}
+	h.closed[c.GetAlertId()] = closedAlert{e, at, c.GetClearedAt().AsTime()}
+	cond := conditionOf(c.GetMetric(), c.GetSeverity(), c.GetWindow())
+	byCondition := h.open[c.GetPatientId()]
+	if o, ok := byCondition[cond]; ok && o.alert.GetAlertId() == c.GetAlertId() {
+		delete(byCondition, cond)
+		if len(byCondition) == 0 {
+			delete(h.open, c.GetPatientId())
+		}
+	}
+	if live {
+		h.publish(e)
+	}
+	return true
+}
+
+// pruneOpen drops conditions with no alert within the lookback, and the
+// clears from before it.
+func (h *hub) pruneOpen() {
+	now := h.now()
+	h.alertsMu.Lock()
+	defer h.alertsMu.Unlock()
+	for patient, byCondition := range h.open {
+		for cond, o := range byCondition {
+			if now.Sub(o.at) > h.lookback {
+				delete(byCondition, cond)
+			}
+		}
+		if len(byCondition) == 0 {
+			delete(h.open, patient)
+		}
+	}
+	for id, cl := range h.closed {
+		if now.Sub(cl.at) > h.lookback {
+			delete(h.closed, id)
+		}
+	}
+}
+
+// openAlerts returns the patients' open conditions' latest alerts, by
+// patient, metric, severity and window. The caller holds alertsMu.
+func (h *hub) openAlerts(patientIDs []string) []*pulsesyncv1.Alert {
+	now := h.now()
+	var out []*pulsesyncv1.Alert
+	for _, id := range patientIDs {
+		byCondition := h.open[id]
+		conds := make([]condition, 0, len(byCondition))
+		for cond, o := range byCondition {
+			if now.Sub(o.at) <= h.lookback {
+				conds = append(conds, cond)
+			}
+		}
+		slices.SortFunc(conds, func(a, b condition) int {
+			return cmp.Or(cmp.Compare(a.metric, b.metric), cmp.Compare(a.severity, b.severity), cmp.Compare(a.window, b.window))
+		})
+		for _, cond := range conds {
+			out = append(out, byCondition[cond].alert)
+		}
+	}
+	return out
+}
+
+// acknowledge queues the ack to an auth or subscribe request: the patients s
+// covers and their open conditions. With apply, it then makes s the
+// connection's subscriptions, so their events are queued after the ack.
+// Walking the directory for s's wards is done before taking alertsMu, which
+// holds up every alert and clear.
+func (h *hub) acknowledge(c *liveConn, s *pulsesyncv1.LiveSubscribe, apply bool) error {
+	ids := h.patientsFor(s)
+	h.alertsMu.Lock()
+	defer h.alertsMu.Unlock()
+	b, err := protojson.Marshal(subscribed(ids, h.openAlerts(ids)))
+	if err != nil {
+		return err
+	}
+	// A full queue closes the connection; there's nothing more to do here.
+	c.send(b)
+	if apply {
+		c.subscribe(s)
+	}
+	return nil
 }
 
 func (h *hub) add(c *liveConn) {
@@ -190,7 +369,9 @@ func (h *hub) patientsFor(s *pulsesyncv1.LiveSubscribe) []string {
 	return slices.Compact(ids)
 }
 
-// feed turns Kafka records into live events.
+// feed turns Kafka records into live events. It's run with two clients: one
+// for telemetry and device status from the newest record, one for alerts
+// and clears from the lookback (see Run).
 type feed struct {
 	hub     *hub
 	maxSkew time.Duration
@@ -198,10 +379,72 @@ type feed struct {
 	m       *metrics
 	log     *slog.Logger
 
-	// alerts already sent, by alert_id, and when; only the consumer
-	// goroutine uses it.
+	// alerts already sent, by alert_id, and when; only the goroutine
+	// consuming the alerts topic uses it, as it does replay.
 	alerts map[string]time.Time
 	pruned time.Time
+	// replay, if set, tracks reading the alerts and clears published before
+	// the API started. Those only rebuild the open conditions; clients
+	// aren't sent them.
+	replay *replay
+}
+
+// replay tracks the feed reading every alert and clear published before the
+// API started, from the lookback on (see startFeed).
+type replay struct {
+	// ends is each partition's end offset at startup: records from it on
+	// are live.
+	ends map[string]map[int32]int64
+	// last is the offset of each partition's last record to read; a
+	// partition is deleted once it's read.
+	last map[string]map[int32]int64
+	done chan struct{}
+}
+
+// newReplay tracks reading each partition from its offset in starts up to
+// its end offset in ends.
+func newReplay(starts, ends kadm.ListedOffsets) *replay {
+	r := &replay{ends: map[string]map[int32]int64{}, last: map[string]map[int32]int64{}, done: make(chan struct{})}
+	ends.Each(func(end kadm.ListedOffset) {
+		if r.ends[end.Topic] == nil {
+			r.ends[end.Topic] = map[int32]int64{}
+		}
+		r.ends[end.Topic][end.Partition] = end.Offset
+		if s, ok := starts.Lookup(end.Topic, end.Partition); ok && s.Offset >= end.Offset {
+			return // nothing to read
+		}
+		if r.last[end.Topic] == nil {
+			r.last[end.Topic] = map[int32]int64{}
+		}
+		r.last[end.Topic][end.Partition] = end.Offset - 1
+	})
+	r.check()
+	return r
+}
+
+// saw notes that the feed has handled rec. It relies on every offset up to
+// the end holding a record, so it would wait forever on a transaction's
+// control records; the workers don't produce in transactions.
+func (r *replay) saw(rec *kgo.Record) {
+	last, ok := r.last[rec.Topic][rec.Partition]
+	if !ok || rec.Offset < last {
+		return
+	}
+	delete(r.last[rec.Topic], rec.Partition)
+	if len(r.last[rec.Topic]) == 0 {
+		delete(r.last, rec.Topic)
+	}
+	r.check()
+}
+
+func (r *replay) check() {
+	if len(r.last) == 0 {
+		select {
+		case <-r.done:
+		default:
+			close(r.done)
+		}
+	}
 }
 
 func newFeed(h *hub, maxSkew time.Duration, m *metrics, log *slog.Logger) *feed {
@@ -223,6 +466,9 @@ func (f *feed) run(ctx context.Context, kafka *kgo.Client) {
 }
 
 func (f *feed) handle(r *kgo.Record) {
+	if f.replay != nil && (r.Topic == alertsTopic || r.Topic == clearsTopic) {
+		defer f.replay.saw(r)
+	}
 	var ev *pulsesyncv1.LiveEvent
 	var patientID string
 	now := f.now()
@@ -246,8 +492,27 @@ func (f *feed) handle(r *kgo.Record) {
 			f.m.liveDuplicates.Inc()
 			return
 		}
-		patientID = a.GetPatientId()
-		ev = &pulsesyncv1.LiveEvent{Event: &pulsesyncv1.LiveEvent_Alert{Alert: &a}}
+		e, ok := f.encode(r.Topic, a.GetPatientId(), &pulsesyncv1.LiveEvent{Event: &pulsesyncv1.LiveEvent_Alert{Alert: &a}})
+		if ok {
+			at, live := f.at(r, now)
+			f.hub.alerted(&a, at, e, live)
+		}
+		return
+	case clearsTopic:
+		var c pulsesyncv1.AlertCleared
+		if err := proto.Unmarshal(r.Value, &c); err != nil || c.GetAlertId() == "" || c.GetPatientId() == "" {
+			f.m.liveInvalid.WithLabelValues(r.Topic, "malformed").Inc()
+			return
+		}
+		e, ok := f.encode(r.Topic, c.GetPatientId(), &pulsesyncv1.LiveEvent{Event: &pulsesyncv1.LiveEvent_AlertCleared{AlertCleared: &c}})
+		if !ok {
+			return
+		}
+		if at, live := f.at(r, now); !f.hub.cleared(&c, at, e, live) {
+			// A repeated clear (a retried close): nothing to tell clients.
+			f.m.liveInvalid.WithLabelValues(r.Topic, "repeated").Inc()
+		}
+		return
 	case deviceStatusTopic:
 		var s pulsesyncv1.DeviceStatus
 		if err := proto.Unmarshal(r.Value, &s); err != nil || s.GetDeviceId() == "" {
@@ -263,12 +528,32 @@ func (f *feed) handle(r *kgo.Record) {
 	default:
 		return
 	}
+	if e, ok := f.encode(r.Topic, patientID, ev); ok {
+		f.hub.publish(e)
+	}
+}
+
+func (f *feed) encode(kind, patientID string, ev *pulsesyncv1.LiveEvent) (liveEvent, bool) {
 	b, err := protojson.Marshal(ev)
 	if err != nil {
 		f.log.Error("encode live event", slog.Any("error", err))
-		return
+		return liveEvent{}, false
 	}
-	f.hub.publish(liveEvent{kind: r.Topic, patientID: patientID, data: b})
+	return liveEvent{kind: kind, patientID: patientID, data: b}, true
+}
+
+// at returns when r was published, for the lookback, and whether it's to be
+// sent to clients, not just recorded: it was published after the API
+// started. That's decided by offset, not by the producer's clock; a live
+// record is dated now, and an older one by its timestamp, but no later.
+func (f *feed) at(r *kgo.Record, now time.Time) (time.Time, bool) {
+	if f.replay == nil || r.Offset >= f.replay.ends[r.Topic][r.Partition] {
+		return now, true
+	}
+	if r.Timestamp.After(now) {
+		return now, false
+	}
+	return r.Timestamp, false
 }
 
 // seen reports whether an alert was already sent, and remembers it.
@@ -279,6 +564,7 @@ func (f *feed) seen(alertID string, now time.Time) bool {
 				delete(f.alerts, id)
 			}
 		}
+		f.hub.pruneOpen()
 		f.pruned = now
 	}
 	if at, ok := f.alerts[alertID]; ok && now.Sub(at) <= alertMemory {
@@ -385,15 +671,6 @@ func (l *live) serve(ctx context.Context, ws *websocket.Conn) closeReason {
 	}()
 	ping := time.NewTicker(pingInterval)
 	defer ping.Stop()
-	write := func(ev *pulsesyncv1.LiveEvent) error {
-		b, err := protojson.Marshal(ev)
-		if err != nil {
-			return err
-		}
-		wctx, cancel := context.WithTimeout(ctx, writeTimeout)
-		defer cancel()
-		return ws.Write(wctx, websocket.MessageText, b)
-	}
 	defer func() {
 		if p.uid != "" {
 			l.hub.remove(c)
@@ -457,8 +734,8 @@ func (l *live) serve(ctx context.Context, ws *websocket.Conn) closeReason {
 				// expiry; so does the feed.
 				expiry = time.NewTimer(time.Until(p.expires.Add(tokenLeeway)))
 				expired = expiry.C
-				if err := write(subscribed(l.hub.patientsFor(c.current()))); err != nil {
-					return closeReason{websocket.StatusGoingAway, "", "write_failed"}
+				if err := l.hub.acknowledge(c, c.current(), false); err != nil {
+					return closeReason{websocket.StatusInternalError, "", "write_failed"}
 				}
 				continue
 			}
@@ -469,9 +746,8 @@ func (l *live) serve(ctx context.Context, ws *websocket.Conn) closeReason {
 			if !validSubscription(s) {
 				return closeReason{closeBadRequest, "too many or invalid patient IDs or wards", "bad_request"}
 			}
-			c.subscribe(s)
-			if err := write(subscribed(l.hub.patientsFor(s))); err != nil {
-				return closeReason{websocket.StatusGoingAway, "", "write_failed"}
+			if err := l.hub.acknowledge(c, s, true); err != nil {
+				return closeReason{websocket.StatusInternalError, "", "write_failed"}
 			}
 		}
 	}
@@ -491,8 +767,8 @@ func (c *liveConn) current() *pulsesyncv1.LiveSubscribe {
 	return s
 }
 
-func subscribed(patientIDs []string) *pulsesyncv1.LiveEvent {
-	return &pulsesyncv1.LiveEvent{Event: &pulsesyncv1.LiveEvent_Subscribed{Subscribed: &pulsesyncv1.LiveSubscribed{PatientIds: patientIDs}}}
+func subscribed(patientIDs []string, open []*pulsesyncv1.Alert) *pulsesyncv1.LiveEvent {
+	return &pulsesyncv1.LiveEvent{Event: &pulsesyncv1.LiveEvent_Subscribed{Subscribed: &pulsesyncv1.LiveSubscribed{PatientIds: patientIDs, OpenAlerts: open}}}
 }
 
 func validSubscription(s *pulsesyncv1.LiveSubscribe) bool {

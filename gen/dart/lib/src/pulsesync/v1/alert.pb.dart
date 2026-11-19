@@ -179,6 +179,139 @@ class Alert extends $pb.GeneratedMessage {
   HopTimestamps ensureHops() => $_ensure(7);
 }
 
+/// AlertCleared says a patient's alert condition has closed: no reading has
+/// breached its rule for the workers' clear-after time (WORKERS_ALERT_CLEAR_AFTER).
+/// The stream workers publish it to the alert-clears topic, and the API
+/// forwards it to the live feed. The condition is the one alert_id belongs
+/// to: the patient, metric, severity and window repeat that alert's.
+class AlertCleared extends $pb.GeneratedMessage {
+  factory AlertCleared({
+    $core.String? alertId,
+    $core.String? patientId,
+    Metric? metric,
+    Severity? severity,
+    $0.Duration? window,
+    $1.Timestamp? clearedAt,
+  }) {
+    final result = AlertCleared._();
+    if (alertId != null) result.alertId = alertId;
+    if (patientId != null) result.patientId = patientId;
+    if (metric != null) result.metric = metric;
+    if (severity != null) result.severity = severity;
+    if (window != null) result.window = window;
+    if (clearedAt != null) result.clearedAt = clearedAt;
+    return result;
+  }
+
+  AlertCleared._();
+
+  factory AlertCleared.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      AlertCleared()..mergeFromBuffer(data, registry);
+  factory AlertCleared.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      AlertCleared()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'AlertCleared',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'pulsesync.v1'),
+      createEmptyInstance: AlertCleared.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'alertId')
+    ..aOS(2, _omitFieldNames ? '' : 'patientId')
+    ..aE<Metric>(3, _omitFieldNames ? '' : 'metric', enumValues: Metric.values)
+    ..aE<Severity>(4, _omitFieldNames ? '' : 'severity',
+        enumValues: Severity.values)
+    ..aOM<$0.Duration>(5, _omitFieldNames ? '' : 'window',
+        subBuilder: $0.Duration.$_createMessage)
+    ..aOM<$1.Timestamp>(6, _omitFieldNames ? '' : 'clearedAt',
+        subBuilder: $1.Timestamp.$_createMessage)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  AlertCleared clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  AlertCleared copyWith(void Function(AlertCleared) updates) =>
+      super.copyWith((message) => updates(message as AlertCleared))
+          as AlertCleared;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use AlertCleared() / AlertCleared.new instead')
+  static AlertCleared create() => AlertCleared._();
+  static $pb.GeneratedMessage $_createMessage() => AlertCleared._();
+  @$core.override
+  AlertCleared createEmptyInstance() => AlertCleared._();
+  @$core.pragma('dart2js:noInline')
+  static AlertCleared getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<AlertCleared>(
+          AlertCleared.$_createMessage);
+  static AlertCleared? _defaultInstance;
+
+  /// The condition's latest alert (a still-open condition alerts again every
+  /// WORKERS_ALERT_RENOTIFY, under a new alert_id).
+  @$pb.TagNumber(1)
+  $core.String get alertId => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set alertId($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasAlertId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearAlertId() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.String get patientId => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set patientId($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasPatientId() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearPatientId() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  Metric get metric => $_getN(2);
+  @$pb.TagNumber(3)
+  set metric(Metric value) => $_setField(3, value);
+  @$pb.TagNumber(3)
+  $core.bool hasMetric() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearMetric() => $_clearField(3);
+
+  @$pb.TagNumber(4)
+  Severity get severity => $_getN(3);
+  @$pb.TagNumber(4)
+  set severity(Severity value) => $_setField(4, value);
+  @$pb.TagNumber(4)
+  $core.bool hasSeverity() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearSeverity() => $_clearField(4);
+
+  /// Unset for instant rules, as in Alert.
+  @$pb.TagNumber(5)
+  $0.Duration get window => $_getN(4);
+  @$pb.TagNumber(5)
+  set window($0.Duration value) => $_setField(5, value);
+  @$pb.TagNumber(5)
+  $core.bool hasWindow() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearWindow() => $_clearField(5);
+  @$pb.TagNumber(5)
+  $0.Duration ensureWindow() => $_ensure(4);
+
+  /// When the workers closed the condition.
+  @$pb.TagNumber(6)
+  $1.Timestamp get clearedAt => $_getN(5);
+  @$pb.TagNumber(6)
+  set clearedAt($1.Timestamp value) => $_setField(6, value);
+  @$pb.TagNumber(6)
+  $core.bool hasClearedAt() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearClearedAt() => $_clearField(6);
+  @$pb.TagNumber(6)
+  $1.Timestamp ensureClearedAt() => $_ensure(5);
+}
+
 /// HopTimestamps records when a triggering frame and its alert passed each hop
 /// between the simulator and the caregiver's phone. Each hop sets its own field.
 class HopTimestamps extends $pb.GeneratedMessage {

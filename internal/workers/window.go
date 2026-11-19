@@ -65,11 +65,14 @@ type Windows struct {
 	length time.Duration
 	// maxReadings caps each window, keeping the newest.
 	maxReadings int64
+	// conditions is the open conditions' sorted set, conditionsKey; the
+	// integration tests use their own, out of the running workers' way.
+	conditions string
 }
 
 // NewWindows returns windows of the given length stored in rdb.
 func NewWindows(rdb redis.Cmdable, length time.Duration) *Windows {
-	return &Windows{rdb: rdb, length: length, maxReadings: int64(math.Ceil(length.Seconds() * maxRate))}
+	return &Windows{rdb: rdb, length: length, maxReadings: int64(math.Ceil(length.Seconds() * maxRate)), conditions: conditionsKey}
 }
 
 // key returns a window's key. The patient ID is a hash tag, so all of a
@@ -248,43 +251,79 @@ func samplesOf(zs []redis.Z) ([]Sample, error) {
 	return samples, nil
 }
 
+// conditionsKey is a sorted set of the open alert conditions' keys, scored
+// by when each closes (Redis's clock, ms): its last breach plus clearAfter.
+// The closer (see closer.go) closes those past their score. Scripts that
+// touch it and a condition key at once need a single Redis, not Redis
+// Cluster, where the two can be in different slots (#36).
+const conditionsKey = "alert-conditions"
+
+// conditionGrace is how long a condition key outlives its close time. The
+// closer needs the key, which holds the alert ID its AlertCleared names;
+// the TTL only cleans up after workers that are all down.
+const conditionGrace = time.Hour
+
 // claimScript decides one claim atomically. The condition key holds
-// "<pending|sent>:<alert_id>:<claimed at, ms>". A claim is granted, and the
-// key set to "pending:<its alert_id>:<now>", if no condition is open, if the
-// open condition's alert is still unpublished after takeOver ms (its worker
-// died or shut down before Kafka acknowledged it), or if its alert was
-// claimed more than renotify ms ago (the condition is still going on, so it
-// alerts again). It's also granted, leaving the key as it is, if the key
-// holds the claim's own alert ID: the triggering frame redelivered, whose
-// alert must be published again in case the first attempt never was. Every
-// claim refreshes the key's TTL to clearAfter ms, so a condition stays open
-// while breaches keep arriving.
+// "<pending|sent|closing>:<alert_id>:<claimed at, ms>", and conditionsKey its
+// close time. A claim is granted, and the key set to "pending:<its
+// alert_id>:<now>", if no condition is open, if the open condition's alert is
+// still unpublished after takeOver ms (its worker died or shut down before
+// Kafka acknowledged it), or if its alert was claimed more than renotify ms
+// ago (the condition is still going on, so it alerts again). It's also
+// granted, leaving the key as it is, if the key holds the claim's own alert
+// ID: the triggering frame redelivered, whose alert must be published again
+// in case the first attempt never was. Every claim on an open condition moves
+// its close time to clearAfter ms from now, so a condition stays open while
+// breaches keep arriving.
+//
+// A condition is closed once it's past its close time or the closer has it
+// ("closing"). A claim granted on a condition past its close time that the
+// closer hasn't reached yet returns that condition's alert ID too, for the
+// worker to publish its AlertCleared; one the closer has, it leaves to the
+// closer. A key with no close time (written before #36) counts as open.
 //
 // Ages are measured on Redis's clock, not the workers', since a patient's
 // devices can land on different workers and their clocks can disagree by
 // more than takeOver. A claim time in the future (Redis's clock stepped
 // back) counts as expired, so a condition can't stay silent.
 //
-// KEYS[1] = condition key; ARGV = alert ID, clearAfter ms, takeOver ms,
-// renotify ms.
+// KEYS[1] = condition key, KEYS[2] = conditionsKey; ARGV = alert ID,
+// clearAfter ms, takeOver ms, renotify ms, grace ms. Returns {granted (0 or
+// 1), the closed condition's alert ID or "", now ms}.
 var claimScript = redis.NewScript(`
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-local cur = redis.call('GET', KEYS[1])
-local function grant()
-  redis.call('SET', KEYS[1], 'pending:' .. ARGV[1] .. ':' .. now, 'PX', ARGV[2])
-  return 1
+local closesAt = now + tonumber(ARGV[2])
+local keep = tonumber(ARGV[2]) + tonumber(ARGV[5])
+local function hold()
+  redis.call('PEXPIRE', KEYS[1], keep)
+  redis.call('ZADD', KEYS[2], closesAt, KEYS[1])
 end
-if not cur then return grant() end
+local function grant(closed)
+  redis.call('SET', KEYS[1], 'pending:' .. ARGV[1] .. ':' .. now, 'PX', keep)
+  redis.call('ZADD', KEYS[2], closesAt, KEYS[1])
+  return {1, closed, now}
+end
+local cur = redis.call('GET', KEYS[1])
+if not cur then return grant('') end
 local state, id, at = string.match(cur, '^(%a+):(%x+):(%d+)$')
-if not state then return grant() end
-redis.call('PEXPIRE', KEYS[1], ARGV[2])
-if id == ARGV[1] then return 1 end
+if not state then return grant('') end
+local score = redis.call('ZSCORE', KEYS[2], KEYS[1])
+local open = state ~= 'closing' and (not score or tonumber(score) > now)
+if id == ARGV[1] then
+  if open then hold() end
+  return {1, '', now}
+end
+if not open then
+  if state == 'closing' then return grant('') end
+  return grant(id)
+end
+hold()
 local age = now - tonumber(at)
 if age < 0 or (state == 'pending' and age > tonumber(ARGV[3])) or (state == 'sent' and age > tonumber(ARGV[4])) then
-  return grant()
+  return grant('')
 end
-return 0
+return {0, '', now}
 `)
 
 // sentScript marks a claimed alert as published, if the condition still holds
@@ -298,28 +337,80 @@ redis.call('SET', KEYS[1], 'sent:' .. id .. ':' .. at, 'KEEPTTL')
 return 1
 `)
 
+// closingScript takes a condition past its close time for the closer: it
+// sets the key to "closing:<alert_id>:<now>" and moves the close time
+// takeOver ms on, so if the closer dies before publishing, another takes it
+// again then. A condition with no key left (its TTL ran out) is dropped.
+// KEYS[1] = condition key, KEYS[2] = conditionsKey; ARGV[1] = takeOver ms.
+// Returns {alert ID, now ms}, or nil if there's nothing to close.
+var closingScript = redis.NewScript(`
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local score = redis.call('ZSCORE', KEYS[2], KEYS[1])
+if not score or tonumber(score) > now then return false end
+local state, id = string.match(redis.call('GET', KEYS[1]) or '', '^(%a+):(%x+):%d+$')
+if not state then
+  redis.call('ZREM', KEYS[2], KEYS[1])
+  return false
+end
+redis.call('SET', KEYS[1], 'closing:' .. id .. ':' .. now, 'KEEPTTL')
+redis.call('ZADD', KEYS[2], now + tonumber(ARGV[1]), KEYS[1])
+return {id, tostring(now)}
+`)
+
+// closedScript removes a condition once its AlertCleared is published, if
+// it's still the one closing. A breach may have opened a new condition on
+// the key meanwhile, which then owns the key and its close time.
+// KEYS[1] = condition key, KEYS[2] = conditionsKey; ARGV[1] = alert ID.
+var closedScript = redis.NewScript(`
+local cur = redis.call('GET', KEYS[1])
+if cur and string.match(cur, '^closing:(%x+):') ~= ARGV[1] then return 0 end
+redis.call('DEL', KEYS[1])
+redis.call('ZREM', KEYS[2], KEYS[1])
+return 1
+`)
+
+// granted is claimScript's answer to one claim.
+type granted struct {
+	ok bool
+	// closed is the alert ID of a condition on the claim's key that had
+	// closed without the closer reaching it, or "".
+	closed string
+	// at is Redis's clock when the claim was decided.
+	at time.Time
+}
+
 // claimConditions applies claims in order, in one pipeline (see claimScript),
 // and reports which were granted. A later breach of
 // the same condition in the batch is suppressed by an earlier one.
-func (w *Windows) claimConditions(ctx context.Context, claims []claim, p claimPolicy) ([]bool, error) {
+func (w *Windows) claimConditions(ctx context.Context, claims []claim, p claimPolicy) ([]granted, error) {
 	pipe := w.rdb.Pipeline()
 	cmds := make([]*redis.Cmd, len(claims))
 	for i, c := range claims {
-		cmds[i] = claimScript.Eval(ctx, pipe, []string{c.key}, c.alertID,
-			p.clearAfter.Milliseconds(), p.takeOver.Milliseconds(), p.renotify.Milliseconds())
+		cmds[i] = claimScript.Eval(ctx, pipe, []string{c.key, w.conditions}, c.alertID,
+			p.clearAfter.Milliseconds(), p.takeOver.Milliseconds(), p.renotify.Milliseconds(), conditionGrace.Milliseconds())
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		return nil, fmt.Errorf("alert condition: %w", err)
 	}
-	send := make([]bool, len(claims))
+	out := make([]granted, len(claims))
 	for i, cmd := range cmds {
-		n, err := cmd.Int()
+		r, err := cmd.Slice()
 		if err != nil {
 			return nil, fmt.Errorf("alert condition: %w", err)
 		}
-		send[i] = n == 1
+		if len(r) != 3 {
+			return nil, errors.New("alert condition: malformed claim reply")
+		}
+		ok, okOK := r[0].(int64)
+		closed, closedOK := r[1].(string)
+		ms, msOK := r[2].(int64)
+		if !okOK || !closedOK || !msOK {
+			return nil, errors.New("alert condition: malformed claim reply")
+		}
+		out[i] = granted{ok: ok == 1, closed: closed, at: time.UnixMilli(ms).UTC()}
 	}
-	return send, nil
+	return out, nil
 }
 
 // markSent records that the claims' alerts were published, so later breaches
@@ -333,4 +424,73 @@ func (w *Windows) markSent(ctx context.Context, claims []claim) error {
 		return fmt.Errorf("alert condition: %w", err)
 	}
 	return nil
+}
+
+// closing is a condition the closer has taken: its key, its latest alert's
+// ID, and when it was taken (Redis's clock).
+type closing struct {
+	key, alertID string
+	at           time.Time
+}
+
+// takeDue takes up to limit conditions past their close time (see
+// closingScript).
+func (w *Windows) takeDue(ctx context.Context, limit int64, takeOver time.Duration) ([]closing, error) {
+	now, err := w.rdb.Time(ctx).Result()
+	if err != nil {
+		return nil, fmt.Errorf("alert condition: %w", err)
+	}
+	keys, err := w.rdb.ZRangeByScore(ctx, w.conditions, &redis.ZRangeBy{
+		Min: "-inf", Max: strconv.FormatInt(now.UnixMilli(), 10), Count: limit,
+	}).Result()
+	if err != nil || len(keys) == 0 {
+		return nil, wrapCondition(err)
+	}
+	pipe := w.rdb.Pipeline()
+	cmds := make([]*redis.Cmd, len(keys))
+	for i, k := range keys {
+		cmds[i] = closingScript.Eval(ctx, pipe, []string{k, w.conditions}, takeOver.Milliseconds())
+	}
+	// A nil reply (nothing to close) fails its command with redis.Nil, and
+	// so Exec; the other commands' replies still stand.
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+		return nil, wrapCondition(err)
+	}
+	var out []closing
+	for i, cmd := range cmds {
+		r, err := cmd.StringSlice()
+		if errors.Is(err, redis.Nil) {
+			continue
+		}
+		if err != nil {
+			return nil, wrapCondition(err)
+		}
+		if len(r) != 2 {
+			return nil, errors.New("alert condition: malformed closing reply")
+		}
+		ms, err := strconv.ParseInt(r[1], 10, 64)
+		if err != nil {
+			return nil, errors.New("alert condition: malformed closing reply")
+		}
+		out = append(out, closing{key: keys[i], alertID: r[0], at: time.UnixMilli(ms).UTC()})
+	}
+	return out, nil
+}
+
+// markClosed removes conditions whose AlertCleared is published (see
+// closedScript).
+func (w *Windows) markClosed(ctx context.Context, cs []closing) error {
+	pipe := w.rdb.Pipeline()
+	for _, c := range cs {
+		closedScript.Eval(ctx, pipe, []string{c.key, w.conditions}, c.alertID)
+	}
+	_, err := pipe.Exec(ctx)
+	return wrapCondition(err)
+}
+
+func wrapCondition(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("alert condition: %w", err)
 }

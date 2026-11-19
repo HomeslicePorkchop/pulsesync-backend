@@ -21,7 +21,7 @@ import (
 )
 
 func testHub() *hub {
-	h := newHub(newMetrics())
+	h := newHub(newMetrics(), 7*time.Minute)
 	h.dir.Store(&directory{
 		deviceToPatient: map[string]string{"dev-1": "pat-1", "dev-2": "pat-2"},
 		patientToWard:   map[string]string{"pat-2": "ICU", "pat-3": "Ward 5"},

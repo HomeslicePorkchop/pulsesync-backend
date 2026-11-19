@@ -28,10 +28,23 @@ info:
        The server replies `{"subscribed": {}}`.
     2. Send `{"subscribe": {"patientIds": [...], "wards": [...]}}` (at most
        500 patients and 20 wards) to choose what you receive; each subscribe
-       replaces the last. The reply lists the patients now covered:
-       `{"subscribed": {"patientIds": [...]}}`.
+       replaces the last. The reply lists the patients now covered and the
+       latest alert of each of their open alert conditions:
+       `{"subscribed": {"patientIds": [...], "openAlerts": [Alert, ...]}}`.
+       Every event after the reply is newer than it, so start from its
+       `openAlerts` (they replace any you held) and apply events in order.
     3. Receive `{"telemetry": TelemetryFrame}`, `{"alert": Alert}` (once per
-       alert_id) and `{"deviceStatus": DeviceStatus}` for those patients.
+       alert_id), `{"alertCleared": AlertCleared}` and
+       `{"deviceStatus": DeviceStatus}` for those patients. An alert condition
+       is a patient, metric, severity and window: an `alert` opens one, or
+       replaces its latest alert (an ongoing condition alerts again every
+       5 minutes, under a new alert_id), and an `alertCleared` closes it,
+       naming the latest alert. The workers close a condition 60 s after its
+       last breaching reading, and `alertCleared` arrives within about a
+       second of that. Ignore an `alertCleared` whose alert_id isn't the
+       condition's latest. Alerts and clears travel apart, so an `alert`
+       may come after its own `alertCleared`; the server then sends the
+       `alertCleared` again after it.
     4. Before the token expires (an hour), send a fresh `auth` for the same
        user, or the server closes the connection.
 

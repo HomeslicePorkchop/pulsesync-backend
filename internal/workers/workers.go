@@ -40,6 +40,11 @@ const Topic = "telemetry"
 // service (#10).
 const AlertsTopic = "alerts"
 
+// ClearsTopic is the Kafka topic AlertCleared messages are published to, for
+// the API's live feed (#36). It's apart from AlertsTopic so the alert
+// service never mistakes one for an alert.
+const ClearsTopic = "alert-clears"
+
 const (
 	// stepTimeout bounds one attempt at a window write, rule evaluation or
 	// alert publish, markSentTimeout one at marking alerts sent, and
@@ -51,8 +56,13 @@ const (
 	markSentTimeout = 2 * time.Second
 	commitTimeout   = 5 * time.Second
 	// claimTakeOver is how long an alert may stay claimed but unpublished
-	// before a later breach replaces it: three publish attempts.
+	// before a later breach replaces it: three publish attempts. A condition
+	// the closer took but didn't finish closing is taken again after it too.
 	claimTakeOver = 3 * stepTimeout
+	// closeInterval is how often the closer looks for conditions to close,
+	// and closeBatch the most it closes at a time.
+	closeInterval = 250 * time.Millisecond
+	closeBatch    = 100
 	// maxBackoff caps the wait between retries of a failed step.
 	maxBackoff = 5 * time.Second
 	// backlogInterval is how often the consumer group's lag is measured. Every
@@ -184,6 +194,15 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 	}
 	consumeErr := make(chan error, 1)
 	go func() { consumeErr <- c.run(runCtx) }()
+	cl := &closer{
+		take: windows.takeDue, publish: c.publish, markClosed: windows.markClosed,
+		takeOver: claimTakeOver, batch: closeBatch, stepTimeout: stepTimeout, m: m, log: log,
+	}
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		cl.run(runCtx, closeInterval)
+	}()
 
 	select {
 	case err = <-consumeErr:
@@ -191,6 +210,9 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 		stop()
 		err = errors.Join(err, <-consumeErr)
 	}
+	// The closer stops with the consumer, before the Kafka client closes.
+	stop()
+	<-closed
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if serr := srv.Shutdown(shutdownCtx); serr != nil {
@@ -204,9 +226,10 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 // Windows.Add).
 type addFunc func(ctx context.Context, frames []*pulsesyncv1.TelemetryFrame, now time.Time) (isNew []bool, capTrimmed int64, err error)
 
-// publishFunc starts publishing alerts to the alerts topic and returns a
-// channel that receives the result once Kafka acknowledges them or fails.
-type publishFunc func(alerts []*pulsesyncv1.Alert) <-chan error
+// publishFunc starts publishing alerts to the alerts topic and clears to the
+// clears topic, and returns a channel that receives the result once Kafka
+// acknowledges them all or fails.
+type publishFunc func(alerts []*pulsesyncv1.Alert, cleared []*pulsesyncv1.AlertCleared) <-chan error
 
 // consumer polls batches of frames and, for each batch, writes the frames to
 // the windows, evaluates them against the thresholds, publishes any alerts
@@ -308,9 +331,10 @@ func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryF
 		return ok
 	}
 	var out []outgoing
+	var cleared []*pulsesyncv1.AlertCleared
 	if !c.retry(ctx, "rule evaluation", c.m.redisErrors, len(frames), c.stepTimeout, func(ctx context.Context) error {
 		var err error
-		out, err = c.rules.evaluate(ctx, frames, now)
+		out, cleared, err = c.rules.evaluate(ctx, frames, now)
 		return err
 	}) {
 		return false
@@ -323,13 +347,16 @@ func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryF
 	for i, o := range out {
 		alerts[i], claims[i] = o.alert, o.claim
 	}
+	if len(cleared) > 0 {
+		c.publishCleared(cleared)
+	}
 	// An attempt that times out leaves its produce running: an idempotent
 	// produce already sent can't be cancelled. The next attempt waits for it
 	// rather than starting another, so a Kafka outage holds one per batch.
 	var done <-chan error
 	if !c.retry(ctx, "alert publish", c.m.produceErrors, len(frames), c.stepTimeout, func(ctx context.Context) error {
 		if done == nil {
-			done = c.publish(alerts)
+			done = c.publish(alerts, nil)
 		}
 		select {
 		case err := <-done:
@@ -354,6 +381,32 @@ func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryF
 		c.log.Info("alert published", slog.Any("alert", a))
 	}
 	return true
+}
+
+// publishCleared publishes the clears of conditions a breach reopened, in
+// the background and once: they mustn't hold up the alerts, and a lost one
+// leaves no client wrong, since the new alert replaces the condition. A
+// Kafka outage holds at most one per batch, as the alerts' publish then
+// blocks the next. One still pending after stepTimeout is reported then,
+// once.
+func (c *consumer) publishCleared(cleared []*pulsesyncv1.AlertCleared) {
+	done := c.publish(nil, cleared)
+	go func() {
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(c.stepTimeout):
+			c.m.closeErrors.Inc()
+			c.log.Warn("the clears of reopened alert conditions aren't published yet; still waiting", slog.Int("clears", len(cleared)))
+			err = <-done
+		}
+		if err != nil {
+			c.m.closeErrors.Inc()
+			c.log.Warn("publishing the clears of reopened alert conditions failed", slog.Any("error", err), slog.Int("clears", len(cleared)))
+			return
+		}
+		countCleared(c.m, c.log, cleared)
+	}()
 }
 
 // retry runs fn until it succeeds, with backoff, counting failures in errs.
@@ -387,21 +440,38 @@ func severityLabel(s pulsesyncv1.Severity) string {
 	return strings.ToLower(strings.TrimPrefix(s.String(), "SEVERITY_"))
 }
 
-// publishTo returns a publishFunc that produces alerts to AlertsTopic with
-// produce (a client's ProduceSync), keyed by patient so a patient's alerts
-// stay in order. The produce isn't bound to any attempt's context, so it ends
-// only when Kafka answers or the client closes.
+// countCleared counts and logs published clears.
+func countCleared(m *metrics, log *slog.Logger, cleared []*pulsesyncv1.AlertCleared) {
+	for _, a := range cleared {
+		m.cleared.WithLabelValues(metricLabel(a.GetMetric()), severityLabel(a.GetSeverity())).Inc()
+		log.Info("alert condition cleared", slog.Any("cleared", a))
+	}
+}
+
+// publishTo returns a publishFunc that produces alerts to AlertsTopic and
+// clears to ClearsTopic with produce (a client's ProduceSync), keyed by
+// patient so a patient's alerts, and their clears, stay in order. The
+// produce isn't bound to any attempt's context, so it ends only when Kafka
+// answers or the client closes.
 func publishTo(produce func(context.Context, ...*kgo.Record) kgo.ProduceResults) publishFunc {
-	return func(alerts []*pulsesyncv1.Alert) <-chan error {
+	return func(alerts []*pulsesyncv1.Alert, cleared []*pulsesyncv1.AlertCleared) <-chan error {
 		done := make(chan error, 1)
-		records := make([]*kgo.Record, len(alerts))
-		for i, a := range alerts {
+		records := make([]*kgo.Record, 0, len(alerts)+len(cleared))
+		for _, a := range alerts {
 			b, err := proto.Marshal(a)
 			if err != nil {
 				done <- fmt.Errorf("alert: %w", err)
 				return done
 			}
-			records[i] = &kgo.Record{Topic: AlertsTopic, Key: []byte(a.GetPatientId()), Value: b}
+			records = append(records, &kgo.Record{Topic: AlertsTopic, Key: []byte(a.GetPatientId()), Value: b})
+		}
+		for _, a := range cleared {
+			b, err := proto.Marshal(a)
+			if err != nil {
+				done <- fmt.Errorf("alert cleared: %w", err)
+				return done
+			}
+			records = append(records, &kgo.Record{Topic: ClearsTopic, Key: []byte(a.GetPatientId()), Value: b})
 		}
 		go func() { done <- produce(context.Background(), records...).FirstErr() }()
 		return done

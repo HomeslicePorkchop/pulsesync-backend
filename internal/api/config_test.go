@@ -14,6 +14,7 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.Addr != ":8082" || cfg.MetricsAddr != ":9104" || cfg.MaxSkew != 5*time.Minute ||
+		cfg.AlertClearAfter != time.Minute || cfg.AlertRenotify != 5*time.Minute || cfg.OpenAlertsLookback() != 7*time.Minute ||
 		!slices.Equal(cfg.KafkaBrokers, []string{"kafka:9092"}) || !slices.Equal(cfg.LiveOrigins, []string{"localhost:5173", "127.0.0.1:5173"}) {
 		t.Errorf("defaults = %+v", cfg)
 	}
@@ -33,6 +34,8 @@ func TestLoadConfigRejectsBadValues(t *testing.T) {
 		"class origin":      {"API_LIVE_ORIGINS": "localhost:[0-9]173"},
 		"skew too long":     {"API_MAX_SKEW": "2h"},
 		"skew not duration": {"API_MAX_SKEW": "5"},
+		"clear too short":   {"API_ALERT_CLEAR_AFTER": "500ms"},
+		"renotify too long": {"API_ALERT_RENOTIFY": "25h"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("DATABASE_URL", "postgres://u:p@db/x")

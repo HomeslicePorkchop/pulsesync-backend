@@ -235,6 +235,99 @@ func (x *Alert) GetHops() *HopTimestamps {
 	return nil
 }
 
+// AlertCleared says a patient's alert condition has closed: no reading has
+// breached its rule for the workers' clear-after time (WORKERS_ALERT_CLEAR_AFTER).
+// The stream workers publish it to the alert-clears topic, and the API
+// forwards it to the live feed. The condition is the one alert_id belongs
+// to: the patient, metric, severity and window repeat that alert's.
+type AlertCleared struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The condition's latest alert (a still-open condition alerts again every
+	// WORKERS_ALERT_RENOTIFY, under a new alert_id).
+	AlertId   string   `protobuf:"bytes,1,opt,name=alert_id,json=alertId,proto3" json:"alert_id,omitempty"`
+	PatientId string   `protobuf:"bytes,2,opt,name=patient_id,json=patientId,proto3" json:"patient_id,omitempty"`
+	Metric    Metric   `protobuf:"varint,3,opt,name=metric,proto3,enum=pulsesync.v1.Metric" json:"metric,omitempty"`
+	Severity  Severity `protobuf:"varint,4,opt,name=severity,proto3,enum=pulsesync.v1.Severity" json:"severity,omitempty"`
+	// Unset for instant rules, as in Alert.
+	Window *durationpb.Duration `protobuf:"bytes,5,opt,name=window,proto3" json:"window,omitempty"`
+	// When the workers closed the condition.
+	ClearedAt     *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=cleared_at,json=clearedAt,proto3" json:"cleared_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AlertCleared) Reset() {
+	*x = AlertCleared{}
+	mi := &file_pulsesync_v1_alert_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AlertCleared) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AlertCleared) ProtoMessage() {}
+
+func (x *AlertCleared) ProtoReflect() protoreflect.Message {
+	mi := &file_pulsesync_v1_alert_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AlertCleared.ProtoReflect.Descriptor instead.
+func (*AlertCleared) Descriptor() ([]byte, []int) {
+	return file_pulsesync_v1_alert_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *AlertCleared) GetAlertId() string {
+	if x != nil {
+		return x.AlertId
+	}
+	return ""
+}
+
+func (x *AlertCleared) GetPatientId() string {
+	if x != nil {
+		return x.PatientId
+	}
+	return ""
+}
+
+func (x *AlertCleared) GetMetric() Metric {
+	if x != nil {
+		return x.Metric
+	}
+	return Metric_METRIC_UNSPECIFIED
+}
+
+func (x *AlertCleared) GetSeverity() Severity {
+	if x != nil {
+		return x.Severity
+	}
+	return Severity_SEVERITY_UNSPECIFIED
+}
+
+func (x *AlertCleared) GetWindow() *durationpb.Duration {
+	if x != nil {
+		return x.Window
+	}
+	return nil
+}
+
+func (x *AlertCleared) GetClearedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ClearedAt
+	}
+	return nil
+}
+
 // HopTimestamps records when a triggering frame and its alert passed each hop
 // between the simulator and the caregiver's phone. Each hop sets its own field.
 type HopTimestamps struct {
@@ -257,7 +350,7 @@ type HopTimestamps struct {
 
 func (x *HopTimestamps) Reset() {
 	*x = HopTimestamps{}
-	mi := &file_pulsesync_v1_alert_proto_msgTypes[1]
+	mi := &file_pulsesync_v1_alert_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -269,7 +362,7 @@ func (x *HopTimestamps) String() string {
 func (*HopTimestamps) ProtoMessage() {}
 
 func (x *HopTimestamps) ProtoReflect() protoreflect.Message {
-	mi := &file_pulsesync_v1_alert_proto_msgTypes[1]
+	mi := &file_pulsesync_v1_alert_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -282,7 +375,7 @@ func (x *HopTimestamps) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HopTimestamps.ProtoReflect.Descriptor instead.
 func (*HopTimestamps) Descriptor() ([]byte, []int) {
-	return file_pulsesync_v1_alert_proto_rawDescGZIP(), []int{1}
+	return file_pulsesync_v1_alert_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *HopTimestamps) GetSentAt() *timestamppb.Timestamp {
@@ -341,7 +434,16 @@ const file_pulsesync_v1_alert_proto_rawDesc = "" +
 	"\tthreshold\x18\x05 \x01(\x01R\tthreshold\x122\n" +
 	"\bseverity\x18\x06 \x01(\x0e2\x16.pulsesync.v1.SeverityR\bseverity\x121\n" +
 	"\x06window\x18\a \x01(\v2\x19.google.protobuf.DurationR\x06window\x12/\n" +
-	"\x04hops\x18\b \x01(\v2\x1b.pulsesync.v1.HopTimestampsR\x04hops\"\xf9\x02\n" +
+	"\x04hops\x18\b \x01(\v2\x1b.pulsesync.v1.HopTimestampsR\x04hops\"\x98\x02\n" +
+	"\fAlertCleared\x12\x19\n" +
+	"\balert_id\x18\x01 \x01(\tR\aalertId\x12\x1d\n" +
+	"\n" +
+	"patient_id\x18\x02 \x01(\tR\tpatientId\x12,\n" +
+	"\x06metric\x18\x03 \x01(\x0e2\x14.pulsesync.v1.MetricR\x06metric\x122\n" +
+	"\bseverity\x18\x04 \x01(\x0e2\x16.pulsesync.v1.SeverityR\bseverity\x121\n" +
+	"\x06window\x18\x05 \x01(\v2\x19.google.protobuf.DurationR\x06window\x129\n" +
+	"\n" +
+	"cleared_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tclearedAt\"\xf9\x02\n" +
 	"\rHopTimestamps\x123\n" +
 	"\asent_at\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x06sentAt\x12;\n" +
 	"\vingested_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
@@ -378,31 +480,36 @@ func file_pulsesync_v1_alert_proto_rawDescGZIP() []byte {
 }
 
 var file_pulsesync_v1_alert_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_pulsesync_v1_alert_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_pulsesync_v1_alert_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
 var file_pulsesync_v1_alert_proto_goTypes = []any{
 	(Metric)(0),                   // 0: pulsesync.v1.Metric
 	(Severity)(0),                 // 1: pulsesync.v1.Severity
 	(*Alert)(nil),                 // 2: pulsesync.v1.Alert
-	(*HopTimestamps)(nil),         // 3: pulsesync.v1.HopTimestamps
-	(*durationpb.Duration)(nil),   // 4: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil), // 5: google.protobuf.Timestamp
+	(*AlertCleared)(nil),          // 3: pulsesync.v1.AlertCleared
+	(*HopTimestamps)(nil),         // 4: pulsesync.v1.HopTimestamps
+	(*durationpb.Duration)(nil),   // 5: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil), // 6: google.protobuf.Timestamp
 }
 var file_pulsesync_v1_alert_proto_depIdxs = []int32{
 	0,  // 0: pulsesync.v1.Alert.metric:type_name -> pulsesync.v1.Metric
 	1,  // 1: pulsesync.v1.Alert.severity:type_name -> pulsesync.v1.Severity
-	4,  // 2: pulsesync.v1.Alert.window:type_name -> google.protobuf.Duration
-	3,  // 3: pulsesync.v1.Alert.hops:type_name -> pulsesync.v1.HopTimestamps
-	5,  // 4: pulsesync.v1.HopTimestamps.sent_at:type_name -> google.protobuf.Timestamp
-	5,  // 5: pulsesync.v1.HopTimestamps.ingested_at:type_name -> google.protobuf.Timestamp
-	5,  // 6: pulsesync.v1.HopTimestamps.consumed_at:type_name -> google.protobuf.Timestamp
-	5,  // 7: pulsesync.v1.HopTimestamps.detected_at:type_name -> google.protobuf.Timestamp
-	5,  // 8: pulsesync.v1.HopTimestamps.dispatched_at:type_name -> google.protobuf.Timestamp
-	5,  // 9: pulsesync.v1.HopTimestamps.received_at:type_name -> google.protobuf.Timestamp
-	10, // [10:10] is the sub-list for method output_type
-	10, // [10:10] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	5,  // 2: pulsesync.v1.Alert.window:type_name -> google.protobuf.Duration
+	4,  // 3: pulsesync.v1.Alert.hops:type_name -> pulsesync.v1.HopTimestamps
+	0,  // 4: pulsesync.v1.AlertCleared.metric:type_name -> pulsesync.v1.Metric
+	1,  // 5: pulsesync.v1.AlertCleared.severity:type_name -> pulsesync.v1.Severity
+	5,  // 6: pulsesync.v1.AlertCleared.window:type_name -> google.protobuf.Duration
+	6,  // 7: pulsesync.v1.AlertCleared.cleared_at:type_name -> google.protobuf.Timestamp
+	6,  // 8: pulsesync.v1.HopTimestamps.sent_at:type_name -> google.protobuf.Timestamp
+	6,  // 9: pulsesync.v1.HopTimestamps.ingested_at:type_name -> google.protobuf.Timestamp
+	6,  // 10: pulsesync.v1.HopTimestamps.consumed_at:type_name -> google.protobuf.Timestamp
+	6,  // 11: pulsesync.v1.HopTimestamps.detected_at:type_name -> google.protobuf.Timestamp
+	6,  // 12: pulsesync.v1.HopTimestamps.dispatched_at:type_name -> google.protobuf.Timestamp
+	6,  // 13: pulsesync.v1.HopTimestamps.received_at:type_name -> google.protobuf.Timestamp
+	14, // [14:14] is the sub-list for method output_type
+	14, // [14:14] is the sub-list for method input_type
+	14, // [14:14] is the sub-list for extension type_name
+	14, // [14:14] is the sub-list for extension extendee
+	0,  // [0:14] is the sub-list for field type_name
 }
 
 func init() { file_pulsesync_v1_alert_proto_init() }
@@ -416,7 +523,7 @@ func file_pulsesync_v1_alert_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pulsesync_v1_alert_proto_rawDesc), len(file_pulsesync_v1_alert_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   2,
+			NumMessages:   3,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

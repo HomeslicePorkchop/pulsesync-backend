@@ -65,8 +65,10 @@ services:
         }
         create telemetry "$$TELEMETRY_PARTITIONS"
         create alerts "$$ALERTS_PARTITIONS"
+        # Alert conditions closing (#36), keyed by patient like alerts.
+        create alert-clears "$$ALERTS_PARTITIONS"
         create device-status "$$DEVICE_STATUS_PARTITIONS"
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic telemetry,alerts,device-status | grep PartitionCount
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic telemetry,alerts,alert-clears,device-status | grep PartitionCount
     restart: "no"
 
   redis:
@@ -306,6 +308,10 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
       FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-pulsesync-48c25}
       API_LIVE_ORIGINS: ${API_LIVE_ORIGINS:-localhost:5173,127.0.0.1:5173}
+      # Must match the workers', so the live feed finds every alert condition
+      # still open when the API starts (#36).
+      API_ALERT_CLEAR_AFTER: ${WORKERS_ALERT_CLEAR_AFTER:-60s}
+      API_ALERT_RENOTIFY: ${WORKERS_ALERT_RENOTIFY:-5m}
     healthcheck:
       test: ["CMD", "/api", "healthcheck"]
       interval: 5s

@@ -21,6 +21,8 @@ type metrics struct {
 	backlogErrors prometheus.Counter
 
 	alerts             *prometheus.CounterVec
+	cleared            *prometheus.CounterVec
+	closeErrors        prometheus.Counter
 	suppressed         prometheus.Counter
 	late               prometheus.Counter
 	produceErrors      prometheus.Counter
@@ -80,6 +82,14 @@ func newMetrics() *metrics {
 			Name: "workers_alerts_total",
 			Help: "Alerts published to the alerts topic, by metric and severity. A redelivered triggering frame publishes its alert again (same alert_id).",
 		}, []string{"metric", "severity"}),
+		cleared: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "workers_alert_clears_total",
+			Help: "AlertCleared messages published to the alert-clears topic, by metric and severity: alert conditions closed. A close retried after a failure may publish its clear again (same alert_id).",
+		}, []string{"metric", "severity"}),
+		closeErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "workers_alert_close_errors_total",
+			Help: "Failed attempts to close alert conditions (Redis or Kafka), and clears Kafka hasn't acknowledged within 5 s (counted once each); a condition not closed is taken again after 15 s.",
+		}),
 		suppressed: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "workers_alerts_suppressed_total",
 			Help: "Threshold breaches not alerted because an alert for the same ongoing condition was already sent.",
@@ -112,7 +122,7 @@ func newMetrics() *metrics {
 	}
 	m.reg.MustRegister(m.windowed, m.duplicates, m.invalid, m.redisErrors, m.capTrimmed, m.consumeDelay, m.batchDuration,
 		m.batchSize, m.backlog, m.backlogErrors,
-		m.alerts, m.suppressed, m.late, m.produceErrors, m.detectDelay, m.rules, m.thresholdErrors, m.thresholdsNotified,
+		m.alerts, m.cleared, m.closeErrors, m.suppressed, m.late, m.produceErrors, m.detectDelay, m.rules, m.thresholdErrors, m.thresholdsNotified,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }
