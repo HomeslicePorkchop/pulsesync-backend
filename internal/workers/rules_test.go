@@ -39,14 +39,14 @@ func testRules(rs []Rule, read func(context.Context, []windowQuery) ([][]Sample,
 		thresholds: fixedRules(rs),
 		read:       read,
 		ids:        alertIDs{key: []byte("test key")},
-		claim: func(_ context.Context, claims []claim, _ claimPolicy) ([]bool, error) {
-			send := make([]bool, len(claims))
+		claim: func(_ context.Context, claims []claim, _ claimPolicy) ([]granted, error) {
+			send := make([]granted, len(claims))
 			for i, c := range claims {
 				prev, ok := open[c.key]
 				if !ok {
 					open[c.key] = c.alertID
 				}
-				send[i] = !ok || prev == c.alertID
+				send[i] = granted{ok: !ok || prev == c.alertID, at: testTime}
 			}
 			return send, nil
 		},
@@ -136,7 +136,7 @@ func TestAverageNeedsCoverage(t *testing.T) {
 func TestEvaluateRaisesOneAlertPerCondition(t *testing.T) {
 	e := testRules([]Rule{spo2Critical}, nil)
 	// critical(1) twice in the batch, as a redelivery within one poll.
-	out, err := e.evaluate(t.Context(), []*pulsesyncv1.TelemetryFrame{critical(1), frame(), critical(1), critical(2)}, testTime)
+	out, _, err := e.evaluate(t.Context(), []*pulsesyncv1.TelemetryFrame{critical(1), frame(), critical(1), critical(2)}, testTime)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func TestEvaluateRaisesOneAlertPerCondition(t *testing.T) {
 
 	// The triggering frame redelivered: its alert is published again with the
 	// same ID; a later breach is still suppressed.
-	again, err := e.evaluate(t.Context(), []*pulsesyncv1.TelemetryFrame{critical(1), critical(3)}, testTime)
+	again, _, err := e.evaluate(t.Context(), []*pulsesyncv1.TelemetryFrame{critical(1), critical(3)}, testTime)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestEvaluateSkipsLateFrames(t *testing.T) {
 	// retrying through an outage): too old to alert on.
 	e := testRules([]Rule{spo2Critical}, nil)
 	e.now = func() time.Time { return testTime.Add(31 * time.Second) }
-	out, err := e.evaluate(t.Context(), []*pulsesyncv1.TelemetryFrame{critical(1)}, testTime)
+	out, _, err := e.evaluate(t.Context(), []*pulsesyncv1.TelemetryFrame{critical(1)}, testTime)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestEvaluateCountsLateFramesOnlyOnSuccess(t *testing.T) {
 	old := frame()
 	old.IngestedAt = timestamppb.New(testTime.Add(-time.Minute))
 	old.SentAt = old.IngestedAt
-	if _, err := e.evaluate(t.Context(), []*pulsesyncv1.TelemetryFrame{old, frame()}, testTime); err == nil {
+	if _, _, err := e.evaluate(t.Context(), []*pulsesyncv1.TelemetryFrame{old, frame()}, testTime); err == nil {
 		t.Fatal("want the failed read's error")
 	}
 	if got := testutil.ToFloat64(e.m.late); got != 0 {
@@ -212,7 +212,7 @@ func TestEvaluateWindowedRule(t *testing.T) {
 		return out, nil
 	}
 	e := testRules([]Rule{hrWarning, spo2Critical}, high)
-	out, err := e.evaluate(t.Context(), []*pulsesyncv1.TelemetryFrame{frame()}, testTime.Add(time.Second))
+	out, _, err := e.evaluate(t.Context(), []*pulsesyncv1.TelemetryFrame{frame()}, testTime.Add(time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,14 +227,14 @@ func TestEvaluateWindowedRule(t *testing.T) {
 
 func TestEvaluatePassesErrorsOn(t *testing.T) {
 	failing := func(context.Context, []windowQuery) ([][]Sample, error) { return nil, errors.New("redis down") }
-	if _, err := testRules([]Rule{hrWarning}, failing).evaluate(t.Context(), []*pulsesyncv1.TelemetryFrame{frame()}, testTime); err == nil {
+	if _, _, err := testRules([]Rule{hrWarning}, failing).evaluate(t.Context(), []*pulsesyncv1.TelemetryFrame{frame()}, testTime); err == nil {
 		t.Error("a failed window read was ignored")
 	}
 	e := testRules([]Rule{spo2Critical}, nil)
-	e.claim = func(context.Context, []claim, claimPolicy) ([]bool, error) {
+	e.claim = func(context.Context, []claim, claimPolicy) ([]granted, error) {
 		return nil, errors.New("redis down")
 	}
-	if _, err := e.evaluate(t.Context(), []*pulsesyncv1.TelemetryFrame{critical(1)}, testTime); err == nil {
+	if _, _, err := e.evaluate(t.Context(), []*pulsesyncv1.TelemetryFrame{critical(1)}, testTime); err == nil {
 		t.Error("a failed claim was ignored")
 	}
 }
@@ -397,7 +397,7 @@ func TestProcessPublishesAlertsAfterWriting(t *testing.T) {
 		steps = append(steps, "evaluate")
 		return [][]Sample{nil, nil}, nil
 	})
-	c.publish = func([]*pulsesyncv1.Alert) <-chan error {
+	c.publish = func([]*pulsesyncv1.Alert, []*pulsesyncv1.AlertCleared) <-chan error {
 		steps = append(steps, "publish")
 		done := make(chan error, 1)
 		if published++; published < 2 {

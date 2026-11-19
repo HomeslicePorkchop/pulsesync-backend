@@ -115,6 +115,15 @@ const LiveEvent$json = {
       '9': 0,
       '10': 'subscribed'
     },
+    {
+      '1': 'alert_cleared',
+      '3': 5,
+      '4': 1,
+      '5': 11,
+      '6': '.pulsesync.v1.AlertCleared',
+      '9': 0,
+      '10': 'alertCleared'
+    },
   ],
   '8': [
     {'1': 'event'},
@@ -127,16 +136,26 @@ final $typed_data.Uint8List liveEventDescriptor = $convert.base64Decode(
     'ZyYW1lSABSCXRlbGVtZXRyeRIrCgVhbGVydBgCIAEoCzITLnB1bHNlc3luYy52MS5BbGVydEgA'
     'UgVhbGVydBJBCg1kZXZpY2Vfc3RhdHVzGAMgASgLMhoucHVsc2VzeW5jLnYxLkRldmljZVN0YX'
     'R1c0gAUgxkZXZpY2VTdGF0dXMSPgoKc3Vic2NyaWJlZBgEIAEoCzIcLnB1bHNlc3luYy52MS5M'
-    'aXZlU3Vic2NyaWJlZEgAUgpzdWJzY3JpYmVkQgcKBWV2ZW50');
+    'aXZlU3Vic2NyaWJlZEgAUgpzdWJzY3JpYmVkEkEKDWFsZXJ0X2NsZWFyZWQYBSABKAsyGi5wdW'
+    'xzZXN5bmMudjEuQWxlcnRDbGVhcmVkSABSDGFsZXJ0Q2xlYXJlZEIHCgVldmVudA==');
 
 @$core.Deprecated('Use liveSubscribedDescriptor instead')
 const LiveSubscribed$json = {
   '1': 'LiveSubscribed',
   '2': [
     {'1': 'patient_ids', '3': 1, '4': 3, '5': 9, '10': 'patientIds'},
+    {
+      '1': 'open_alerts',
+      '3': 2,
+      '4': 3,
+      '5': 11,
+      '6': '.pulsesync.v1.Alert',
+      '10': 'openAlerts'
+    },
   ],
 };
 
 /// Descriptor for `LiveSubscribed`. Decode as a `google.protobuf.DescriptorProto`.
 final $typed_data.Uint8List liveSubscribedDescriptor = $convert.base64Decode(
-    'Cg5MaXZlU3Vic2NyaWJlZBIfCgtwYXRpZW50X2lkcxgBIAMoCVIKcGF0aWVudElkcw==');
+    'Cg5MaXZlU3Vic2NyaWJlZBIfCgtwYXRpZW50X2lkcxgBIAMoCVIKcGF0aWVudElkcxI0CgtvcG'
+    'VuX2FsZXJ0cxgCIAMoCzITLnB1bHNlc3luYy52MS5BbGVydFIKb3BlbkFsZXJ0cw==');

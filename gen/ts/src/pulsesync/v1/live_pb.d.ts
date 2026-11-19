@@ -5,7 +5,7 @@
 import type { GenFile, GenMessage } from "@bufbuild/protobuf/codegenv2";
 import type { Message } from "@bufbuild/protobuf";
 import type { TelemetryFrame } from "./telemetry_pb.js";
-import type { Alert } from "./alert_pb.js";
+import type { Alert, AlertCleared } from "./alert_pb.js";
 import type { DeviceStatus } from "./device_status_pb.js";
 
 /**
@@ -129,6 +129,14 @@ export declare type LiveEvent = Message<"pulsesync.v1.LiveEvent"> & {
      */
     value: LiveSubscribed;
     case: "subscribed";
+  } | {
+    /**
+     * A subscribed patient's alert condition closed.
+     *
+     * @generated from field: pulsesync.v1.AlertCleared alert_cleared = 5;
+     */
+    value: AlertCleared;
+    case: "alertCleared";
   } | { case: undefined; value?: undefined };
 };
 
@@ -140,7 +148,9 @@ export declare const LiveEventSchema: GenMessage<LiveEvent>;
 
 /**
  * LiveSubscribed confirms the connection's subscriptions after an auth or
- * subscribe request: the patients it currently receives events for.
+ * subscribe request: the patients it currently receives events for, and
+ * their alert conditions open at that moment. Every event after it is newer
+ * than this state.
  *
  * @generated from message pulsesync.v1.LiveSubscribed
  */
@@ -149,6 +159,16 @@ export declare type LiveSubscribed = Message<"pulsesync.v1.LiveSubscribed"> & {
    * @generated from field: repeated string patient_ids = 1;
    */
   patientIds: string[];
+
+  /**
+   * The latest alert of each open condition of those patients, one per
+   * condition (patient, metric, severity and window). A later AlertCleared
+   * with the same alert_id closes it; a later Alert for the same condition
+   * replaces it.
+   *
+   * @generated from field: repeated pulsesync.v1.Alert open_alerts = 2;
+   */
+  openAlerts: Alert[];
 };
 
 /**

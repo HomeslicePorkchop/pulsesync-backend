@@ -36,6 +36,22 @@ type Config struct {
 	// (API_LIVE_ORIGINS, comma-separated). Clients that send no Origin, such
 	// as the mobile app, are always allowed; the token authenticates them.
 	LiveOrigins []string
+	// AlertClearAfter and AlertRenotify are the stream workers'
+	// WORKERS_ALERT_CLEAR_AFTER and WORKERS_ALERT_RENOTIFY (API_ALERT_CLEAR_AFTER,
+	// 1s to 1h, and API_ALERT_RENOTIFY, 1s to 24h), which compose passes on.
+	// They bound how far back the live feed reads alerts to find the
+	// conditions open when it starts (see OpenAlertsLookback).
+	AlertClearAfter time.Duration
+	AlertRenotify   time.Duration
+}
+
+// OpenAlertsLookback is how far back the live feed reads the alerts and
+// clears topics at startup, and how long it keeps a condition with no newer
+// alert open. An open condition has had a breach within AlertClearAfter, and
+// alerts again on a breach AlertRenotify after its last alert, so its latest
+// alert is newer than the two together; a minute more covers publish delays.
+func (c Config) OpenAlertsLookback() time.Duration {
+	return c.AlertRenotify + c.AlertClearAfter + time.Minute
 }
 
 // projectIDPattern is Firebase's (Google Cloud's) project ID format.
@@ -64,10 +80,21 @@ func LoadConfig() (Config, error) {
 			return Config{}, fmt.Errorf("api: API_LIVE_ORIGINS must list origin hosts such as localhost:5173, without wildcards, got %q", strings.Join(cfg.LiveOrigins, ","))
 		}
 	}
-	v := env("API_MAX_SKEW", "5m")
-	var err error
-	if cfg.MaxSkew, err = time.ParseDuration(v); err != nil || cfg.MaxSkew < time.Second || cfg.MaxSkew > time.Hour {
-		return Config{}, fmt.Errorf("api: API_MAX_SKEW must be a duration from 1s to 1h such as 5m, got %q", v)
+	for _, d := range []struct {
+		dst      *time.Duration
+		key, def string
+		max      time.Duration
+		maxText  string
+	}{
+		{&cfg.MaxSkew, "API_MAX_SKEW", "5m", time.Hour, "1h"},
+		{&cfg.AlertClearAfter, "API_ALERT_CLEAR_AFTER", "60s", time.Hour, "1h"},
+		{&cfg.AlertRenotify, "API_ALERT_RENOTIFY", "5m", 24 * time.Hour, "24h"},
+	} {
+		v := env(d.key, d.def)
+		var err error
+		if *d.dst, err = time.ParseDuration(v); err != nil || *d.dst < time.Second || *d.dst > d.max {
+			return Config{}, fmt.Errorf("api: %s must be a duration from 1s to %s such as %s, got %q", d.key, d.maxText, d.def, v)
+		}
 	}
 	return cfg, nil
 }

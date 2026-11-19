@@ -50,6 +50,22 @@ class Alert(_message.Message):
     hops: HopTimestamps
     def __init__(self, alert_id: _Optional[str] = ..., patient_id: _Optional[str] = ..., metric: _Optional[_Union[Metric, str]] = ..., value: _Optional[float] = ..., threshold: _Optional[float] = ..., severity: _Optional[_Union[Severity, str]] = ..., window: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., hops: _Optional[_Union[HopTimestamps, _Mapping]] = ...) -> None: ...
 
+class AlertCleared(_message.Message):
+    __slots__ = ("alert_id", "patient_id", "metric", "severity", "window", "cleared_at")
+    ALERT_ID_FIELD_NUMBER: _ClassVar[int]
+    PATIENT_ID_FIELD_NUMBER: _ClassVar[int]
+    METRIC_FIELD_NUMBER: _ClassVar[int]
+    SEVERITY_FIELD_NUMBER: _ClassVar[int]
+    WINDOW_FIELD_NUMBER: _ClassVar[int]
+    CLEARED_AT_FIELD_NUMBER: _ClassVar[int]
+    alert_id: str
+    patient_id: str
+    metric: Metric
+    severity: Severity
+    window: _duration_pb2.Duration
+    cleared_at: _timestamp_pb2.Timestamp
+    def __init__(self, alert_id: _Optional[str] = ..., patient_id: _Optional[str] = ..., metric: _Optional[_Union[Metric, str]] = ..., severity: _Optional[_Union[Severity, str]] = ..., window: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., cleared_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
 class HopTimestamps(_message.Message):
     __slots__ = ("sent_at", "ingested_at", "consumed_at", "detected_at", "dispatched_at", "received_at")
     SENT_AT_FIELD_NUMBER: _ClassVar[int]

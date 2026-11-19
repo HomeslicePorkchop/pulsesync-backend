@@ -215,6 +215,7 @@ type LiveEvent struct {
 	//	*LiveEvent_Alert
 	//	*LiveEvent_DeviceStatus
 	//	*LiveEvent_Subscribed
+	//	*LiveEvent_AlertCleared
 	Event         isLiveEvent_Event `protobuf_oneof:"event"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -293,6 +294,15 @@ func (x *LiveEvent) GetSubscribed() *LiveSubscribed {
 	return nil
 }
 
+func (x *LiveEvent) GetAlertCleared() *AlertCleared {
+	if x != nil {
+		if x, ok := x.Event.(*LiveEvent_AlertCleared); ok {
+			return x.AlertCleared
+		}
+	}
+	return nil
+}
+
 type isLiveEvent_Event interface {
 	isLiveEvent_Event()
 }
@@ -317,6 +327,11 @@ type LiveEvent_Subscribed struct {
 	Subscribed *LiveSubscribed `protobuf:"bytes,4,opt,name=subscribed,proto3,oneof"`
 }
 
+type LiveEvent_AlertCleared struct {
+	// A subscribed patient's alert condition closed.
+	AlertCleared *AlertCleared `protobuf:"bytes,5,opt,name=alert_cleared,json=alertCleared,proto3,oneof"`
+}
+
 func (*LiveEvent_Telemetry) isLiveEvent_Event() {}
 
 func (*LiveEvent_Alert) isLiveEvent_Event() {}
@@ -325,11 +340,20 @@ func (*LiveEvent_DeviceStatus) isLiveEvent_Event() {}
 
 func (*LiveEvent_Subscribed) isLiveEvent_Event() {}
 
+func (*LiveEvent_AlertCleared) isLiveEvent_Event() {}
+
 // LiveSubscribed confirms the connection's subscriptions after an auth or
-// subscribe request: the patients it currently receives events for.
+// subscribe request: the patients it currently receives events for, and
+// their alert conditions open at that moment. Every event after it is newer
+// than this state.
 type LiveSubscribed struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	PatientIds    []string               `protobuf:"bytes,1,rep,name=patient_ids,json=patientIds,proto3" json:"patient_ids,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	PatientIds []string               `protobuf:"bytes,1,rep,name=patient_ids,json=patientIds,proto3" json:"patient_ids,omitempty"`
+	// The latest alert of each open condition of those patients, one per
+	// condition (patient, metric, severity and window). A later AlertCleared
+	// with the same alert_id closes it; a later Alert for the same condition
+	// replaces it.
+	OpenAlerts    []*Alert `protobuf:"bytes,2,rep,name=open_alerts,json=openAlerts,proto3" json:"open_alerts,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -371,6 +395,13 @@ func (x *LiveSubscribed) GetPatientIds() []string {
 	return nil
 }
 
+func (x *LiveSubscribed) GetOpenAlerts() []*Alert {
+	if x != nil {
+		return x.OpenAlerts
+	}
+	return nil
+}
+
 var File_pulsesync_v1_live_proto protoreflect.FileDescriptor
 
 const file_pulsesync_v1_live_proto_rawDesc = "" +
@@ -385,18 +416,21 @@ const file_pulsesync_v1_live_proto_rawDesc = "" +
 	"\rLiveSubscribe\x12\x1f\n" +
 	"\vpatient_ids\x18\x01 \x03(\tR\n" +
 	"patientIds\x12\x14\n" +
-	"\x05wards\x18\x02 \x03(\tR\x05wards\"\x82\x02\n" +
+	"\x05wards\x18\x02 \x03(\tR\x05wards\"\xc5\x02\n" +
 	"\tLiveEvent\x12<\n" +
 	"\ttelemetry\x18\x01 \x01(\v2\x1c.pulsesync.v1.TelemetryFrameH\x00R\ttelemetry\x12+\n" +
 	"\x05alert\x18\x02 \x01(\v2\x13.pulsesync.v1.AlertH\x00R\x05alert\x12A\n" +
 	"\rdevice_status\x18\x03 \x01(\v2\x1a.pulsesync.v1.DeviceStatusH\x00R\fdeviceStatus\x12>\n" +
 	"\n" +
 	"subscribed\x18\x04 \x01(\v2\x1c.pulsesync.v1.LiveSubscribedH\x00R\n" +
-	"subscribedB\a\n" +
-	"\x05event\"1\n" +
+	"subscribed\x12A\n" +
+	"\ralert_cleared\x18\x05 \x01(\v2\x1a.pulsesync.v1.AlertClearedH\x00R\falertClearedB\a\n" +
+	"\x05event\"g\n" +
 	"\x0eLiveSubscribed\x12\x1f\n" +
 	"\vpatient_ids\x18\x01 \x03(\tR\n" +
-	"patientIdsB\xbe\x01\n" +
+	"patientIds\x124\n" +
+	"\vopen_alerts\x18\x02 \x03(\v2\x13.pulsesync.v1.AlertR\n" +
+	"openAlertsB\xbe\x01\n" +
 	"\x10com.pulsesync.v1B\tLiveProtoP\x01ZNgithub.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1;pulsesyncv1\xa2\x02\x03PXX\xaa\x02\fPulsesync.V1\xca\x02\fPulsesync\\V1\xe2\x02\x18Pulsesync\\V1\\GPBMetadata\xea\x02\rPulsesync::V1b\x06proto3"
 
 var (
@@ -421,6 +455,7 @@ var file_pulsesync_v1_live_proto_goTypes = []any{
 	(*TelemetryFrame)(nil), // 5: pulsesync.v1.TelemetryFrame
 	(*Alert)(nil),          // 6: pulsesync.v1.Alert
 	(*DeviceStatus)(nil),   // 7: pulsesync.v1.DeviceStatus
+	(*AlertCleared)(nil),   // 8: pulsesync.v1.AlertCleared
 }
 var file_pulsesync_v1_live_proto_depIdxs = []int32{
 	1, // 0: pulsesync.v1.LiveRequest.auth:type_name -> pulsesync.v1.LiveAuth
@@ -429,11 +464,13 @@ var file_pulsesync_v1_live_proto_depIdxs = []int32{
 	6, // 3: pulsesync.v1.LiveEvent.alert:type_name -> pulsesync.v1.Alert
 	7, // 4: pulsesync.v1.LiveEvent.device_status:type_name -> pulsesync.v1.DeviceStatus
 	4, // 5: pulsesync.v1.LiveEvent.subscribed:type_name -> pulsesync.v1.LiveSubscribed
-	6, // [6:6] is the sub-list for method output_type
-	6, // [6:6] is the sub-list for method input_type
-	6, // [6:6] is the sub-list for extension type_name
-	6, // [6:6] is the sub-list for extension extendee
-	0, // [0:6] is the sub-list for field type_name
+	8, // 6: pulsesync.v1.LiveEvent.alert_cleared:type_name -> pulsesync.v1.AlertCleared
+	6, // 7: pulsesync.v1.LiveSubscribed.open_alerts:type_name -> pulsesync.v1.Alert
+	8, // [8:8] is the sub-list for method output_type
+	8, // [8:8] is the sub-list for method input_type
+	8, // [8:8] is the sub-list for extension type_name
+	8, // [8:8] is the sub-list for extension extendee
+	0, // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_pulsesync_v1_live_proto_init() }
@@ -453,6 +490,7 @@ func file_pulsesync_v1_live_proto_init() {
 		(*LiveEvent_Alert)(nil),
 		(*LiveEvent_DeviceStatus)(nil),
 		(*LiveEvent_Subscribed)(nil),
+		(*LiveEvent_AlertCleared)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

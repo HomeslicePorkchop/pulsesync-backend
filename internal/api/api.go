@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
@@ -60,32 +61,18 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	h := newHub(m)
+	h := newHub(m, cfg.OpenAlertsLookback())
 	if err := h.refreshDirectory(ctx, st); err != nil {
 		return fmt.Errorf("api: load directory: %w", err)
 	}
 
-	// No consumer group: every API instance forwards every event to its own
-	// clients, from the newest, since the feed is about what happens next.
-	kafka, err := kgo.NewClient(
-		kgo.SeedBrokers(cfg.KafkaBrokers...),
-		kgo.ConsumeTopics(telemetryTopic, alertsTopic, deviceStatusTopic),
-		kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()),
-		kgo.FetchMaxWait(time.Second),
-	)
-	if err != nil {
-		return fmt.Errorf("api: kafka: %w", err)
-	}
-	defer kafka.Close()
-	pingCtx, cancel = context.WithTimeout(ctx, 30*time.Second)
-	err = kafka.Ping(pingCtx)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("api: kafka: %w", err)
-	}
-
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
+	closeFeed, err := startFeed(runCtx, cfg.KafkaBrokers, h, cfg.OpenAlertsLookback(), cfg.MaxSkew, m, log)
+	if err != nil {
+		return err
+	}
+	defer closeFeed()
 	go staff.run(runCtx, cacheRefresh)
 	go runEvery(runCtx, cacheRefresh, func() {
 		if err := h.refreshDirectory(runCtx, st); err != nil && runCtx.Err() == nil {
@@ -93,7 +80,6 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 			log.Warn("directory refresh failed; keeping the previous copy", slog.Any("error", err))
 		}
 	})
-	go newFeed(h, cfg.MaxSkew, m, log).run(runCtx, kafka)
 
 	auth := &authenticator{
 		verifier: &verifier{keys: newGoogleKeys(), project: cfg.FirebaseProjectID, now: time.Now},
@@ -151,4 +137,82 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 		}
 	}
 	return errors.Join(err, lv.wait(shutdownCtx))
+}
+
+// replayTimeout bounds how long startFeed waits to rebuild the open
+// conditions before the API serves anyway.
+const replayTimeout = 30 * time.Second
+
+// startFeed starts the live feed's Kafka consumers, which run until ctx is
+// cancelled, and returns once the feed has read the alerts and clears
+// published within lookback before now, so the first acks report every open
+// condition (#36). There's no consumer group: every API instance forwards
+// every event to its own clients. Telemetry and device status start from the
+// newest, since the feed is about what happens next. The returned func closes
+// the clients.
+func startFeed(ctx context.Context, brokers []string, h *hub, lookback, maxSkew time.Duration, m *metrics, log *slog.Logger) (func(), error) {
+	start := time.Now()
+	from := start.Add(-lookback).UnixMilli()
+	var clients []*kgo.Client
+	closeAll := func() {
+		for _, cl := range clients {
+			cl.Close()
+		}
+	}
+	for _, c := range []struct {
+		topics []string
+		from   kgo.Offset
+	}{
+		{[]string{telemetryTopic, deviceStatusTopic}, kgo.NewOffset().AtEnd()},
+		{[]string{alertsTopic, clearsTopic}, kgo.NewOffset().AfterMilli(from)},
+	} {
+		cl, err := kgo.NewClient(
+			kgo.SeedBrokers(brokers...),
+			kgo.ConsumeTopics(c.topics...),
+			kgo.ConsumeResetOffset(c.from),
+			kgo.FetchMaxWait(time.Second),
+		)
+		if err != nil {
+			closeAll()
+			return nil, fmt.Errorf("api: kafka: %w", err)
+		}
+		clients = append(clients, cl)
+		pingCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err = cl.Ping(pingCtx)
+		cancel()
+		if err != nil {
+			closeAll()
+			return nil, fmt.Errorf("api: kafka: %w", err)
+		}
+	}
+
+	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	adm := kadm.NewClient(clients[1])
+	starts, err := adm.ListOffsetsAfterMilli(listCtx, from, alertsTopic, clearsTopic)
+	if err == nil {
+		err = starts.Error()
+	}
+	ends, endErr := adm.ListEndOffsets(listCtx, alertsTopic, clearsTopic)
+	if err = errors.Join(err, endErr); err == nil {
+		err = ends.Error()
+	}
+	if err != nil {
+		closeAll()
+		return nil, fmt.Errorf("api: kafka: list the alerts topics' offsets: %w", err)
+	}
+	f := newFeed(h, maxSkew, m, log)
+	f.replay = newReplay(starts, ends)
+	for _, cl := range clients {
+		go f.run(ctx, cl)
+	}
+	select {
+	case <-f.replay.done:
+		log.Info("open alert conditions rebuilt", slog.Duration("took", time.Since(start)), slog.Duration("lookback", lookback))
+	case <-time.After(replayTimeout):
+		log.Warn("open alert conditions not rebuilt in time; serving anyway, so acks may miss some until they alert again",
+			slog.Duration("timeout", replayTimeout))
+	case <-ctx.Done():
+	}
+	return closeAll, nil
 }

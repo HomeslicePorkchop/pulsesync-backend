@@ -383,12 +383,22 @@ func TestIntegrationCommitsOnlyWrittenBatches(t *testing.T) {
 	}
 }
 
+// testWindows returns windows whose open conditions are in a sorted set of
+// the test's own, which the running workers' closer doesn't see.
+func (s stack) testWindows(t *testing.T) *Windows {
+	t.Helper()
+	w := NewWindows(s.rdb, time.Minute)
+	w.conditions = fmt.Sprintf("it-alert-conditions-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
+	t.Cleanup(func() { s.rdb.Del(context.Background(), w.conditions) })
+	return w
+}
+
 // TestIntegrationClaimConditions runs claimScript and sentScript against
 // Redis, whose clock they use, with the policy's times scaled down.
 func TestIntegrationClaimConditions(t *testing.T) {
 	s := integrationStack(t)
 	patient := s.testPatient(t)
-	w := NewWindows(s.rdb, time.Minute)
+	w := s.testWindows(t)
 	k := conditionKey(patient, spo2Critical)
 	p := claimPolicy{clearAfter: time.Minute, takeOver: 500 * time.Millisecond, renotify: 1500 * time.Millisecond}
 	try := func(ids ...string) []bool {
@@ -401,7 +411,14 @@ func TestIntegrationClaimConditions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return got
+		ok := make([]bool, len(got))
+		for i, g := range got {
+			if g.closed != "" {
+				t.Errorf("claim %s closed condition %s, want none closed", ids[i], g.closed)
+			}
+			ok[i] = g.ok
+		}
+		return ok
 	}
 	sent := func(id string) {
 		t.Helper()
@@ -447,13 +464,118 @@ func TestIntegrationClaimConditions(t *testing.T) {
 	if got := try("ff"); !got[0] {
 		t.Error("an ongoing condition didn't alert again after the renotify time")
 	}
-	if ttl := s.rdb.PTTL(t.Context(), k).Val(); ttl <= 50*time.Second || ttl > time.Minute {
-		t.Errorf("condition TTL = %v, want refreshed to the 60 s clear time", ttl)
+	if ttl := s.rdb.PTTL(t.Context(), k).Val(); ttl <= 50*time.Second+conditionGrace || ttl > time.Minute+conditionGrace {
+		t.Errorf("condition TTL = %v, want refreshed to the 60 s clear time plus the grace", ttl)
+	}
+	closesAt := time.UnixMilli(int64(s.rdb.ZScore(t.Context(), w.conditions, k).Val()))
+	if until := time.Until(closesAt); until <= 50*time.Second || until > time.Minute+5*time.Second {
+		t.Errorf("condition closes in %v, want the 60 s clear time", until)
 	}
 	// A claim time ahead of Redis's clock (it stepped back) counts as expired.
 	s.rdb.Set(t.Context(), k, fmt.Sprintf("sent:ab:%d", time.Now().Add(time.Hour).UnixMilli()), time.Minute)
 	if got := try("ac"); !got[0] {
 		t.Error("a claim from the future kept the condition silent")
+	}
+}
+
+// TestIntegrationCloseConditions runs the closing scripts and claimScript's
+// handling of closed conditions against Redis, with a 1 s clear time.
+func TestIntegrationCloseConditions(t *testing.T) {
+	s := integrationStack(t)
+	patient := s.testPatient(t)
+	w := s.testWindows(t)
+	k := conditionKey(patient, spo2Critical)
+	// The takeover time outlasts the breaches below, which would otherwise
+	// take over aa, never marked sent.
+	p := claimPolicy{clearAfter: time.Second, takeOver: 2 * time.Second, renotify: time.Hour}
+	try := func(id string) granted {
+		t.Helper()
+		got, err := w.claimConditions(t.Context(), []claim{{k, id}}, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got[0]
+	}
+	take := func() []closing {
+		t.Helper()
+		cs, err := w.takeDue(t.Context(), 10, p.takeOver)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cs
+	}
+
+	if !try("aa").ok {
+		t.Fatal("the first breach wasn't granted")
+	}
+	if cs := take(); len(cs) != 0 {
+		t.Fatalf("took %v before the clear time", cs)
+	}
+	// Breaches keep it open past the clear time from the first.
+	for range 3 {
+		time.Sleep(300 * time.Millisecond)
+		if g := try("bb"); g.ok {
+			t.Fatal("a breach of the open condition was granted")
+		}
+	}
+	if cs := take(); len(cs) != 0 {
+		t.Fatalf("took %v while breaches kept the condition open", cs)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	cs := take()
+	if len(cs) != 1 || cs[0].key != k || cs[0].alertID != "aa" || time.Since(cs[0].at) > 5*time.Second {
+		t.Fatalf("took %v, want the condition with its alert aa", cs)
+	}
+	if again := take(); len(again) != 0 {
+		t.Errorf("took %v again within the takeover time", again)
+	}
+	// A closer that died is replaced after the takeover time.
+	time.Sleep(2200 * time.Millisecond)
+	if again := take(); len(again) != 1 || again[0].alertID != "aa" {
+		t.Fatalf("took %v after the takeover time, want the condition again", again)
+	}
+	// A breach while it's closing opens a new condition, which the old
+	// close then leaves alone.
+	if g := try("cc"); !g.ok || g.closed != "" {
+		t.Errorf("breach while closing = %+v, want granted with nothing for it to close", g)
+	}
+	if err := w.markClosed(t.Context(), cs); err != nil {
+		t.Fatal(err)
+	}
+	if v := s.rdb.Get(t.Context(), k).Val(); !strings.HasPrefix(v, "pending:cc:") {
+		t.Errorf("condition = %q after the old close finished, want the new one", v)
+	}
+	if s.rdb.ZScore(t.Context(), w.conditions, k).Err() != nil {
+		t.Error("the old close removed the new condition's close time")
+	}
+	// Past its clear time, a breach before the closer gets there reopens it
+	// and closes the old one itself.
+	time.Sleep(1200 * time.Millisecond)
+	if g := try("dd"); !g.ok || g.closed != "cc" {
+		t.Errorf("breach after the clear time = %+v, want granted, closing cc", g)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	cs = take()
+	if len(cs) != 1 || cs[0].alertID != "dd" {
+		t.Fatalf("took %v, want dd", cs)
+	}
+	if err := w.markClosed(t.Context(), cs); err != nil {
+		t.Fatal(err)
+	}
+	if s.rdb.Exists(t.Context(), k).Val() != 0 || s.rdb.ZScore(t.Context(), w.conditions, k).Err() == nil {
+		t.Error("a closed condition left its key or close time behind")
+	}
+	if !try("ee").ok {
+		t.Error("a breach after the close wasn't granted")
+	}
+	// A key gone (its TTL ran out) leaves nothing to close.
+	s.rdb.Del(t.Context(), k)
+	time.Sleep(1200 * time.Millisecond)
+	if cs := take(); len(cs) != 0 {
+		t.Errorf("took %v with the key gone", cs)
+	}
+	if s.rdb.ZScore(t.Context(), w.conditions, k).Err() == nil {
+		t.Error("a close time with no key was kept")
 	}
 }
 

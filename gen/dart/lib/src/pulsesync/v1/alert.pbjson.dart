@@ -98,6 +98,56 @@ final $typed_data.Uint8List alertDescriptor = $convert.base64Decode(
     'ZG93GAcgASgLMhkuZ29vZ2xlLnByb3RvYnVmLkR1cmF0aW9uUgZ3aW5kb3cSLwoEaG9wcxgIIA'
     'EoCzIbLnB1bHNlc3luYy52MS5Ib3BUaW1lc3RhbXBzUgRob3Bz');
 
+@$core.Deprecated('Use alertClearedDescriptor instead')
+const AlertCleared$json = {
+  '1': 'AlertCleared',
+  '2': [
+    {'1': 'alert_id', '3': 1, '4': 1, '5': 9, '10': 'alertId'},
+    {'1': 'patient_id', '3': 2, '4': 1, '5': 9, '10': 'patientId'},
+    {
+      '1': 'metric',
+      '3': 3,
+      '4': 1,
+      '5': 14,
+      '6': '.pulsesync.v1.Metric',
+      '10': 'metric'
+    },
+    {
+      '1': 'severity',
+      '3': 4,
+      '4': 1,
+      '5': 14,
+      '6': '.pulsesync.v1.Severity',
+      '10': 'severity'
+    },
+    {
+      '1': 'window',
+      '3': 5,
+      '4': 1,
+      '5': 11,
+      '6': '.google.protobuf.Duration',
+      '10': 'window'
+    },
+    {
+      '1': 'cleared_at',
+      '3': 6,
+      '4': 1,
+      '5': 11,
+      '6': '.google.protobuf.Timestamp',
+      '10': 'clearedAt'
+    },
+  ],
+};
+
+/// Descriptor for `AlertCleared`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List alertClearedDescriptor = $convert.base64Decode(
+    'CgxBbGVydENsZWFyZWQSGQoIYWxlcnRfaWQYASABKAlSB2FsZXJ0SWQSHQoKcGF0aWVudF9pZB'
+    'gCIAEoCVIJcGF0aWVudElkEiwKBm1ldHJpYxgDIAEoDjIULnB1bHNlc3luYy52MS5NZXRyaWNS'
+    'Bm1ldHJpYxIyCghzZXZlcml0eRgEIAEoDjIWLnB1bHNlc3luYy52MS5TZXZlcml0eVIIc2V2ZX'
+    'JpdHkSMQoGd2luZG93GAUgASgLMhkuZ29vZ2xlLnByb3RvYnVmLkR1cmF0aW9uUgZ3aW5kb3cS'
+    'OQoKY2xlYXJlZF9hdBgGIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXBSCWNsZWFyZW'
+    'RBdA==');
+
 @$core.Deprecated('Use hopTimestampsDescriptor instead')
 const HopTimestamps$json = {
   '1': 'HopTimestamps',

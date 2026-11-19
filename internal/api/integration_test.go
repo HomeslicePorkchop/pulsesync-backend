@@ -21,6 +21,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -45,6 +46,9 @@ type stack struct {
 	// live feed origins, as configured for the stack.
 	dashboardOrigins []string
 	liveOrigins      []string
+	// redisAddr and redisPassword reach the workers' Redis; an empty address
+	// skips the tests that need it.
+	redisAddr, redisPassword string
 }
 
 func integrationStack(t *testing.T) stack {
@@ -86,6 +90,7 @@ func integrationStack(t *testing.T) stack {
 	return stack{db: db, dsn: dsn, brokers: strings.Split(brokers, ","), kafka: kafka, apiURL: os.Getenv("API_TEST_URL"), fleetKey: env["SIM_FLEET_API_KEY"],
 		dashboardOrigins: strings.Split(setting("DASHBOARD_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"), ","),
 		liveOrigins:      strings.Split(setting("API_LIVE_ORIGINS", "localhost:5173,127.0.0.1:5173"), ","),
+		redisAddr:        os.Getenv("WORKERS_TEST_REDIS_ADDR"), redisPassword: setting("REDIS_PASSWORD", ""),
 	}
 }
 
@@ -127,8 +132,12 @@ func (s stack) testPatient(t *testing.T) (patient, ward, device string) {
 	return patient, ward, device
 }
 
+// testLookback is the compose stack's OpenAlertsLookback: the workers'
+// default renotify and clear times, plus a minute.
+const testLookback = 7 * time.Minute
+
 // apiServer serves the API's handlers in-process. uid-c is a clinician and
-// uid-v a viewer; the feed consumes the real topics from now on.
+// uid-v a viewer; the feed consumes the real topics as Run does.
 func (s stack) apiServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	return s.apiServerFor(t, fixedStaff{"uid-c": clinician, "uid-v": viewer})
@@ -140,18 +149,17 @@ func (s stack) apiServerFor(t *testing.T, staff fixedStaff) *httptest.Server {
 	m := newMetrics()
 	log := slog.New(slog.DiscardHandler)
 	st := newStore(s.db)
-	h := newHub(m)
+	h := newHub(m, testLookback)
 	if err := h.refreshDirectory(t.Context(), st); err != nil {
 		t.Fatal(err)
 	}
-	consumer, err := kgo.NewClient(kgo.SeedBrokers(s.brokers...),
-		kgo.ConsumeTopics(telemetryTopic, alertsTopic, deviceStatusTopic), kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
+	ctx, cancel := context.WithCancel(context.Background())
+	closeFeed, err := startFeed(ctx, s.brokers, h, testLookback, 5*time.Minute, m, log)
 	if err != nil {
+		cancel()
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(func() { cancel(); consumer.Close() })
-	go newFeed(h, 5*time.Minute, m, log).run(ctx, consumer)
+	t.Cleanup(func() { cancel(); closeFeed() })
 	auth := testAuth(staff)
 	handler, _ := routes(&handlers{store: st, now: time.Now, maxSkew: 5 * time.Minute, m: m, log: log}, auth,
 		&live{hub: h, auth: auth, authTimeout: liveAuthTimeout, done: ctx.Done(), m: m, log: log}, m)
@@ -770,6 +778,127 @@ func TestIntegrationLiveFeed(t *testing.T) {
 	}
 	if strings.Join(kinds, ",") != "alert,status" {
 		t.Errorf("events after the alert = %v, want one alert then the device status", kinds)
+	}
+}
+
+// TestIntegrationAlertConditionsOnTheLiveFeed is #36's acceptance test,
+// against the workers container: a critical frame opens a condition, which
+// an API started afterwards reports in its ack to a subscribe, and closing
+// it reaches the live client as an AlertCleared within about a second. The
+// condition's close time is brought forward rather than waiting out the 60 s
+// clear time.
+func TestIntegrationAlertConditionsOnTheLiveFeed(t *testing.T) {
+	s := integrationStack(t)
+	if s.redisAddr == "" {
+		t.Skip("WORKERS_TEST_REDIS_ADDR isn't set; can't bring the condition's close forward")
+	}
+	rdb := redis.NewClient(&redis.Options{Addr: s.redisAddr, Password: s.redisPassword})
+	t.Cleanup(func() { _ = rdb.Close() })
+	patient, _, device := s.testPatient(t)
+	conditionKey := "alert:{" + patient + "}:spo2:critical:0s"
+	t.Cleanup(func() {
+		_ = rdb.Del(context.Background(), conditionKey).Err()
+		_ = rdb.ZRem(context.Background(), "alert-conditions", conditionKey).Err()
+	})
+
+	// Open the condition, and wait for its alert.
+	ends, err := kadm.NewClient(s.kafka).ListEndOffsets(t.Context(), alertsTopic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := map[string]map[int32]kgo.Offset{alertsTopic: {}}
+	ends.Each(func(o kadm.ListedOffset) { from[alertsTopic][o.Partition] = kgo.NewOffset().At(o.Offset) })
+	alerts, err := kgo.NewClient(kgo.SeedBrokers(s.brokers...), kgo.ConsumePartitions(from))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(alerts.Close)
+	f := liveFrame(patient, 1)
+	f.DeviceId, f.Spo2Percent = device, proto.Float64(84)
+	b, err := proto.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.kafka.ProduceSync(t.Context(), &kgo.Record{Topic: telemetryTopic, Key: []byte(patient), Value: b}).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	var opened *pulsesyncv1.Alert
+	for deadline := time.Now().Add(10 * time.Second); opened == nil && time.Now().Before(deadline); {
+		ctx, cancel := context.WithDeadline(t.Context(), deadline)
+		fetches := alerts.PollFetches(ctx)
+		cancel()
+		fetches.EachRecord(func(r *kgo.Record) {
+			var a pulsesyncv1.Alert
+			if proto.Unmarshal(r.Value, &a) == nil && a.GetPatientId() == patient {
+				opened = &a
+			}
+		})
+	}
+	if opened == nil {
+		t.Fatal("no alert for the critical frame within 10 s")
+	}
+
+	// An API started now finds the condition open, and a subscribe reports it
+	// before any event.
+	srv := s.apiServer(t)
+	ws, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/live", nil)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ws.CloseNow() })
+	sendReq(t, ws, authReq(token(t, "uid-v")))
+	readEvent(t, ws)
+	sendReq(t, ws, subscribeReq([]string{patient}, nil))
+	ack := readEvent(t, ws).GetSubscribed()
+	if open := ack.GetOpenAlerts(); len(open) != 1 || open[0].GetAlertId() != opened.GetAlertId() {
+		t.Fatalf("ack = %v, want the open alert %s", ack, opened.GetAlertId())
+	}
+
+	// Close it now: the workers' closer takes conditions past their close time.
+	forced := time.Now()
+	if err := rdb.ZAddXX(t.Context(), "alert-conditions", redis.Z{Score: 0, Member: conditionKey}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var cleared *pulsesyncv1.AlertCleared
+	for cleared == nil {
+		_, b, err := ws.Read(ctx)
+		if err != nil {
+			t.Fatalf("no AlertCleared within 5 s of the close time: %v", err)
+		}
+		var ev pulsesyncv1.LiveEvent
+		if err := protojson.Unmarshal(b, &ev); err != nil {
+			t.Fatal(err)
+		}
+		cleared = ev.GetAlertCleared()
+	}
+	received := time.Now()
+	closedAt := cleared.GetClearedAt().AsTime()
+	t.Logf("closed %v after the close time; on the live feed %v after the workers closed it",
+		closedAt.Sub(forced).Round(time.Millisecond), received.Sub(closedAt).Round(time.Millisecond))
+	if cleared.GetAlertId() != opened.GetAlertId() || cleared.GetPatientId() != patient ||
+		cleared.GetMetric() != pulsesyncv1.Metric_METRIC_SPO2 || cleared.GetSeverity() != pulsesyncv1.Severity_SEVERITY_CRITICAL || cleared.Window != nil {
+		t.Errorf("cleared = %v, want the condition of alert %s", cleared, opened.GetAlertId())
+	}
+	// Measured on this clock alone: Redis's, which dates the clear, may be
+	// off from it (as on WSL after the host sleeps). The workers look every
+	// 250 ms, so a second after that is the issue's "about a second".
+	if d := received.Sub(forced); d > 1250*time.Millisecond {
+		t.Errorf("the clear reached the live feed %v after the close time, want within the workers' 250 ms interval and a second", d)
+	}
+	sendReq(t, ws, subscribeReq([]string{patient}, nil))
+	for {
+		ev := readEvent(t, ws)
+		if ev.GetSubscribed() != nil {
+			if open := ev.GetSubscribed().GetOpenAlerts(); len(open) != 0 {
+				t.Errorf("after the clear the ack reports %v open, want none", open)
+			}
+			break
+		}
 	}
 }
 

@@ -77,6 +77,60 @@ export declare type Alert = Message<"pulsesync.v1.Alert"> & {
 export declare const AlertSchema: GenMessage<Alert>;
 
 /**
+ * AlertCleared says a patient's alert condition has closed: no reading has
+ * breached its rule for the workers' clear-after time (WORKERS_ALERT_CLEAR_AFTER).
+ * The stream workers publish it to the alert-clears topic, and the API
+ * forwards it to the live feed. The condition is the one alert_id belongs
+ * to: the patient, metric, severity and window repeat that alert's.
+ *
+ * @generated from message pulsesync.v1.AlertCleared
+ */
+export declare type AlertCleared = Message<"pulsesync.v1.AlertCleared"> & {
+  /**
+   * The condition's latest alert (a still-open condition alerts again every
+   * WORKERS_ALERT_RENOTIFY, under a new alert_id).
+   *
+   * @generated from field: string alert_id = 1;
+   */
+  alertId: string;
+
+  /**
+   * @generated from field: string patient_id = 2;
+   */
+  patientId: string;
+
+  /**
+   * @generated from field: pulsesync.v1.Metric metric = 3;
+   */
+  metric: Metric;
+
+  /**
+   * @generated from field: pulsesync.v1.Severity severity = 4;
+   */
+  severity: Severity;
+
+  /**
+   * Unset for instant rules, as in Alert.
+   *
+   * @generated from field: google.protobuf.Duration window = 5;
+   */
+  window?: Duration | undefined;
+
+  /**
+   * When the workers closed the condition.
+   *
+   * @generated from field: google.protobuf.Timestamp cleared_at = 6;
+   */
+  clearedAt?: Timestamp | undefined;
+};
+
+/**
+ * Describes the message pulsesync.v1.AlertCleared.
+ * Use `create(AlertClearedSchema)` to create a new message.
+ */
+export declare const AlertClearedSchema: GenMessage<AlertCleared>;
+
+/**
  * HopTimestamps records when a triggering frame and its alert passed each hop
  * between the simulator and the caregiver's phone. Each hop sets its own field.
  *

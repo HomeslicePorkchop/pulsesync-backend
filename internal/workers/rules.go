@@ -406,6 +406,27 @@ func conditionKey(patientID string, r Rule) string {
 	return "alert:{" + patientID + "}:" + r.id()
 }
 
+// parseConditionKey returns the patient and rule (without bounds) a
+// condition key names.
+func parseConditionKey(k string) (patientID string, r Rule, ok bool) {
+	rest, ok := strings.CutPrefix(k, "alert:{")
+	if !ok {
+		return "", Rule{}, false
+	}
+	patientID, id, ok := strings.Cut(rest, "}:")
+	parts := strings.Split(id, ":")
+	if !ok || patientID == "" || len(parts) != 3 {
+		return "", Rule{}, false
+	}
+	severity, okSeverity := pulsesyncv1.Severity_value["SEVERITY_"+strings.ToUpper(parts[1])]
+	seconds, err := strconv.ParseInt(strings.TrimSuffix(parts[2], "s"), 10, 64)
+	r = Rule{Metric: Metric(parts[0]), Severity: pulsesyncv1.Severity(severity), Window: time.Duration(seconds) * time.Second}
+	if _, okMetric := metricEnums[r.Metric]; !okMetric || !okSeverity || r.Severity == pulsesyncv1.Severity_SEVERITY_UNSPECIFIED || err != nil || seconds < 0 || r.id() != id {
+		return "", Rule{}, false
+	}
+	return patientID, r, true
+}
+
 // windowQuery asks for a patient's readings of a metric arriving from From to
 // To, inclusive.
 type windowQuery struct {
@@ -443,7 +464,7 @@ type outgoing struct {
 type rules struct {
 	thresholds interface{ forPatient(string) []Rule }
 	read       func(context.Context, []windowQuery) ([][]Sample, error)
-	claim      func(context.Context, []claim, claimPolicy) ([]bool, error)
+	claim      func(context.Context, []claim, claimPolicy) ([]granted, error)
 	ids        alertIDs
 	policy     claimPolicy
 	// maxAge is the oldest a frame's arrival may be, when it's evaluated, to
@@ -460,8 +481,10 @@ type rules struct {
 // redelivery may never have been evaluated. Frames that arrived more than
 // maxAge before evaluation (a backlog, or a batch held up by retries) raise
 // no alerts. Breaches of an open condition are suppressed (see
-// Windows.claimConditions). It's safe to repeat after an error.
-func (e *rules) evaluate(ctx context.Context, frames []*pulsesyncv1.TelemetryFrame, consumedAt time.Time) ([]outgoing, error) {
+// Windows.claimConditions). Besides the alerts it returns the AlertCleared of
+// each condition that had closed before a breach reopened it, and the closer
+// hadn't reached. It's safe to repeat after an error.
+func (e *rules) evaluate(ctx context.Context, frames []*pulsesyncv1.TelemetryFrame, consumedAt time.Time) ([]outgoing, []*pulsesyncv1.AlertCleared, error) {
 	now := e.now()
 	var breaches []breach
 	var queries []windowQuery
@@ -503,7 +526,7 @@ func (e *rules) evaluate(ctx context.Context, frames []*pulsesyncv1.TelemetryFra
 	if len(queries) > 0 {
 		results, err := e.read(ctx, queries)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, p := range windowed {
 			if avg, ok := average(results[p.query], p.at, p.rule.Window); ok {
@@ -515,7 +538,7 @@ func (e *rules) evaluate(ctx context.Context, frames []*pulsesyncv1.TelemetryFra
 	}
 	if len(breaches) == 0 {
 		e.m.late.Add(float64(late))
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	// A frame delivered twice in one batch breaches twice with the same
@@ -534,19 +557,23 @@ func (e *rules) evaluate(ctx context.Context, frames []*pulsesyncv1.TelemetryFra
 	}
 	send, err := e.claim(ctx, claims, e.policy)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	e.m.late.Add(float64(late))
 	detectedAt := timestamppb.New(now)
 	var out []outgoing
+	var cleared []*pulsesyncv1.AlertCleared
 	for i, b := range unique {
-		if !send[i] {
+		if !send[i].ok {
 			e.m.suppressed.Inc()
 			continue
 		}
+		if send[i].closed != "" {
+			cleared = append(cleared, newCleared(b.frame.GetPatientId(), b.rule, send[i].closed, send[i].at))
+		}
 		out = append(out, outgoing{newAlert(b, claims[i].alertID, timestamppb.New(consumedAt), detectedAt), claims[i]})
 	}
-	return out, nil
+	return out, cleared, nil
 }
 
 // average returns the mean of the readings that arrived in the window ending
@@ -597,4 +624,20 @@ func newAlert(b breach, id string, consumedAt, detectedAt *timestamppb.Timestamp
 		a.Window = durationpb.New(b.rule.Window)
 	}
 	return a
+}
+
+// newCleared says the condition of patientID's rule r, whose latest alert is
+// alertID, closed at at.
+func newCleared(patientID string, r Rule, alertID string, at time.Time) *pulsesyncv1.AlertCleared {
+	c := &pulsesyncv1.AlertCleared{
+		AlertId:   alertID,
+		PatientId: patientID,
+		Metric:    metricEnums[r.Metric],
+		Severity:  r.Severity,
+		ClearedAt: timestamppb.New(at),
+	}
+	if r.Window > 0 {
+		c.Window = durationpb.New(r.Window)
+	}
+	return c
 }
