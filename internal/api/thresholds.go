@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -87,7 +89,8 @@ func parseEdit(r io.Reader, metric string) (thresholdEdit, error) {
 	// The decoder below matches names regardless of case, so a key like
 	// Expected_Min would be decoded but missed by the checks of which keys are
 	// present: an edit meant to be conditional would then go ahead anyway.
-	for k := range keys {
+	// Sorted, so the reply names the same key every time.
+	for _, k := range slices.Sorted(maps.Keys(keys)) {
 		if !editKeys[k] {
 			return thresholdEdit{}, fmt.Errorf("%q isn't a field of a threshold edit: they're %s", k, strings.Join(editKeyNames, ", "))
 		}
@@ -99,7 +102,7 @@ func parseEdit(r io.Reader, metric string) (thresholdEdit, error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&b); err != nil {
-		return thresholdEdit{}, errors.New("min_value, max_value, expected_min and expected_max must be numbers or null, expected_updated_at an RFC 3339 time, and no other fields are allowed")
+		return thresholdEdit{}, errors.New("min_value, max_value, expected_min and expected_max must be numbers or null, and expected_updated_at an RFC 3339 time")
 	}
 	e := thresholdEdit{MinValue: b.MinValue, MaxValue: b.MaxValue, expect: expectation{updatedAt: b.ExpectedUpdatedAt}}
 	_, hasMin := keys["expected_min"]
