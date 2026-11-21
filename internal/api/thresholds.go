@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/url"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // The API names metrics and severities in lower case; the thresholds table
@@ -31,10 +34,20 @@ var plausible = map[string][2]float64{
 
 // thresholdEdit is the body of PUT .../thresholds/{metric}/{severity}.
 // Both bounds must be given, null to have none, so an edit never drops a
-// default's bound by leaving it out.
+// default's bound by leaving it out. expect is what the client saw of the
+// rule it's replacing, if it said.
 type thresholdEdit struct {
-	MinValue *float64 `json:"min_value"`
-	MaxValue *float64 `json:"max_value"`
+	MinValue, MaxValue *float64
+	expect             expectation
+}
+
+// editBody is thresholdEdit as sent.
+type editBody struct {
+	MinValue          *float64   `json:"min_value"`
+	MaxValue          *float64   `json:"max_value"`
+	ExpectedMin       *float64   `json:"expected_min"`
+	ExpectedMax       *float64   `json:"expected_max"`
+	ExpectedUpdatedAt *time.Time `json:"expected_updated_at"`
 }
 
 // maxEditBody bounds a threshold edit's body.
@@ -60,11 +73,20 @@ func parseEdit(r io.Reader, metric string) (thresholdEdit, error) {
 			return thresholdEdit{}, fmt.Errorf("%s is required (use null for no bound)", k)
 		}
 	}
-	var e thresholdEdit
+	if v, ok := keys["expected_updated_at"]; ok && string(v) == "null" {
+		return thresholdEdit{}, errors.New("expected_updated_at must be the rule's updated_at, or left out")
+	}
+	var b editBody
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&e); err != nil {
-		return thresholdEdit{}, errors.New("min_value and max_value must be numbers or null, and no other fields are allowed")
+	if err := dec.Decode(&b); err != nil {
+		return thresholdEdit{}, errors.New("min_value, max_value, expected_min and expected_max must be numbers or null, expected_updated_at an RFC 3339 time, and no other fields are allowed")
+	}
+	e := thresholdEdit{MinValue: b.MinValue, MaxValue: b.MaxValue, expect: expectation{updatedAt: b.ExpectedUpdatedAt}}
+	_, hasMin := keys["expected_min"]
+	_, hasMax := keys["expected_max"]
+	if e.expect.bounds, err = expectedBounds(hasMin, hasMax, b.ExpectedMin, b.ExpectedMax); err != nil {
+		return thresholdEdit{}, err
 	}
 	if e.MinValue == nil && e.MaxValue == nil {
 		return thresholdEdit{}, errors.New("at least one of min_value and max_value must be set")
@@ -77,6 +99,110 @@ func parseEdit(r io.Reader, metric string) (thresholdEdit, error) {
 	}
 	if e.MinValue != nil && e.MaxValue != nil && *e.MinValue >= *e.MaxValue {
 		return thresholdEdit{}, errors.New("min_value must be below max_value")
+	}
+	return e, nil
+}
+
+// expectation is what a client saw of the rule in force that its edit
+// replaces (#47): the bounds, the time it was last changed, or both. The edit
+// goes ahead only if the rule still matches every part given; with neither,
+// it's unconditional.
+type expectation struct {
+	bounds    *bounds
+	updatedAt *time.Time
+}
+
+// staleError is an edit's expectation not matching the rule in force, now
+// cur.
+type staleError struct{ cur bounds }
+
+func (e *staleError) Error() string { return "the rule in force isn't the one expected" }
+
+// message describes the rule in force for the client.
+func (e *staleError) message() string {
+	var alerts []string
+	if e.cur.min != nil {
+		alerts = append(alerts, fmt.Sprintf("below %g", *e.cur.min))
+	}
+	if e.cur.max != nil {
+		alerts = append(alerts, fmt.Sprintf("above %g", *e.cur.max))
+	}
+	return fmt.Sprintf("this rule has changed since it was loaded: it now alerts %s. Load it again, and check the change, before saving it",
+		strings.Join(alerts, " and "))
+}
+
+// check returns a *staleError unless the rule in force, with bounds cur and
+// last changed at, matches e.
+func (e expectation) check(cur bounds, at time.Time) error {
+	if e.bounds != nil && (!sameBound(e.bounds.min, cur.min) || !sameBound(e.bounds.max, cur.max)) ||
+		e.updatedAt != nil && !e.updatedAt.Equal(at) {
+		return &staleError{cur: cur}
+	}
+	return nil
+}
+
+// sameBound reports whether two bounds are equal, nil being none. Bounds
+// are compared exactly: a client sends back the numbers it was given, which
+// JSON carries without loss.
+func sameBound(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// expectedBounds returns the expected bounds of an edit, given both or
+// neither.
+func expectedBounds(hasMin, hasMax bool, minV, maxV *float64) (*bounds, error) {
+	if hasMin != hasMax {
+		return nil, errors.New("expected_min and expected_max must be given together (use null for no bound)")
+	}
+	if !hasMin {
+		return nil, nil
+	}
+	return &bounds{minV, maxV}, nil
+}
+
+// parseExpectation reads a reset's expectation from its query: the same
+// names as an edit's body, with null for no bound. Its error is safe to show
+// to the client.
+func parseExpectation(q url.Values) (expectation, error) {
+	for _, k := range []string{"expected_min", "expected_max", "expected_updated_at"} {
+		if len(q[k]) > 1 {
+			return expectation{}, fmt.Errorf("%s is given more than once", k)
+		}
+	}
+	bound := func(k string) (*float64, error) {
+		v := q.Get(k)
+		if v == "null" {
+			return nil, nil
+		}
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, fmt.Errorf("%s must be a number or null", k)
+		}
+		return &f, nil
+	}
+	var e expectation
+	if q.Has("expected_min") && q.Has("expected_max") {
+		minV, err := bound("expected_min")
+		if err != nil {
+			return expectation{}, err
+		}
+		maxV, err := bound("expected_max")
+		if err != nil {
+			return expectation{}, err
+		}
+		e.bounds = &bounds{minV, maxV}
+	} else if _, err := expectedBounds(q.Has("expected_min"), q.Has("expected_max"), nil, nil); err != nil {
+		return expectation{}, err
+	}
+	if q.Has("expected_updated_at") {
+		at, err := time.Parse(time.RFC3339Nano, q.Get("expected_updated_at"))
+		if err != nil {
+			return expectation{}, errors.New("expected_updated_at must be an RFC 3339 time, as the rule's updated_at")
+		}
+		e.updatedAt = &at
 	}
 	return e, nil
 }
