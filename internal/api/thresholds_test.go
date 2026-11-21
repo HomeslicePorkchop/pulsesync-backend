@@ -31,7 +31,10 @@ func TestParseEditExpectation(t *testing.T) {
 		`{"min_value": 92, "max_value": null, "expected_min": "90", "expected_max": null}`: {err: "numbers or null"},
 		`{"min_value": 92, "max_value": null, "expected_updated_at": "yesterday"}`:         {err: "RFC 3339"},
 		`{"min_value": 92, "max_value": null, "expected_updated_at": null}`:                {err: "left out"},
-		`{"min_value": 92, "max_value": null, "expected_window": 0}`:                       {err: "no other fields"},
+		`{"min_value": 92, "max_value": null, "Expected_Min": 91, "Expected_Max": null}`:   {err: "isn't a field"},
+		`{"min_value": 92, "max_value": null, "Expected_Updated_At": null}`:                {err: "isn't a field"},
+		`{"Min_Value": 92, "max_value": null, "min_value": 92}`:                            {err: "isn't a field"},
+		`{"min_value": 92, "max_value": null, "expected_window": 0}`:                       {err: "isn't a field"},
 	} {
 		e, err := parseEdit(strings.NewReader(body), "SPO2")
 		if want.err != "" {

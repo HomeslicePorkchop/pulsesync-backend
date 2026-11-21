@@ -50,6 +50,17 @@ type editBody struct {
 	ExpectedUpdatedAt *time.Time `json:"expected_updated_at"`
 }
 
+// editKeyNames are editBody's fields, as sent.
+var editKeyNames = []string{"min_value", "max_value", "expected_min", "expected_max", "expected_updated_at"}
+
+var editKeys = func() map[string]bool {
+	m := map[string]bool{}
+	for _, k := range editKeyNames {
+		m[k] = true
+	}
+	return m
+}()
+
 // maxEditBody bounds a threshold edit's body.
 const maxEditBody = 4 << 10
 
@@ -71,6 +82,14 @@ func parseEdit(r io.Reader, metric string) (thresholdEdit, error) {
 	for _, k := range []string{"min_value", "max_value"} {
 		if _, ok := keys[k]; !ok {
 			return thresholdEdit{}, fmt.Errorf("%s is required (use null for no bound)", k)
+		}
+	}
+	// The decoder below matches names regardless of case, so a key like
+	// Expected_Min would be decoded but missed by the checks of which keys are
+	// present: an edit meant to be conditional would then go ahead anyway.
+	for k := range keys {
+		if !editKeys[k] {
+			return thresholdEdit{}, fmt.Errorf("%q isn't a field of a threshold edit: they're %s", k, strings.Join(editKeyNames, ", "))
 		}
 	}
 	if v, ok := keys["expected_updated_at"]; ok && string(v) == "null" {

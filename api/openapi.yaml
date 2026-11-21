@@ -394,6 +394,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Threshold" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
@@ -644,6 +645,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Threshold" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
@@ -812,7 +814,7 @@ components:
     ExpectedUpdatedAt:
       name: expected_updated_at
       in: query
-      description: The rule's `updated_at` as the client loaded it, sent back unchanged
+      description: The rule's `updated_at` as the client loaded it, sent back unchanged and percent-encoded, so a `+` in its offset is sent as `%2B`
       schema: { type: string, format: date-time }
 
   responses:
@@ -885,7 +887,7 @@ components:
       properties:
         error:
           type: string
-          description: A stable code, e.g. unauthenticated, forbidden, not_found, invalid_threshold, invalid_range, invalid_token_registration, invalid_follows, unknown_follows, invalid_receipts, internal, unavailable, busy
+          description: A stable code, e.g. unauthenticated, forbidden, not_found, invalid_threshold, stale_threshold, no_default, invalid_range, invalid_token_registration, invalid_follows, unknown_follows, invalid_receipts, internal, unavailable, busy
         message: { type: string, description: For people; may change }
     Role:
       type: string
