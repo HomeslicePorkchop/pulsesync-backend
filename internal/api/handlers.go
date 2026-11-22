@@ -128,6 +128,7 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 // fail replies to a failed query: 404 for errNotFound, 500 otherwise.
 func (h *handlers) fail(w http.ResponseWriter, r *http.Request, err error, what string) {
 	var unknown *unknownFollowsError
+	var stale *staleError
 	switch {
 	case errors.Is(err, errNotFound):
 		writeError(w, http.StatusNotFound, "not_found", what+" not found")
@@ -141,6 +142,8 @@ func (h *handlers) fail(w http.ResponseWriter, r *http.Request, err error, what 
 		writeError(w, http.StatusForbidden, "forbidden", "this user isn't allowed to use the API")
 	case errors.As(err, &unknown):
 		writeError(w, http.StatusBadRequest, "unknown_follows", unknownMessage(unknown))
+	case errors.As(err, &stale):
+		writeError(w, http.StatusConflict, "stale_threshold", stale.message())
 	case errors.Is(err, errNoDefault):
 		writeError(w, http.StatusConflict, "no_default", "there must be exactly one default rule for this metric and severity to override")
 	default:
@@ -373,7 +376,7 @@ func (h *handlers) setThreshold(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
-	t, err := h.store.setOverride(ctx, r.PathValue("id"), metric, severity, e.MinValue, e.MaxValue, principalFrom(r.Context()))
+	t, err := h.store.setOverride(ctx, r.PathValue("id"), metric, severity, e.MinValue, e.MaxValue, e.expect, principalFrom(r.Context()))
 	if err != nil {
 		h.fail(w, r, err, "patient")
 		return
@@ -387,9 +390,14 @@ func (h *handlers) resetThreshold(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	expect, err := parseExpectation(r.URL.Query())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_threshold", err.Error())
+		return
+	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
-	t, err := h.store.resetOverride(ctx, r.PathValue("id"), metric, severity, principalFrom(r.Context()))
+	t, err := h.store.resetOverride(ctx, r.PathValue("id"), metric, severity, expect, principalFrom(r.Context()))
 	if err != nil {
 		h.fail(w, r, err, "patient or override")
 		return
@@ -470,7 +478,7 @@ func (h *handlers) setWardThreshold(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
-	t, err := h.store.setWardDefault(ctx, ward, metric, severity, e.MinValue, e.MaxValue, principalFrom(r.Context()))
+	t, err := h.store.setWardDefault(ctx, ward, metric, severity, e.MinValue, e.MaxValue, e.expect, principalFrom(r.Context()))
 	if err != nil {
 		h.fail(w, r, err, "ward with patients")
 		return
@@ -488,9 +496,14 @@ func (h *handlers) resetWardThreshold(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	expect, err := parseExpectation(r.URL.Query())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_threshold", err.Error())
+		return
+	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
-	t, err := h.store.resetWardDefault(ctx, ward, metric, severity, principalFrom(r.Context()))
+	t, err := h.store.resetWardDefault(ctx, ward, metric, severity, expect, principalFrom(r.Context()))
 	if err != nil {
 		h.fail(w, r, err, "ward or its rule")
 		return

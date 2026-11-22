@@ -24,7 +24,7 @@ func TestParseEdit(t *testing.T) {
 		`{"min_value": -1, "max_value": null}`:              "from 0 to 100",
 		`{"min_value": 90, "max_value": 101}`:               "from 0 to 100",
 		`{"min_value": "90", "max_value": null}`:            "numbers or null",
-		`{"min_value": 90, "max_value": null, "window": 5}`: "no other fields",
+		`{"min_value": 90, "max_value": null, "window": 5}`: "isn't a field",
 		`[90, 99]`: "JSON object",
 		`not json`: "JSON object",
 		`{"min_value": 90, "max_value": null} trailing`: "JSON object",

@@ -274,15 +274,16 @@ func (sc scope) match() (string, any) {
 // setOverride sets a patient's own bounds for the rule with metric and
 // severity (database names), keeping the default's window, records the change
 // and notifies the workers, in one transaction. It returns the rule now in
-// force.
-func (s *store) setOverride(ctx context.Context, patientID, metric, severity string, minV, maxV *float64, by principal) (Threshold, error) {
+// force. If the rule in force before doesn't match expect, it changes nothing
+// and returns a *staleError.
+func (s *store) setOverride(ctx context.Context, patientID, metric, severity string, minV, maxV *float64, expect expectation, by principal) (Threshold, error) {
 	var out Threshold
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		base, err := lockPatientForEdit(ctx, tx, patientID, metric, severity)
 		if err != nil {
 			return err
 		}
-		out, err = setRule(ctx, tx, scope{patientID: &patientID}, base, minV, maxV, by)
+		out, err = setRule(ctx, tx, scope{patientID: &patientID}, base, minV, maxV, expect, by)
 		return err
 	})
 	return out, err
@@ -291,15 +292,15 @@ func (s *store) setOverride(ctx context.Context, patientID, metric, severity str
 // resetOverride removes a patient's override of the rule with metric and
 // severity, records the change and notifies the workers. It returns the rule
 // now in force, their ward's or the global default, or errNotFound if there
-// was no override.
-func (s *store) resetOverride(ctx context.Context, patientID, metric, severity string, by principal) (Threshold, error) {
+// was no override, or a *staleError if the override doesn't match expect.
+func (s *store) resetOverride(ctx context.Context, patientID, metric, severity string, expect expectation, by principal) (Threshold, error) {
 	var out Threshold
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		base, err := lockPatientForEdit(ctx, tx, patientID, metric, severity)
 		if err != nil {
 			return err
 		}
-		out, err = resetRule(ctx, tx, scope{patientID: &patientID}, base, by)
+		out, err = resetRule(ctx, tx, scope{patientID: &patientID}, base, expect, by)
 		return err
 	})
 	return out, err
@@ -308,8 +309,9 @@ func (s *store) resetOverride(ctx context.Context, patientID, metric, severity s
 // setWardDefault sets ward's own bounds for the default rule with metric and
 // severity, keeping its window, for every patient on the ward without an
 // override of it. The ward must have a patient. It records the change and
-// notifies the workers, and returns the ward's rule.
-func (s *store) setWardDefault(ctx context.Context, ward, metric, severity string, minV, maxV *float64, by principal) (Threshold, error) {
+// notifies the workers, and returns the ward's rule, or a *staleError if the
+// rule in force on the ward before doesn't match expect.
+func (s *store) setWardDefault(ctx context.Context, ward, metric, severity string, minV, maxV *float64, expect expectation, by principal) (Threshold, error) {
 	var out Threshold
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		base, err := lockWardForEdit(ctx, tx, ward, metric, severity)
@@ -322,7 +324,7 @@ func (s *store) setWardDefault(ctx context.Context, ward, metric, severity strin
 		} else if err != nil {
 			return err
 		}
-		out, err = setRule(ctx, tx, scope{ward: &ward}, base, minV, maxV, by)
+		out, err = setRule(ctx, tx, scope{ward: &ward}, base, minV, maxV, expect, by)
 		return err
 	})
 	return out, err
@@ -331,33 +333,38 @@ func (s *store) setWardDefault(ctx context.Context, ward, metric, severity strin
 // resetWardDefault removes ward's own rule with metric and severity, so the
 // global default applies to its patients again, records the change and
 // notifies the workers. It returns the global default, or errNotFound if the
-// ward had no rule of its own.
-func (s *store) resetWardDefault(ctx context.Context, ward, metric, severity string, by principal) (Threshold, error) {
+// ward had no rule of its own, or a *staleError if it doesn't match expect.
+func (s *store) resetWardDefault(ctx context.Context, ward, metric, severity string, expect expectation, by principal) (Threshold, error) {
 	var out Threshold
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		base, err := lockWardForEdit(ctx, tx, ward, metric, severity)
 		if err != nil {
 			return err
 		}
-		out, err = resetRule(ctx, tx, scope{ward: &ward}, base, by)
+		out, err = resetRule(ctx, tx, scope{ward: &ward}, base, expect, by)
 		return err
 	})
 	return out, err
 }
 
 // setRule upserts sc's rule replacing base, and audits the change from the
-// rule in force before: sc's own, or base.
-func setRule(ctx context.Context, tx pgx.Tx, sc scope, base baseRule, minV, maxV *float64, by principal) (Threshold, error) {
-	old := base.bounds
+// rule in force before: sc's own, or base. If that doesn't match expect, it
+// changes nothing and returns a *staleError.
+func setRule(ctx context.Context, tx pgx.Tx, sc scope, base baseRule, minV, maxV *float64, expect expectation, by principal) (Threshold, error) {
+	old, oldAt := base.bounds, base.updatedAt
 	var cur bounds
+	var curAt time.Time
 	where, id := sc.match()
-	err := tx.QueryRow(ctx, `SELECT min_value, max_value FROM thresholds
+	err := tx.QueryRow(ctx, `SELECT min_value, max_value, updated_at FROM thresholds
 		WHERE `+where+` AND metric = $2 AND severity = $3 AND window_seconds = $4`,
-		id, base.metric, base.severity, base.window).Scan(&cur.min, &cur.max)
+		id, base.metric, base.severity, base.window).Scan(&cur.min, &cur.max, &curAt)
 	switch {
 	case err == nil:
-		old = cur
+		old, oldAt = cur, curAt
 	case !errors.Is(err, pgx.ErrNoRows):
+		return Threshold{}, err
+	}
+	if err := expect.check(old, oldAt); err != nil {
 		return Threshold{}, err
 	}
 	var updatedAt time.Time
@@ -382,17 +389,23 @@ func setRule(ctx context.Context, tx pgx.Tx, sc scope, base baseRule, minV, maxV
 }
 
 // resetRule deletes sc's rule replacing base, so base is in force again,
-// audits the change and returns base, or errNotFound if sc had no such rule.
-func resetRule(ctx context.Context, tx pgx.Tx, sc scope, base baseRule, by principal) (Threshold, error) {
+// audits the change and returns base, or errNotFound if sc had no such rule,
+// or a *staleError if it doesn't match expect.
+func resetRule(ctx context.Context, tx pgx.Tx, sc scope, base baseRule, expect expectation, by principal) (Threshold, error) {
 	var cur bounds
+	var curAt time.Time
 	where, id := sc.match()
 	err := tx.QueryRow(ctx, `DELETE FROM thresholds
 		WHERE `+where+` AND metric = $2 AND severity = $3 AND window_seconds = $4
-		RETURNING min_value, max_value`,
-		id, base.metric, base.severity, base.window).Scan(&cur.min, &cur.max)
+		RETURNING min_value, max_value, updated_at`,
+		id, base.metric, base.severity, base.window).Scan(&cur.min, &cur.max, &curAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Threshold{}, errNotFound
 	} else if err != nil {
+		return Threshold{}, err
+	}
+	// Returning the error rolls the transaction back, deletion and all.
+	if err := expect.check(cur, curAt); err != nil {
 		return Threshold{}, err
 	}
 	t := Threshold{
