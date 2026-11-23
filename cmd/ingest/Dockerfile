@@ -1,7 +1,7 @@
 # Build from the repo root: docker build -f cmd/ingest/Dockerfile .
 
 # Go here must be at least go.mod's go line (the image sets GOTOOLCHAIN=local).
-FROM golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS build
+FROM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
 WORKDIR /src
 COPY go.mod go.sum* ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
