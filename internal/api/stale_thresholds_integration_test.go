@@ -13,7 +13,8 @@ import (
 // TestIntegrationStaleThresholdEdits checks conditional edits (#47): a PUT or
 // DELETE whose expected values don't match the rule in force is 409
 // stale_threshold and changes nothing, records nothing; one that matches goes
-// ahead as before. For patients and wards.
+// ahead as before; one without expected values is 400 (#76). For patients
+// and wards.
 func TestIntegrationStaleThresholdEdits(t *testing.T) {
 	s := integrationStack(t)
 	patient, ward, _ := s.testPatient(t)
@@ -145,8 +146,83 @@ func TestIntegrationStaleThresholdEdits(t *testing.T) {
 		t.Errorf("a matching ward DELETE = %d %q", code, e)
 	}
 
+	// Without expected values, an edit is refused, and changes nothing (#76).
+	for _, edit := range []struct{ method, path, body string }{
+		{"PUT", pPath, `{"min_value": 92, "max_value": null}`},
+		{"DELETE", pPath, ""},
+		{"PUT", wPath, `{"min_value": 92, "max_value": null}`},
+		{"DELETE", wPath, ""},
+	} {
+		if code, e := send(edit.method, edit.path, edit.body, nil); code != 400 || e != "invalid_threshold" {
+			t.Errorf("%s %s without expected values = %d %q, want 400 invalid_threshold", edit.method, edit.path, code, e)
+		}
+	}
+
 	// Three patient changes and three ward changes went through.
 	if n := audits(); n != 6 {
 		t.Errorf("%d changes recorded, want 6", n)
+	}
+}
+
+// TestIntegrationThresholdEditsAsTheDashboardSends checks edits made as the
+// dashboard makes them (#76): every expected value copied verbatim from the
+// rule as GET returned it, updated_at included, for a rule still at the
+// global default and for the override or ward rule that replaced it.
+func TestIntegrationThresholdEditsAsTheDashboardSends(t *testing.T) {
+	s := integrationStack(t)
+	patient, ward, _ := s.testPatient(t)
+	s.cleanWard(t, ward)
+	srv := s.apiServer(t)
+
+	// loaded returns the spo2/critical rule's fields at path, as sent.
+	loaded := func(path string) map[string]json.RawMessage {
+		t.Helper()
+		var out struct{ Thresholds []map[string]json.RawMessage }
+		if code := call(t, srv, "uid-v", "GET", path, "", &out); code != 200 {
+			t.Fatalf("GET %s = %d", path, code)
+		}
+		for _, th := range out.Thresholds {
+			if string(th["metric"]) == `"spo2"` && string(th["severity"]) == `"critical"` {
+				return th
+			}
+		}
+		t.Fatalf("GET %s has no spo2/critical rule", path)
+		return nil
+	}
+	// put saves min 92 over rule, and del resets it, both expecting it.
+	put := func(path string, rule map[string]json.RawMessage) int {
+		t.Helper()
+		body := `{"min_value": 92, "max_value": null, "expected_min": ` + string(rule["min_value"]) +
+			`, "expected_max": ` + string(rule["max_value"]) + `, "expected_updated_at": ` + string(rule["updated_at"]) + `}`
+		return call(t, srv, "uid-c", "PUT", path, body, nil)
+	}
+	del := func(path string, rule map[string]json.RawMessage) int {
+		t.Helper()
+		var at string
+		if err := json.Unmarshal(rule["updated_at"], &at); err != nil {
+			t.Fatal(err)
+		}
+		q := url.Values{"expected_min": {string(rule["min_value"])}, "expected_max": {string(rule["max_value"])}, "expected_updated_at": {at}}
+		return call(t, srv, "uid-c", "DELETE", path+"?"+q.Encode(), "", nil)
+	}
+
+	for _, scope := range []struct{ rules, edit, source string }{
+		{"/v1/patients/" + patient + "/thresholds", "/v1/patients/" + patient + "/thresholds/spo2/critical", `"override"`},
+		{"/v1/wards/" + url.PathEscape(ward) + "/thresholds", "/v1/wards/" + url.PathEscape(ward) + "/thresholds/spo2/critical", `"ward"`},
+	} {
+		def := loaded(scope.rules)
+		if string(def["source"]) != `"default"` {
+			t.Fatalf("%s: spo2/critical source %s, want the default", scope.rules, def["source"])
+		}
+		if code := put(scope.edit, def); code != 200 {
+			t.Errorf("PUT %s from the default as loaded = %d, want 200", scope.edit, code)
+		}
+		own := loaded(scope.rules)
+		if string(own["source"]) != scope.source || string(own["min_value"]) != "92" {
+			t.Fatalf("%s after the PUT: %s %s, want %s 92", scope.rules, own["source"], own["min_value"], scope.source)
+		}
+		if code := del(scope.edit, own); code != 200 {
+			t.Errorf("DELETE %s of the rule as loaded = %d, want 200", scope.edit, code)
+		}
 	}
 }

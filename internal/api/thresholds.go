@@ -122,17 +122,28 @@ func parseEdit(r io.Reader, metric string) (thresholdEdit, error) {
 	if e.MinValue != nil && e.MaxValue != nil && *e.MinValue >= *e.MaxValue {
 		return thresholdEdit{}, errors.New("min_value must be below max_value")
 	}
+	if !e.expect.given() {
+		return thresholdEdit{}, errUnconditional
+	}
 	return e, nil
 }
 
 // expectation is what a client saw of the rule in force that its edit
 // replaces (#47): the bounds, the time it was last changed, or both. The edit
-// goes ahead only if the rule still matches every part given; with neither,
-// it's unconditional.
+// goes ahead only if the rule still matches every part given.
 type expectation struct {
 	bounds    *bounds
 	updatedAt *time.Time
 }
+
+// given reports whether e says anything about the rule.
+func (e expectation) given() bool { return e.bounds != nil || e.updatedAt != nil }
+
+// errUnconditional refuses an edit that doesn't say which rule it replaces:
+// it would overwrite an edit made since the client loaded the rule. #47 left
+// the expected values optional until the dashboard sent them, which it does
+// now (#76). Its message is safe to show to the client.
+var errUnconditional = errors.New("expected_min and expected_max, or expected_updated_at, are required: the rule as it was loaded, so an edit made since isn't overwritten")
 
 // staleError is an edit's expectation not matching the rule in force, now
 // cur.
@@ -225,6 +236,9 @@ func parseExpectation(q url.Values) (expectation, error) {
 			return expectation{}, errors.New("expected_updated_at must be an RFC 3339 time, as the rule's updated_at")
 		}
 		e.updatedAt = &at
+	}
+	if !e.given() {
+		return expectation{}, errUnconditional
 	}
 	return e, nil
 }

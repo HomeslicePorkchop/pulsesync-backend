@@ -2,12 +2,16 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func ptr(v float64) *float64 { return &v }
@@ -19,7 +23,7 @@ func TestParseEditExpectation(t *testing.T) {
 		at     *time.Time
 		err    string
 	}{
-		`{"min_value": 92, "max_value": null}`:                                                       {},
+		`{"min_value": 92, "max_value": null}`:                                                       {err: "are required"},
 		`{"min_value": 92, "max_value": null, "expected_min": 90, "expected_max": null}`:             {bounds: &bounds{ptr(90), nil}},
 		`{"min_value": 92, "max_value": null, "expected_min": null, "expected_max": 100.5}`:          {bounds: &bounds{nil, ptr(100.5)}},
 		`{"min_value": 92, "max_value": null, "expected_updated_at": "2026-11-20T09:30:00.123456Z"}`: {at: &at},
@@ -60,7 +64,8 @@ func TestParseExpectation(t *testing.T) {
 		at     *time.Time
 		err    string
 	}{
-		"":                                    {},
+		"":                                    {err: "are required"},
+		"limit=5":                             {err: "are required"},
 		"expected_min=90&expected_max=null":   {bounds: &bounds{ptr(90), nil}},
 		"expected_min=null&expected_max=39.5": {bounds: &bounds{nil, ptr(39.5)}},
 		"expected_updated_at=2026-11-20T09:30:00.123456Z":                                   {at: &at},
@@ -139,6 +144,64 @@ func TestStaleThresholdReply(t *testing.T) {
 		if rec.Code != http.StatusConflict || body.Error != "stale_threshold" || !strings.Contains(body.Message, want) {
 			t.Errorf("reply = %d %+v, want 409 stale_threshold saying %q", rec.Code, body, want)
 		}
+	}
+}
+
+// TestThresholdEditsRequireExpectedValues checks that a PUT or DELETE of a
+// patient's or ward's rule without the expected values is 400
+// invalid_threshold, counted as unconditional, before the store is reached
+// (#76).
+func TestThresholdEditsRequireExpectedValues(t *testing.T) {
+	h := &handlers{m: newMetrics()}
+	for action, tt := range map[string]struct {
+		serve  http.HandlerFunc
+		method string
+		body   string
+	}{
+		"set":        {h.setThreshold, http.MethodPut, `{"min_value": 92, "max_value": null}`},
+		"reset":      {h.resetThreshold, http.MethodDelete, ""},
+		"ward_set":   {h.setWardThreshold, http.MethodPut, `{"min_value": 92, "max_value": null}`},
+		"ward_reset": {h.resetWardThreshold, http.MethodDelete, ""},
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), tt.method, "/", strings.NewReader(tt.body))
+		for k, v := range map[string]string{"id": "pat-1", "ward": "ward-1", "metric": "spo2", "severity": "critical"} {
+			req.SetPathValue(k, v)
+		}
+		rec := httptest.NewRecorder()
+		tt.serve(rec, req)
+		var body struct{ Error, Message string }
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		if rec.Code != http.StatusBadRequest || body.Error != "invalid_threshold" || !strings.Contains(body.Message, "are required") {
+			t.Errorf("%s without expected values = %d %+v, want 400 invalid_threshold", action, rec.Code, body)
+		}
+		if got := testutil.ToFloat64(h.m.thresholdEdits.WithLabelValues(action, "unconditional")); got != 1 {
+			t.Errorf("%s: unconditional edits counted %v, want 1", action, got)
+		}
+	}
+}
+
+func TestCountEdit(t *testing.T) {
+	h := &handlers{m: newMetrics()}
+	h.countEdit("set", nil)
+	h.countEdit("set", &staleError{})
+	h.countEdit("set", fmt.Errorf("set: %w", &staleError{}))
+	h.countEdit("set", errUnconditional)
+	h.countEdit("set", errNotFound)                         // not counted
+	h.countEdit("set", errors.New("min_value is required")) // not counted
+	for outcome, want := range map[string]float64{"conditional": 1, "stale": 2, "unconditional": 1} {
+		if got := testutil.ToFloat64(h.m.thresholdEdits.WithLabelValues("set", outcome)); got != want {
+			t.Errorf("%s edits = %v, want %v", outcome, got, want)
+		}
+	}
+	for _, action := range []string{"reset", "ward_set", "ward_reset"} {
+		for _, outcome := range []string{"conditional", "stale", "unconditional"} {
+			if got := testutil.ToFloat64(h.m.thresholdEdits.WithLabelValues(action, outcome)); got != 0 {
+				t.Errorf("%s %s edits = %v, want 0", action, outcome, got)
+			}
+		}
+	}
+	if n := testutil.CollectAndCount(h.m.thresholdEdits); n != 12 {
+		t.Errorf("%d series, want the 12 there from the start: other failures add none", n)
 	}
 }
 

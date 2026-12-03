@@ -51,8 +51,8 @@ func newMetrics() *metrics {
 		}, []string{"reason"}),
 		thresholdEdits: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "api_threshold_edits_total",
-			Help: "Threshold edits, by action: set or reset (a patient's override), ward_set or ward_reset (a ward's default).",
-		}, []string{"action"}),
+			Help: "Threshold edits, by action: set or reset (a patient's override), ward_set or ward_reset (a ward's default); and outcome: conditional (made, the rule in force being the one the client loaded), stale (refused with 409: it had changed since) or unconditional (refused with 400: sent without the expected values; edits also invalid otherwise get that other 400 and aren't counted).",
+		}, []string{"action", "outcome"}),
 		registryChanges: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "api_registry_changes_total",
 			Help: "FCM tokens registered and unregistered, and follows lists replaced, by action: register, unregister or follows.",
@@ -108,6 +108,13 @@ func newMetrics() *metrics {
 	// Both hops from the start, so a dashboard shows 0 rather than no data.
 	m.alertHopNegative.WithLabelValues("receive")
 	m.alertHopNegative.WithLabelValues("end_to_end")
+	// Every edit's outcomes too, so the first unconditional edit after a
+	// restart shows as an increase.
+	for _, action := range []string{"set", "reset", "ward_set", "ward_reset"} {
+		for _, outcome := range []string{"conditional", "stale", "unconditional"} {
+			m.thresholdEdits.WithLabelValues(action, outcome)
+		}
+	}
 	m.reg.MustRegister(
 		m.requests, m.requestDuration, m.authFailures, m.thresholdEdits, m.registryChanges, m.alertReceipts,
 		m.alertReceiveDelay, m.alertEndToEnd, m.alertHopNegative, m.cacheErrors,
