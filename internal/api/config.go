@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth"
 )
 
 // Config holds the API's own settings, read from the environment. The
@@ -24,6 +25,9 @@ type Config struct {
 	// KafkaBrokers are the seed brokers the live feed reads from
 	// (KAFKA_BROKERS, comma-separated).
 	KafkaBrokers []string
+	// Kafka is the service's Kafka user and TLS settings (KAFKA_SASL_*,
+	// KAFKA_TLS_CA_FILE).
+	Kafka kafkaauth.Config
 	// FirebaseProjectID is the Firebase project whose ID tokens are accepted
 	// (FIREBASE_PROJECT_ID).
 	FirebaseProjectID string
@@ -69,6 +73,10 @@ func LoadConfig() (Config, error) {
 	}
 	if len(cfg.DatabaseURL) == 0 {
 		return Config{}, errors.New("api: DATABASE_URL is required")
+	}
+	var err error
+	if cfg.Kafka, err = kafkaauth.LoadConfig(); err != nil {
+		return Config{}, fmt.Errorf("api: %w", err)
 	}
 	if !projectIDPattern.MatchString(cfg.FirebaseProjectID) {
 		return Config{}, fmt.Errorf("api: FIREBASE_PROJECT_ID must be a Firebase project ID such as pulsesync-48c25, got %q", cfg.FirebaseProjectID)

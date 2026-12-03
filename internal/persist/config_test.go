@@ -8,6 +8,8 @@ import (
 
 func TestLoadConfig(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://u:SECRETPW@db/x")
+	t.Setenv("KAFKA_SASL_USERNAME", "svc")
+	t.Setenv("KAFKA_SASL_PASSWORD", "SECRETPW")
 	for _, k := range []string{"PERSIST_METRICS_ADDR", "KAFKA_BROKERS", "PERSIST_GROUP", "PERSIST_BATCH_SIZE", "PERSIST_MAX_SKEW"} {
 		t.Setenv(k, "")
 	}
@@ -34,6 +36,8 @@ func TestLoadConfigErrors(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("DATABASE_URL", "postgres://db/x")
+			t.Setenv("KAFKA_SASL_USERNAME", "svc")
+			t.Setenv("KAFKA_SASL_PASSWORD", "SECRETPW")
 			t.Setenv("PERSIST_BATCH_SIZE", "")
 			t.Setenv("PERSIST_MAX_SKEW", "")
 			for k, v := range env {

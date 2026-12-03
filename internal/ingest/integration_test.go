@@ -19,6 +19,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 )
 
 // The integration tests run against the stack from `make up`: requests go
@@ -205,11 +206,11 @@ func liveFrame() *pulsesyncv1.TelemetryFrame {
 
 func TestIntegrationFramesReachKafka(t *testing.T) {
 	s := integrationStack(t)
-	cl, err := kgo.NewClient(
+	cl, err := kgo.NewClient(append(kafkaauthtest.Admin(t, s.env),
 		kgo.SeedBrokers(s.brokers...),
 		kgo.ConsumeTopics(Topic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()),
-	)
+	)...)
 	if err != nil {
 		t.Fatal(err)
 	}

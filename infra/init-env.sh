@@ -2,7 +2,9 @@
 # Creates infra/.env from .env.example if it doesn't exist, replacing each
 # "generate" placeholder with a random value. An existing file is kept, its
 # permissions are tightened, and any generated setting added to .env.example
-# since it was created is appended with a new random value.
+# since it was created is appended with a new random value. Then creates
+# Kafka's TLS certificates in kafka-tls/ if they're missing or about to expire
+# (#79).
 #
 # The data volumes remember the credentials and Kafka cluster ID they were
 # created with, so if you delete .env, wipe the volumes too (see README.md).
@@ -31,21 +33,79 @@ if [ -f .env ]; then
 			;;
 		esac
 	done <.env.example
-	exit 0
+else
+	(
+		umask 077
+		# Write to a temp file and rename, so an interrupted run never leaves a
+		# truncated .env behind.
+		# dash doesn't run EXIT traps when killed by a signal, so trap those too.
+		trap 'rm -f .env.tmp' EXIT
+		trap 'rm -f .env.tmp; exit 130' INT TERM HUP
+		while IFS= read -r line; do
+			case "$line" in
+			*=generate-kafka) echo "${line%=*}=$(cluster_id)" ;;
+			*=generate) echo "${line%=*}=$(secret)" ;;
+			*) echo "$line" ;;
+			esac
+		done <.env.example >.env.tmp
+		mv .env.tmp .env
+	)
+	echo "Created infra/.env with generated credentials."
 fi
 
-umask 077
-# Write to a temp file and rename, so an interrupted run never leaves a
-# truncated .env behind.
-# dash doesn't run EXIT traps when killed by a signal, so trap those too.
-trap 'rm -f .env.tmp' EXIT
-trap 'rm -f .env.tmp; exit 130' INT TERM HUP
-while IFS= read -r line; do
-	case "$line" in
-	*=generate-kafka) echo "${line%=*}=$(cluster_id)" ;;
-	*=generate) echo "${line%=*}=$(secret)" ;;
-	*) echo "$line" ;;
-	esac
-done <.env.example >.env.tmp
-mv .env.tmp .env
-echo "Created infra/.env with generated credentials."
+# Kafka's TLS certificates: a CA (ca.pem), which clients trust, and the
+# broker's certificate and key signed by it (kafka.pem). The CA's key is
+# deleted once the broker's certificate is signed, so nothing else can be
+# signed with it; to change the names or renew, delete kafka-tls/ and re-run.
+# The broker's key is encrypted with KAFKA_TLS_KEY_PASSWORD, so the file can be
+# readable by the broker's uid in the container. They're also replaced once the
+# broker's certificate expires within 30 days.
+renew=
+if [ -f kafka-tls/ca.pem ] && [ -f kafka-tls/kafka.pem ]; then
+	command -v openssl >/dev/null || exit 0
+	openssl x509 -checkend 2592000 -noout -in kafka-tls/kafka.pem >/dev/null 2>&1 && exit 0
+	echo "Kafka's TLS certificate in infra/kafka-tls/ expires within 30 days (or can't be read); replacing it."
+	renew=1
+fi
+command -v openssl >/dev/null || {
+	echo "init-env.sh: openssl is needed to create Kafka's TLS certificates" >&2
+	exit 1
+}
+setting() { sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$1[[:space:]]*=//p" .env | tail -n 1; }
+KAFKA_TLS_KEY_PASSWORD=$(setting KAFKA_TLS_KEY_PASSWORD)
+# The default matches .env.example's, for a .env created before it was added.
+sans=$(setting KAFKA_TLS_SANS)
+sans=${sans:-DNS:kafka,DNS:localhost,IP:127.0.0.1}
+if [ -z "$KAFKA_TLS_KEY_PASSWORD" ]; then
+	echo "init-env.sh: KAFKA_TLS_KEY_PASSWORD must be set in infra/.env" >&2
+	exit 1
+fi
+export KAFKA_TLS_KEY_PASSWORD
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp"; exit 130' INT TERM HUP
+(
+	umask 077
+	openssl req -x509 -newkey rsa:3072 -nodes -days 825 -subj "/CN=PulseSync Kafka CA" \
+		-keyout "$tmp/ca.key" -out "$tmp/ca.pem" 2>/dev/null
+	openssl req -new -newkey rsa:3072 -nodes -subj "/CN=kafka" \
+		-keyout "$tmp/kafka.key" -out "$tmp/kafka.csr" 2>/dev/null
+	printf '%s\n' "subjectAltName=$sans" "basicConstraints=critical,CA:FALSE" \
+		"keyUsage=critical,digitalSignature,keyEncipherment" "extendedKeyUsage=serverAuth,clientAuth" >"$tmp/ext"
+	openssl x509 -req -days 825 -in "$tmp/kafka.csr" -CA "$tmp/ca.pem" -CAkey "$tmp/ca.key" \
+		-set_serial "0x$(openssl rand -hex 16)" -extfile "$tmp/ext" -out "$tmp/kafka.crt" 2>/dev/null
+	openssl pkcs8 -topk8 -v2 aes-256-cbc -in "$tmp/kafka.key" -passout env:KAFKA_TLS_KEY_PASSWORD -out "$tmp/kafka.key.enc"
+	cat "$tmp/kafka.key.enc" "$tmp/kafka.crt" >"$tmp/kafka.pem"
+)
+mkdir -p kafka-tls
+# Readable by the containers' users: ca.pem is public and kafka.pem's key is encrypted.
+chmod 644 "$tmp/ca.pem" "$tmp/kafka.pem"
+mv "$tmp/ca.pem" kafka-tls/ca.pem
+mv "$tmp/kafka.pem" kafka-tls/kafka.pem
+echo "Created Kafka's TLS certificates in infra/kafka-tls/."
+# A running broker still serves the old certificate, which the new CA doesn't
+# trust, so stop here rather than let `make up` fail on Kafka's healthcheck.
+if [ -n "$renew" ]; then
+	echo "init-env.sh: Kafka's TLS certificates were replaced. Run \`make down\`, then \`make up\` again." >&2
+	exit 1
+fi

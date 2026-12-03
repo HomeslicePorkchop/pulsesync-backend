@@ -137,13 +137,17 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 		return err
 	}
 
+	auth, err := cfg.Kafka.Opts()
+	if err != nil {
+		return fmt.Errorf("workers: %w", err)
+	}
 	// A new group starts at the newest frame: windows (and the alerts built
 	// on them) are about live vitals, and replaying days of telemetry would
 	// raise stale alerts. Once the group has committed offsets, workers
 	// resume from them, so no frame is skipped across restarts. After data
 	// loss at a point the client can't locate, they rewind a minute (franz-go's
 	// default) rather than re-reading the whole topic.
-	kafka, err := kafkagroup.NewClient(cfg.KafkaBrokers, cfg.Group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute))
+	kafka, err := kafkagroup.NewClient(cfg.KafkaBrokers, cfg.Group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute), auth...)
 	if err != nil {
 		return fmt.Errorf("workers: %w", err)
 	}

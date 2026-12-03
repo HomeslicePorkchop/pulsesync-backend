@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth"
 )
 
 // Config holds the stream workers' own settings, read from the environment.
@@ -19,6 +20,9 @@ type Config struct {
 	MetricsAddr string
 	// KafkaBrokers are the seed brokers (KAFKA_BROKERS, comma-separated).
 	KafkaBrokers []string
+	// Kafka is the service's Kafka user and TLS settings (KAFKA_SASL_*,
+	// KAFKA_TLS_CA_FILE).
+	Kafka kafkaauth.Config
 	// Group is the Kafka consumer group (WORKERS_GROUP). Every worker in the
 	// group shares the telemetry partitions.
 	Group string
@@ -78,6 +82,10 @@ func LoadConfig() (Config, error) {
 	}
 	if len(cfg.DatabaseURL) == 0 {
 		return Config{}, errors.New("workers: DATABASE_URL is required")
+	}
+	var err error
+	if cfg.Kafka, err = kafkaauth.LoadConfig(); err != nil {
+		return Config{}, fmt.Errorf("workers: %w", err)
 	}
 	v := env("WORKERS_BATCH_SIZE", "1000")
 	n, err := strconv.Atoi(v)

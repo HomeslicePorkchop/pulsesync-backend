@@ -28,6 +28,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 )
 
 // The integration tests run the API's handlers in-process against the stack
@@ -38,7 +39,9 @@ type stack struct {
 	db      *pgxpool.Pool
 	dsn     string
 	brokers []string
-	kafka   *kgo.Client
+	// auth connects to Kafka as admin, apiAuth as the API.
+	auth, apiAuth []kgo.Opt
+	kafka         *kgo.Client
 	// apiURL is the api container through Kong (#25).
 	apiURL   string
 	fleetKey string
@@ -82,12 +85,13 @@ func integrationStack(t *testing.T) stack {
 		t.Fatal("connect to TimescaleDB failed")
 	}
 	t.Cleanup(db.Close)
-	kafka, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(brokers, ",")...))
+	auth := kafkaauthtest.Admin(t, env)
+	kafka, err := kgo.NewClient(append(auth, kgo.SeedBrokers(strings.Split(brokers, ",")...))...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(kafka.Close)
-	return stack{db: db, dsn: dsn, brokers: strings.Split(brokers, ","), kafka: kafka, apiURL: os.Getenv("API_TEST_URL"), fleetKey: env["SIM_FLEET_API_KEY"],
+	return stack{db: db, dsn: dsn, brokers: strings.Split(brokers, ","), auth: auth, apiAuth: kafkaauthtest.Opts(t, env, "api", "KAFKA_API_PASSWORD"), kafka: kafka, apiURL: os.Getenv("API_TEST_URL"), fleetKey: env["SIM_FLEET_API_KEY"],
 		dashboardOrigins: strings.Split(setting("DASHBOARD_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"), ","),
 		liveOrigins:      strings.Split(setting("API_LIVE_ORIGINS", "localhost:5173,127.0.0.1:5173"), ","),
 		redisAddr:        os.Getenv("WORKERS_TEST_REDIS_ADDR"), redisPassword: setting("REDIS_PASSWORD", ""),
@@ -154,7 +158,7 @@ func (s stack) apiServerFor(t *testing.T, staff fixedStaff) *httptest.Server {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	closeFeed, err := startFeed(ctx, s.brokers, h, testLookback, 5*time.Minute, m, log)
+	closeFeed, err := startFeed(ctx, s.brokers, s.apiAuth, h, testLookback, 5*time.Minute, m, log)
 	if err != nil {
 		cancel()
 		t.Fatal(err)
@@ -458,7 +462,7 @@ func TestIntegrationWorkersApplyEditsAtOnce(t *testing.T) {
 	}
 	from := map[string]map[int32]kgo.Offset{alertsTopic: {}}
 	ends.Each(func(o kadm.ListedOffset) { from[alertsTopic][o.Partition] = kgo.NewOffset().At(o.Offset) })
-	alerts, err := kgo.NewClient(kgo.SeedBrokers(s.brokers...), kgo.ConsumePartitions(from))
+	alerts, err := kgo.NewClient(append(slices.Clip(s.auth), kgo.SeedBrokers(s.brokers...), kgo.ConsumePartitions(from))...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -808,7 +812,7 @@ func TestIntegrationAlertConditionsOnTheLiveFeed(t *testing.T) {
 	}
 	from := map[string]map[int32]kgo.Offset{alertsTopic: {}}
 	ends.Each(func(o kadm.ListedOffset) { from[alertsTopic][o.Partition] = kgo.NewOffset().At(o.Offset) })
-	alerts, err := kgo.NewClient(kgo.SeedBrokers(s.brokers...), kgo.ConsumePartitions(from))
+	alerts, err := kgo.NewClient(append(slices.Clip(s.auth), kgo.SeedBrokers(s.brokers...), kgo.ConsumePartitions(from))...)
 	if err != nil {
 		t.Fatal(err)
 	}
