@@ -3,7 +3,7 @@
 Local infrastructure for the PulseSync services, defined in `docker-compose.yml`.
 
 ```sh
-make up     # start everything, then build and start the services (ingest, persist, workers)
+make up     # start the infrastructure (not the opt-in Kafka UI), then build and start the services
 make down   # stop and remove the containers (data volumes are kept)
 ```
 
@@ -17,11 +17,11 @@ All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash wi
 | --- | --- | --- | --- |
 | Kafka (KRaft, no ZooKeeper) | `apache/kafka` | 9094 | Containers use `kafka:9092`; host processes use `localhost:9094`. Auto topic creation is off. |
 | Redis | `redis` | 6379 | Password `REDIS_PASSWORD`; append-only persistence. |
-| TimescaleDB (PostgreSQL 18) | `timescale/timescaledb` | 5432 | User/password/database from `infra/.env`. |
+| TimescaleDB (PostgreSQL 18) | `timescale/timescaledb` | 5432 | User/password/database from `infra/.env`. Telemetry reporting to Timescale is off (`timescaledb.telemetry_level=off`). |
 | Kong (DB-less) | `kong` | 8000 proxy | Routes `POST /v1/telemetry` to ingest, with fleet API keys and rate limiting, and relays the dashboard's API and live feed to `api` (see [Kong](#kong) below). The admin API isn't published (it has no auth and accepts cross-origin requests); inspect it from inside the container (see below). |
 | Prometheus | `prom/prometheus` | 9090 | Scrape config in `prometheus/prometheus.yml`; 7-day retention. |
 | Grafana | `grafana/grafana` | 3000 | Log in as `admin` / `GRAFANA_ADMIN_PASSWORD`. The "PulseSync stack overview" and "PulseSync alert latency" dashboards are provisioned from `grafana/dashboards/`. |
-| Kafka UI (Redpanda Console) | `redpandadata/console` | 8080 | Browse topics and messages. No authentication: only use it with synthetic data (#17). |
+| Kafka UI (Redpanda Console) | `redpandadata/console` | 8080 | Browse topics and messages. Not started by `make up`; opt-in only (see [Kafka UI](#kafka-ui)). |
 | Ingest | built from `cmd/ingest` | none | `POST /v1/telemetry` on 8081, reachable only through Kong. `/metrics` and `/healthz` on 9101 inside the compose network only, so ingest can be scaled (see [Scaling ingest and the API](#scaling-ingest-and-the-api)); Prometheus scrapes every instance as job `ingest`. |
 | Persist | built from `cmd/persist` | none | Stores every frame from `telemetry` in TimescaleDB (consumer group `persist`). `/metrics` and `/healthz` on 9102 inside the compose network only, so persist can be scaled; Prometheus scrapes every instance as job `persist`. |
 | API | built from `cmd/api` | none | The read/config REST API and live WebSocket feed (see [API](#api) below), on 8082, reachable only through Kong. `/metrics` and `/healthz` on 9104 inside the compose network only, so the API can be scaled; Prometheus scrapes every instance as job `api`. |
@@ -29,6 +29,17 @@ All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash wi
 | Alert service | built from `cmd/alerts` | none | Push each alert on `alerts` to its followers' phones and browsers through FCM (consumer group `alerts`; see [Alert delivery](#alert-delivery)). `/metrics` and `/healthz` on 9105 inside the compose network only, so it can be scaled; Prometheus scrapes every instance as job `alerts`. |
 
 Images are pinned by tag and digest in `docker-compose.yml`.
+
+### Kafka UI
+
+The Kafka UI has no authentication and accepts any `Host` header, so a web page could reach it through DNS rebinding and read the `telemetry` and `alerts` topics (patient IDs and vitals) or use its write actions. It is in the compose profile `debug`, which `make up` and plain `docker compose up` leave off. Start it only when you need it, with synthetic data (#17), and stop it afterwards:
+
+```sh
+docker compose -f infra/docker-compose.yml --profile debug up -d --wait kafka-ui   # http://localhost:8080
+docker compose -f infra/docker-compose.yml --profile debug rm -sf kafka-ui
+```
+
+Never start it in a shared environment. Compose also turns the profile on whenever `COMPOSE_PROFILES` includes `debug` or `*`, so don't set that in your shell or in `infra/.env`: every `make up` would then start the UI. A stack started before the UI became opt-in keeps its running container until `make down`.
 
 The Kong image has no `curl`, so query its admin API with OpenResty, e.g. to list the loaded routes:
 
@@ -182,7 +193,7 @@ To watch the alerts topic:
 docker compose -f infra/docker-compose.yml exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic alerts
 ```
 
-(Values are Protobuf-encoded; the Kafka UI shows them too.)
+(Values are Protobuf-encoded; the opt-in [Kafka UI](#kafka-ui) shows them too.)
 
 ## Heartbeat detection
 

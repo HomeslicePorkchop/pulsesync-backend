@@ -124,6 +124,22 @@ jobs:
             sh -c 'psql -v ON_ERROR_STOP=1 -qAt -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT dirty FROM schema_migrations"' \
             | grep -qx f
 
+      # The Kafka UI is opt-in (profile debug) and TimescaleDB mustn't report
+      # usage telemetry (#78).
+      - name: check kafka-ui is off and timescaledb telemetry is off
+        run: |
+          # Listed first so a failing ps fails the step, and checked for
+          # timescaledb so a wrong project name can't pass with no containers.
+          services=$(docker compose -p pulsesync ps -a --format '{{.Service}}')
+          grep -x timescaledb <<<"$services" >/dev/null \
+            || { echo "no pulsesync containers found; wrong project name?"; exit 1; }
+          if grep -x kafka-ui <<<"$services" >/dev/null; then
+            echo "kafka-ui container found in project pulsesync; it should only start with --profile debug"; exit 1
+          fi
+          docker compose -f infra/docker-compose.yml exec -T timescaledb \
+            sh -c 'psql -v ON_ERROR_STOP=1 -qAt -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SHOW timescaledb.telemetry_level"' \
+            | grep -qx off
+
       # Tests that drive the running services (ingest through Kong, and persist) against real Kafka and Postgres.
       - name: integration tests
         run: make test-integration

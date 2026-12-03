@@ -88,6 +88,10 @@ services:
 
   timescaledb:
     image: timescale/timescaledb:2.32.1-pg18@sha256:70e6526ad8e31e3f4833f2c5863b50b92d7a6bee4d432ad1f660e2c6dd956d94
+    # The image reports usage telemetry to Timescale by default (#78). Set on
+    # the command line, unlike TIMESCALEDB_TELEMETRY, which is only written to
+    # postgresql.conf when the database is first created.
+    command: ["postgres", "-c", "timescaledb.telemetry_level=off"]
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
@@ -427,8 +431,12 @@ services:
       timeout: 5s
       retries: 24
 
-  # No authentication: fine for synthetic data on localhost only (see #17).
+  # No authentication and any Host header is accepted, so a DNS-rebinding web
+  # page could read or write topics (#78). Opt-in only (profile "debug", see
+  # infra/README.md), with synthetic data on localhost (#17); never deploy it
+  # to a shared environment.
   kafka-ui:
+    profiles: [debug]
     image: redpandadata/console:v3.15.0@sha256:aa055a971965606f89c00cc2367e38c95f93f0cb3a4ff96701cbb117af8e23f8
     depends_on:
       kafka:
