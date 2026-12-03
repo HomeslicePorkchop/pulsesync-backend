@@ -32,7 +32,15 @@ type Config struct {
 	// RegistryRefresh is how often the device registry is reloaded
 	// (INGEST_REGISTRY_REFRESH).
 	RegistryRefresh time.Duration
+	// GatewayKey is the key Kong adds to every request it forwards, in
+	// gatewayHeader (INGEST_GATEWAY_KEY). Requests without it didn't come
+	// through Kong's fleet key check, so they're refused (#80).
+	GatewayKey config.Secret
 }
+
+// minGatewayKeyLen is the shortest INGEST_GATEWAY_KEY accepted, as for
+// Kong's fleet keys.
+const minGatewayKeyLen = 32
 
 // LoadConfig reads the ingest settings.
 func LoadConfig() (Config, error) {
@@ -41,9 +49,15 @@ func LoadConfig() (Config, error) {
 		MetricsAddr:  env("INGEST_METRICS_ADDR", ":9101"),
 		KafkaBrokers: strings.Split(env("KAFKA_BROKERS", "kafka:9092"), ","),
 		DatabaseURL:  config.Secret(os.Getenv("DATABASE_URL")),
+		GatewayKey:   config.Secret(os.Getenv("INGEST_GATEWAY_KEY")),
 	}
 	if len(cfg.DatabaseURL) == 0 {
 		return Config{}, errors.New("ingest: DATABASE_URL is required")
+	}
+	// The same rule render.sh applies for Kong, so ingest never starts with a
+	// key Kong couldn't have been given.
+	if len(cfg.GatewayKey) < minGatewayKeyLen || !alphanumeric(cfg.GatewayKey) {
+		return Config{}, fmt.Errorf("ingest: INGEST_GATEWAY_KEY must be set, at least %d letters and digits", minGatewayKeyLen)
 	}
 	var err error
 	if cfg.Kafka, err = kafkaauth.LoadConfig(); err != nil {
@@ -56,6 +70,15 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func alphanumeric(b []byte) bool {
+	for _, c := range b {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
 }
 
 func env(key, def string) string {

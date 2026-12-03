@@ -1,7 +1,7 @@
 #!/bin/sh
 # Kong's container entrypoint: renders the kong.yml template with values from
 # the environment into /tmp/kong.yml, then starts Kong with it. Kong can't
-# read key-auth credentials from environment references, so the key is
+# read key-auth credentials from environment references, so the keys are
 # substituted here and never committed.
 set -eu
 
@@ -15,6 +15,10 @@ case "${SIM_FLEET_API_KEY:-}" in
 "" | *[!A-Za-z0-9]*) fail "SIM_FLEET_API_KEY must be set, using only letters and digits" ;;
 esac
 [ "${#SIM_FLEET_API_KEY}" -ge 32 ] || fail "SIM_FLEET_API_KEY must be at least 32 characters"
+case "${INGEST_GATEWAY_KEY:-}" in
+"" | *[!A-Za-z0-9]*) fail "INGEST_GATEWAY_KEY must be set, using only letters and digits" ;;
+esac
+[ "${#INGEST_GATEWAY_KEY}" -ge 32 ] || fail "INGEST_GATEWAY_KEY must be at least 32 characters"
 for v in SIM_FLEET_RATE_LIMIT API_RATE_LIMIT API_LIVE_RATE_LIMIT; do
 	eval "n=\${$v:-}"
 	case "$n" in
@@ -56,6 +60,7 @@ export DASHBOARD_ORIGINS_YAML="$origins"
 umask 077
 awk '{
 	gsub(/\$\{SIM_FLEET_API_KEY\}/, ENVIRON["SIM_FLEET_API_KEY"])
+	gsub(/\$\{INGEST_GATEWAY_KEY\}/, ENVIRON["INGEST_GATEWAY_KEY"])
 	gsub(/\$\{SIM_FLEET_RATE_LIMIT\}/, ENVIRON["SIM_FLEET_RATE_LIMIT"])
 	gsub(/\$\{API_RATE_LIMIT\}/, ENVIRON["API_RATE_LIMIT"])
 	gsub(/\$\{API_LIVE_RATE_LIMIT\}/, ENVIRON["API_LIVE_RATE_LIMIT"])

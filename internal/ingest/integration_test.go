@@ -9,12 +9,16 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -318,6 +322,91 @@ func TestIntegrationKongRequiresTheFleetKey(t *testing.T) {
 	if after := s.metric(t, "ingest_frames_accepted_total"); after != before {
 		t.Errorf("frames without a valid key reached ingest: accepted went from %v to %v", before, after)
 	}
+}
+
+// TestIntegrationOnlyKongReachesIngest posts valid frames straight to ingest
+// from another container on the compose network (Grafana), skipping Kong and
+// its fleet key check: ingest must refuse them, with or without a made-up
+// gateway key (#80). Frames sent through Kong with the fleet's key are
+// accepted, even when the client sends its own gateway key header, which
+// Kong replaces.
+func TestIntegrationOnlyKongReachesIngest(t *testing.T) {
+	s := integrationStack(t)
+	// Not a skip: this is the only check that ingest can't be reached around
+	// Kong, and the stack it runs against is already up.
+	docker, err := exec.LookPath("docker")
+	if err != nil {
+		t.Fatal("docker isn't on PATH: this test runs a request inside the Grafana container")
+	}
+	// INGEST_TEST_ENV_FILE is infra/.env, next to the compose file.
+	composeFile := filepath.Join(filepath.Dir(os.Getenv("INGEST_TEST_ENV_FILE")), "docker-compose.yml")
+	status := regexp.MustCompile(`HTTP/1\.1 (\d{3})`)
+	// direct posts a frame to ingest from inside the Grafana container with
+	// BusyBox wget, and returns the HTTP status ingest replied with. Grafana
+	// is on the compose network like ingest, and its image has wget (its
+	// healthcheck uses it).
+	direct := func(t *testing.T, headers ...string) int {
+		t.Helper()
+		body, err := protojson.Marshal(liveFrame())
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"compose", "-f", composeFile, "exec", "-T", "grafana", "wget", "-S", "-O", "-", "-T", "10",
+			"--header", "Content-Type: application/json"}
+		for _, h := range headers {
+			args = append(args, "--header", h)
+		}
+		args = append(args, "--post-data", string(body), "http://ingest:8081/v1/telemetry")
+		// wget's -T bounds the request; this bounds a stuck docker exec.
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		// wget exits 1 on any error status, so only the reply's status line counts.
+		out, runErr := exec.CommandContext(ctx, docker, args...).CombinedOutput() //nolint:gosec // fixed command, test-made arguments
+		m := status.FindSubmatch(out)
+		if m == nil {
+			t.Fatalf("no HTTP status from ingest (docker: %v); output:\n%s", runErr, out)
+		}
+		code, _ := strconv.Atoi(string(m[1]))
+		return code
+	}
+
+	sample := `ingest_frames_rejected_total{reason="not_from_gateway"}`
+	refusedBefore := s.metric(t, sample)
+	acceptedBefore := s.metric(t, "ingest_frames_accepted_total")
+	for name, headers := range map[string][]string{
+		"no gateway key":    nil,
+		"wrong gateway key": {"X-PulseSync-Gateway-Key: " + strings.Repeat("x", 32)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if code := direct(t, headers...); code != http.StatusForbidden {
+				t.Errorf("ingest replied %d to a frame that skipped Kong, want 403", code)
+			}
+		})
+	}
+	if got := s.metric(t, sample) - refusedBefore; got != 2 {
+		t.Errorf("%s went up by %v, want 2", sample, got)
+	}
+	if after := s.metric(t, "ingest_frames_accepted_total"); after != acceptedBefore {
+		t.Errorf("frames that skipped Kong were accepted: accepted went from %v to %v", acceptedBefore, after)
+	}
+
+	t.Run("through Kong with a client-sent gateway key", func(t *testing.T) {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, s.url+"/v1/telemetry", bytes.NewReader(marshal(t, liveFrame())))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/x-protobuf")
+		req.Header.Set("apikey", s.setting("SIM_FLEET_API_KEY"))
+		req.Header.Set("X-PulseSync-Gateway-Key", strings.Repeat("x", 32))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Errorf("got %d, want 202: Kong should replace the client's gateway key with its own", resp.StatusCode)
+		}
+	})
 }
 
 // TestIntegrationKongCountsTheFleetRateLimit checks that the fleet's limit is

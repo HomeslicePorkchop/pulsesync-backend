@@ -10,7 +10,8 @@
 # created with, so if you delete .env, wipe the volumes too (see README.md).
 set -eu
 cd "$(dirname "$0")"
-# 32 characters: LOG_HASH_KEY and SIM_FLEET_API_KEY require at least that many.
+# 32 characters: LOG_HASH_KEY, SIM_FLEET_API_KEY and INGEST_GATEWAY_KEY require
+# at least that many.
 secret() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32; }
 # KRaft cluster IDs are 16 random bytes, base64url-encoded without padding.
 cluster_id() { head -c 16 /dev/urandom | base64 | tr '+/' '-_' | tr -d '='; }
