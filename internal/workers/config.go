@@ -51,8 +51,16 @@ type Config struct {
 	AlertClearAfter time.Duration
 	// AlertRenotify is how often a condition that stays open alerts again
 	// (WORKERS_ALERT_RENOTIFY, 1s to 24h), so a lasting or worsening
-	// condition is never silent for long.
+	// condition is never silent for long. A disconnected device alerts again
+	// as often.
 	AlertRenotify time.Duration
+	// HeartbeatTimeout is how long a device may send nothing before it's
+	// flagged as disconnected (WORKERS_HEARTBEAT_TIMEOUT, 1s to 1h).
+	HeartbeatTimeout time.Duration
+	// HeartbeatInterval is how often each worker sweeps for silent devices
+	// (WORKERS_HEARTBEAT_INTERVAL, 100ms to 1m). A device is flagged at most
+	// this long after its timeout.
+	HeartbeatInterval time.Duration
 }
 
 // LoadConfig reads the workers' settings.
@@ -93,11 +101,16 @@ func LoadConfig() (Config, error) {
 		{&cfg.AlertMaxAge, "WORKERS_ALERT_MAX_AGE", "30s", time.Hour},
 		{&cfg.AlertClearAfter, "WORKERS_ALERT_CLEAR_AFTER", "60s", time.Hour},
 		{&cfg.AlertRenotify, "WORKERS_ALERT_RENOTIFY", "5m", 24 * time.Hour},
+		{&cfg.HeartbeatTimeout, "WORKERS_HEARTBEAT_TIMEOUT", "5s", time.Hour},
 	} {
 		v = env(d.key, d.def)
 		if *d.dst, err = time.ParseDuration(v); err != nil || *d.dst < time.Second || *d.dst > d.max {
 			return Config{}, fmt.Errorf("workers: %s must be a duration from 1s to %s such as %s, got %q", d.key, d.max, d.def, v)
 		}
+	}
+	v = env("WORKERS_HEARTBEAT_INTERVAL", "1s")
+	if cfg.HeartbeatInterval, err = time.ParseDuration(v); err != nil || cfg.HeartbeatInterval < 100*time.Millisecond || cfg.HeartbeatInterval > time.Minute {
+		return Config{}, fmt.Errorf("workers: WORKERS_HEARTBEAT_INTERVAL must be a duration from 100ms to 1m such as 1s, got %q", v)
 	}
 	return cfg, nil
 }

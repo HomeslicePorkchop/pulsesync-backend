@@ -30,6 +30,11 @@ type metrics struct {
 	rules              prometheus.Gauge
 	thresholdErrors    prometheus.Counter
 	thresholdsNotified prometheus.Counter
+
+	disconnects     prometheus.Counter
+	reconnects      prometheus.Counter
+	disconnectDelay prometheus.Histogram
+	heartbeatErrors prometheus.Counter
 }
 
 func newMetrics() *metrics {
@@ -119,10 +124,28 @@ func newMetrics() *metrics {
 			Name: "workers_thresholds_notified_total",
 			Help: "Threshold changes announced by the API, each followed by a reload.",
 		}),
+		disconnects: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "workers_device_disconnects_total",
+			Help: "Devices flagged as disconnected: DISCONNECTED statuses published to the device-status topic. A sweep retried after a failure may publish one again.",
+		}),
+		reconnects: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "workers_device_reconnects_total",
+			Help: "Disconnected devices that sent again: ONLINE statuses published to the device-status topic. A redelivered frame may publish one again.",
+		}),
+		disconnectDelay: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "workers_disconnect_detect_delay_seconds",
+			Help:    "Time from a disconnected device's last frame arriving (last_seen_at) to a worker flagging it (detected_at): WORKERS_HEARTBEAT_TIMEOUT plus up to a sweep interval, plus any consumer lag.",
+			Buckets: []float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 30, 60},
+		}),
+		heartbeatErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "workers_heartbeat_errors_total",
+			Help: "Failed heartbeat sweeps (Redis or Kafka), and disconnects Kafka hasn't acknowledged within 5 s (counted once each); a device not flagged is taken again after 2 s.",
+		}),
 	}
 	m.reg.MustRegister(m.windowed, m.duplicates, m.invalid, m.redisErrors, m.capTrimmed, m.consumeDelay, m.batchDuration,
 		m.batchSize, m.backlog, m.backlogErrors,
 		m.alerts, m.cleared, m.closeErrors, m.suppressed, m.late, m.produceErrors, m.detectDelay, m.rules, m.thresholdErrors, m.thresholdsNotified,
+		m.disconnects, m.reconnects, m.disconnectDelay, m.heartbeatErrors,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }

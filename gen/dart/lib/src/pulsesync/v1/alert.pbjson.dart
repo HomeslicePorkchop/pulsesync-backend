@@ -23,13 +23,15 @@ const Metric$json = {
     {'1': 'METRIC_HEART_RATE', '2': 1},
     {'1': 'METRIC_SPO2', '2': 2},
     {'1': 'METRIC_TEMPERATURE', '2': 3},
+    {'1': 'METRIC_DEVICE_CONNECTION', '2': 4},
   ],
 };
 
 /// Descriptor for `Metric`. Decode as a `google.protobuf.EnumDescriptorProto`.
 final $typed_data.Uint8List metricDescriptor = $convert.base64Decode(
     'CgZNZXRyaWMSFgoSTUVUUklDX1VOU1BFQ0lGSUVEEAASFQoRTUVUUklDX0hFQVJUX1JBVEUQAR'
-    'IPCgtNRVRSSUNfU1BPMhACEhYKEk1FVFJJQ19URU1QRVJBVFVSRRAD');
+    'IPCgtNRVRSSUNfU1BPMhACEhYKEk1FVFJJQ19URU1QRVJBVFVSRRADEhwKGE1FVFJJQ19ERVZJ'
+    'Q0VfQ09OTkVDVElPThAE');
 
 @$core.Deprecated('Use severityDescriptor instead')
 const Severity$json = {

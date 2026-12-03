@@ -397,7 +397,7 @@ func TestProcessPublishesAlertsAfterWriting(t *testing.T) {
 		steps = append(steps, "evaluate")
 		return [][]Sample{nil, nil}, nil
 	})
-	c.publish = func([]*pulsesyncv1.Alert, []*pulsesyncv1.AlertCleared) <-chan error {
+	c.publish = func([]*pulsesyncv1.Alert, []*pulsesyncv1.AlertCleared, []*pulsesyncv1.DeviceStatus) <-chan error {
 		steps = append(steps, "publish")
 		done := make(chan error, 1)
 		if published++; published < 2 {

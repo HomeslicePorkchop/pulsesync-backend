@@ -51,6 +51,14 @@ const DeviceStatus$json = {
       '6': '.pulsesync.v1.DeviceState',
       '10': 'state'
     },
+    {
+      '1': 'detected_at',
+      '3': 4,
+      '4': 1,
+      '5': 11,
+      '6': '.google.protobuf.Timestamp',
+      '10': 'detectedAt'
+    },
   ],
 };
 
@@ -58,4 +66,5 @@ const DeviceStatus$json = {
 final $typed_data.Uint8List deviceStatusDescriptor = $convert.base64Decode(
     'CgxEZXZpY2VTdGF0dXMSGwoJZGV2aWNlX2lkGAEgASgJUghkZXZpY2VJZBI8CgxsYXN0X3NlZW'
     '5fYXQYAiABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wUgpsYXN0U2VlbkF0Ei8KBXN0'
-    'YXRlGAMgASgOMhkucHVsc2VzeW5jLnYxLkRldmljZVN0YXRlUgVzdGF0ZQ==');
+    'YXRlGAMgASgOMhkucHVsc2VzeW5jLnYxLkRldmljZVN0YXRlUgVzdGF0ZRI7CgtkZXRlY3RlZF'
+    '9hdBgEIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXBSCmRldGVjdGVkQXQ=');

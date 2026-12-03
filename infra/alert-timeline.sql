@@ -1,5 +1,7 @@
 -- One alert's timeline, hop by hop (#11): make alert-timeline [ALERT_ID=<id>],
--- the latest dispatched alert by default. The backend's hops come from
+-- the latest dispatched threshold alert by default. Device disconnect alerts
+-- (#13) have no consumed_at, and their sent_at is the device's last frame,
+-- so their timeline includes the silence; they're shown only by ID. The backend's hops come from
 -- alert_hops; received_at from each phone's receipt (alert_receipts), one row
 -- per recipient that reported. sent_at is the simulator's clock and
 -- received_at the phone's, so their gaps include any clock offset (see
@@ -8,13 +10,20 @@
 \pset footer off
 
 SELECT coalesce((SELECT alert_id FROM alert_hops
-    WHERE alert_id = :'id' OR (:'id' = '' AND dispatched_at = (SELECT max(dispatched_at) FROM alert_hops))
+    WHERE alert_id = :'id' OR (:'id' = '' AND consumed_at IS NOT NULL
+      AND dispatched_at = (SELECT max(dispatched_at) FROM alert_hops WHERE consumed_at IS NOT NULL))
     LIMIT 1), '') AS alert,
   EXISTS (SELECT 1 FROM alert_hops) AS any_alerts \gset
-SELECT :'alert' <> '' AS found \gset
+SELECT :'alert' <> '' AS found, :'id' = '' AS latest \gset
 \if :found
 \else
-  \if :any_alerts
+  \if :latest
+    \if :any_alerts
+      \warn 'No threshold alert in alert_hops; pass ALERT_ID=<id> for a device disconnect alert.'
+    \else
+      \warn 'alert_hops is empty: the alert service records each alert it dispatches.'
+    \endif
+  \elif :any_alerts
     \warn 'No alert' :'id' 'in alert_hops.'
   \else
     \warn 'alert_hops is empty: the alert service records each alert it dispatches.'

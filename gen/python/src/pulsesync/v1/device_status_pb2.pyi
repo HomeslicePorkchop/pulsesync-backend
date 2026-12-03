@@ -19,11 +19,13 @@ DEVICE_STATE_ONLINE: DeviceState
 DEVICE_STATE_DISCONNECTED: DeviceState
 
 class DeviceStatus(_message.Message):
-    __slots__ = ("device_id", "last_seen_at", "state")
+    __slots__ = ("device_id", "last_seen_at", "state", "detected_at")
     DEVICE_ID_FIELD_NUMBER: _ClassVar[int]
     LAST_SEEN_AT_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
+    DETECTED_AT_FIELD_NUMBER: _ClassVar[int]
     device_id: str
     last_seen_at: _timestamp_pb2.Timestamp
     state: DeviceState
-    def __init__(self, device_id: _Optional[str] = ..., last_seen_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., state: _Optional[_Union[DeviceState, str]] = ...) -> None: ...
+    detected_at: _timestamp_pb2.Timestamp
+    def __init__(self, device_id: _Optional[str] = ..., last_seen_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., state: _Optional[_Union[DeviceState, str]] = ..., detected_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...

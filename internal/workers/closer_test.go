@@ -56,7 +56,7 @@ func TestCloserPublishesThenRemoves(t *testing.T) {
 		{key: "alert:{sim-pat-00002}:bogus", alertID: "bb", at: at},
 	}
 	var published []*pulsesyncv1.AlertCleared
-	c, closed := newTestCloser(cs, func(alerts []*pulsesyncv1.Alert, cleared []*pulsesyncv1.AlertCleared) <-chan error {
+	c, closed := newTestCloser(cs, func(alerts []*pulsesyncv1.Alert, cleared []*pulsesyncv1.AlertCleared, _ []*pulsesyncv1.DeviceStatus) <-chan error {
 		if len(alerts) != 0 {
 			t.Errorf("the closer published %d alerts", len(alerts))
 		}
@@ -92,12 +92,12 @@ func TestCloserPublishesThenRemoves(t *testing.T) {
 func TestCloserKeepsConditionsItCouldNotPublish(t *testing.T) {
 	cs := []closing{{key: conditionKey("sim-pat-00001", spo2Critical), alertID: "aa", at: testTime}}
 	for name, publish := range map[string]publishFunc{
-		"failed": func([]*pulsesyncv1.Alert, []*pulsesyncv1.AlertCleared) <-chan error {
+		"failed": func([]*pulsesyncv1.Alert, []*pulsesyncv1.AlertCleared, []*pulsesyncv1.DeviceStatus) <-chan error {
 			done := make(chan error, 1)
 			done <- errors.New("kafka down")
 			return done
 		},
-		"timed out": func([]*pulsesyncv1.Alert, []*pulsesyncv1.AlertCleared) <-chan error {
+		"timed out": func([]*pulsesyncv1.Alert, []*pulsesyncv1.AlertCleared, []*pulsesyncv1.DeviceStatus) <-chan error {
 			return make(chan error, 1)
 		},
 	} {
@@ -114,7 +114,7 @@ func TestCloserKeepsConditionsItCouldNotPublish(t *testing.T) {
 
 func TestCloserRunsUntilCancelled(t *testing.T) {
 	cs := []closing{{key: conditionKey("sim-pat-00001", spo2Critical), alertID: "aa", at: testTime}}
-	c, closed := newTestCloser(cs, func([]*pulsesyncv1.Alert, []*pulsesyncv1.AlertCleared) <-chan error {
+	c, closed := newTestCloser(cs, func([]*pulsesyncv1.Alert, []*pulsesyncv1.AlertCleared, []*pulsesyncv1.DeviceStatus) <-chan error {
 		done := make(chan error, 1)
 		done <- nil
 		return done
@@ -168,7 +168,7 @@ func TestPublishToSendsClearsToTheirTopic(t *testing.T) {
 	})
 	a := &pulsesyncv1.Alert{AlertId: "aa", PatientId: "p1"}
 	c := &pulsesyncv1.AlertCleared{AlertId: "bb", PatientId: "p2"}
-	if err := <-publish([]*pulsesyncv1.Alert{a}, []*pulsesyncv1.AlertCleared{c}); err != nil {
+	if err := <-publish([]*pulsesyncv1.Alert{a}, []*pulsesyncv1.AlertCleared{c}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(records) != 2 || records[0].Topic != AlertsTopic || string(records[0].Key) != "p1" ||
@@ -185,7 +185,7 @@ func TestCloserWaitsForAPendingPublish(t *testing.T) {
 	cs := []closing{{key: conditionKey("sim-pat-00001", spo2Critical), alertID: "aa", at: testTime}}
 	published := 0
 	result := make(chan error, 1)
-	c, closed := newTestCloser(cs, func([]*pulsesyncv1.Alert, []*pulsesyncv1.AlertCleared) <-chan error {
+	c, closed := newTestCloser(cs, func([]*pulsesyncv1.Alert, []*pulsesyncv1.AlertCleared, []*pulsesyncv1.DeviceStatus) <-chan error {
 		published++
 		return result
 	})
@@ -219,7 +219,7 @@ func TestProcessPublishesReopenedConditionsClearsApart(t *testing.T) {
 	}
 	c.markSent = func(context.Context, []claim) error { return nil }
 	clears := make(chan []*pulsesyncv1.AlertCleared, 1)
-	c.publish = func(alerts []*pulsesyncv1.Alert, cleared []*pulsesyncv1.AlertCleared) <-chan error {
+	c.publish = func(alerts []*pulsesyncv1.Alert, cleared []*pulsesyncv1.AlertCleared, _ []*pulsesyncv1.DeviceStatus) <-chan error {
 		if len(alerts) > 0 && len(cleared) > 0 {
 			t.Error("the alert and the clear were published together")
 		}
@@ -245,7 +245,7 @@ func TestProcessPublishesReopenedConditionsClearsApart(t *testing.T) {
 func TestCloserReportsAStuckPublishOnce(t *testing.T) {
 	cs := []closing{{key: conditionKey("sim-pat-00001", spo2Critical), alertID: "aa", at: testTime}}
 	published := 0
-	c, closed := newTestCloser(cs, func([]*pulsesyncv1.Alert, []*pulsesyncv1.AlertCleared) <-chan error {
+	c, closed := newTestCloser(cs, func([]*pulsesyncv1.Alert, []*pulsesyncv1.AlertCleared, []*pulsesyncv1.DeviceStatus) <-chan error {
 		published++
 		return make(chan error) // Kafka never answers
 	})
@@ -274,7 +274,7 @@ func TestProcessReportsAStuckClearOnce(t *testing.T) {
 		return []granted{{ok: true, closed: "aa", at: testTime}}, nil
 	}
 	c.markSent = func(context.Context, []claim) error { return nil }
-	c.publish = func(alerts []*pulsesyncv1.Alert, _ []*pulsesyncv1.AlertCleared) <-chan error {
+	c.publish = func(alerts []*pulsesyncv1.Alert, _ []*pulsesyncv1.AlertCleared, _ []*pulsesyncv1.DeviceStatus) <-chan error {
 		done := make(chan error, 1)
 		if len(alerts) > 0 {
 			done <- nil

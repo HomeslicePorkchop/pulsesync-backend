@@ -12,8 +12,13 @@ import type { Timestamp } from "@bufbuild/protobuf/wkt";
 export declare const file_pulsesync_v1_device_status: GenFile;
 
 /**
- * DeviceStatus is published by the heartbeat detector when a device's state
- * changes.
+ * DeviceStatus is published by the heartbeat detector (the stream workers) to
+ * the device-status topic when a device's state changes, and forwarded to the
+ * API's live feed. Different workers may publish one device's changes, so
+ * they can arrive out of order: keep the one with the latest last_seen_at,
+ * and on a tie the DISCONNECTED one (a device that goes silent again is
+ * flagged with the same last_seen_at as its reconnect). A change can also be
+ * published more than once.
  *
  * @generated from message pulsesync.v1.DeviceStatus
  */
@@ -24,7 +29,8 @@ export declare type DeviceStatus = Message<"pulsesync.v1.DeviceStatus"> & {
   deviceId: string;
 
   /**
-   * When the last frame from the device was ingested.
+   * When the last frame from the device was ingested (ingest's clock, never
+   * later than the worker's).
    *
    * @generated from field: google.protobuf.Timestamp last_seen_at = 2;
    */
@@ -34,6 +40,16 @@ export declare type DeviceStatus = Message<"pulsesync.v1.DeviceStatus"> & {
    * @generated from field: pulsesync.v1.DeviceState state = 3;
    */
   state: DeviceState;
+
+  /**
+   * When a stream worker detected the change (the worker's clock): for
+   * DISCONNECTED, when it found the device silent longer than the heartbeat
+   * timeout (WORKERS_HEARTBEAT_TIMEOUT); for ONLINE, when it consumed the
+   * first frame after that.
+   *
+   * @generated from field: google.protobuf.Timestamp detected_at = 4;
+   */
+  detectedAt?: Timestamp | undefined;
 };
 
 /**

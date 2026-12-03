@@ -211,6 +211,16 @@ export enum Metric {
    * @generated from enum value: METRIC_TEMPERATURE = 3;
    */
   TEMPERATURE = 3,
+
+  /**
+   * The patient's device stopped sending: no frame within the heartbeat
+   * timeout (WORKERS_HEARTBEAT_TIMEOUT). Its value is how long the device had
+   * been silent, and its threshold the timeout, both in seconds. The alert
+   * clears when the device sends again.
+   *
+   * @generated from enum value: METRIC_DEVICE_CONNECTION = 4;
+   */
+  DEVICE_CONNECTION = 4,
 }
 
 /**

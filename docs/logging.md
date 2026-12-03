@@ -33,7 +33,7 @@ For keys not matched above:
 
 Logging a `pulsesync.v1` message (`slog.Any("frame", frame)`, or a slice of them) renders it with an **allowlist**:
 
-- only these fields are logged as-is: `TelemetryFrame.seq`, `sent_at`, `ingested_at`; `Alert.alert_id`, `metric`, `severity`, `window`, `hops`; `AlertCleared.alert_id`, `metric`, `severity`, `window`, `cleared_at`; every `HopTimestamps` field; `DeviceStatus.state`, `last_seen_at`;
+- only these fields are logged as-is: `TelemetryFrame.seq`, `sent_at`, `ingested_at`; `Alert.alert_id`, `metric`, `severity`, `window`, `hops`; `AlertCleared.alert_id`, `metric`, `severity`, `window`, `cleared_at`; every `HopTimestamps` field; `DeviceStatus.state`, `last_seen_at`, `detected_at`;
 - `patient_id` and `device_id` are hashed;
 - **every other field is redacted**, including `value`, `threshold` and all vitals. Fields are matched by full name (`pulsesync.v1.Alert.metric`), so a new field, or a same-named field in another message, stays redacted until it's added to `safeProtoFields` in `internal/logging/redact.go`;
 - unset fields are omitted, enums are shown by name, timestamps as RFC 3339, durations like `30s`, a message with no fields set as `{}`, and a nil message as `null`;

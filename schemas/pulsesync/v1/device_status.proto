@@ -12,11 +12,22 @@ enum DeviceState {
   DEVICE_STATE_DISCONNECTED = 2;
 }
 
-// DeviceStatus is published by the heartbeat detector when a device's state
-// changes.
+// DeviceStatus is published by the heartbeat detector (the stream workers) to
+// the device-status topic when a device's state changes, and forwarded to the
+// API's live feed. Different workers may publish one device's changes, so
+// they can arrive out of order: keep the one with the latest last_seen_at,
+// and on a tie the DISCONNECTED one (a device that goes silent again is
+// flagged with the same last_seen_at as its reconnect). A change can also be
+// published more than once.
 message DeviceStatus {
   string device_id = 1;
-  // When the last frame from the device was ingested.
+  // When the last frame from the device was ingested (ingest's clock, never
+  // later than the worker's).
   google.protobuf.Timestamp last_seen_at = 2;
   DeviceState state = 3;
+  // When a stream worker detected the change (the worker's clock): for
+  // DISCONNECTED, when it found the device silent longer than the heartbeat
+  // timeout (WORKERS_HEARTBEAT_TIMEOUT); for ONLINE, when it consumed the
+  // first frame after that.
+  google.protobuf.Timestamp detected_at = 4;
 }

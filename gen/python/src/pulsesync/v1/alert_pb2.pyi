@@ -16,6 +16,7 @@ class Metric(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     METRIC_HEART_RATE: _ClassVar[Metric]
     METRIC_SPO2: _ClassVar[Metric]
     METRIC_TEMPERATURE: _ClassVar[Metric]
+    METRIC_DEVICE_CONNECTION: _ClassVar[Metric]
 
 class Severity(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -26,6 +27,7 @@ METRIC_UNSPECIFIED: Metric
 METRIC_HEART_RATE: Metric
 METRIC_SPO2: Metric
 METRIC_TEMPERATURE: Metric
+METRIC_DEVICE_CONNECTION: Metric
 SEVERITY_UNSPECIFIED: Severity
 SEVERITY_WARNING: Severity
 SEVERITY_CRITICAL: Severity

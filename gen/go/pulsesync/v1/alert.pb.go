@@ -31,6 +31,11 @@ const (
 	Metric_METRIC_HEART_RATE  Metric = 1
 	Metric_METRIC_SPO2        Metric = 2
 	Metric_METRIC_TEMPERATURE Metric = 3
+	// The patient's device stopped sending: no frame within the heartbeat
+	// timeout (WORKERS_HEARTBEAT_TIMEOUT). Its value is how long the device had
+	// been silent, and its threshold the timeout, both in seconds. The alert
+	// clears when the device sends again.
+	Metric_METRIC_DEVICE_CONNECTION Metric = 4
 )
 
 // Enum value maps for Metric.
@@ -40,12 +45,14 @@ var (
 		1: "METRIC_HEART_RATE",
 		2: "METRIC_SPO2",
 		3: "METRIC_TEMPERATURE",
+		4: "METRIC_DEVICE_CONNECTION",
 	}
 	Metric_value = map[string]int32{
-		"METRIC_UNSPECIFIED": 0,
-		"METRIC_HEART_RATE":  1,
-		"METRIC_SPO2":        2,
-		"METRIC_TEMPERATURE": 3,
+		"METRIC_UNSPECIFIED":       0,
+		"METRIC_HEART_RATE":        1,
+		"METRIC_SPO2":              2,
+		"METRIC_TEMPERATURE":       3,
+		"METRIC_DEVICE_CONNECTION": 4,
 	}
 )
 
@@ -454,12 +461,13 @@ const file_pulsesync_v1_alert_proto_rawDesc = "" +
 	"detectedAt\x12?\n" +
 	"\rdispatched_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\fdispatchedAt\x12;\n" +
 	"\vreceived_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"receivedAt*`\n" +
+	"receivedAt*~\n" +
 	"\x06Metric\x12\x16\n" +
 	"\x12METRIC_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11METRIC_HEART_RATE\x10\x01\x12\x0f\n" +
 	"\vMETRIC_SPO2\x10\x02\x12\x16\n" +
-	"\x12METRIC_TEMPERATURE\x10\x03*Q\n" +
+	"\x12METRIC_TEMPERATURE\x10\x03\x12\x1c\n" +
+	"\x18METRIC_DEVICE_CONNECTION\x10\x04*Q\n" +
 	"\bSeverity\x12\x18\n" +
 	"\x14SEVERITY_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10SEVERITY_WARNING\x10\x01\x12\x15\n" +

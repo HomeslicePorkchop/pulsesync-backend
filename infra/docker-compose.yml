@@ -221,15 +221,19 @@ services:
       WORKERS_ALERT_MAX_AGE: ${WORKERS_ALERT_MAX_AGE:-30s}
       WORKERS_ALERT_CLEAR_AFTER: ${WORKERS_ALERT_CLEAR_AFTER:-60s}
       WORKERS_ALERT_RENOTIFY: ${WORKERS_ALERT_RENOTIFY:-5m}
+      # Heartbeat detector (#13).
+      WORKERS_HEARTBEAT_TIMEOUT: ${WORKERS_HEARTBEAT_TIMEOUT:-5s}
+      WORKERS_HEARTBEAT_INTERVAL: ${WORKERS_HEARTBEAT_INTERVAL:-1s}
     healthcheck:
       test: ["CMD", "/workers", "healthcheck"]
       interval: 5s
       timeout: 5s
       retries: 12
-    # On shutdown a window write, rule evaluation and alert publish (5 s
-    # each), marking alerts sent (2 s), an offset commit (5 s) and the metrics
-    # server (5 s) may still finish, leaving time to leave the group.
-    stop_grace_period: 35s
+    # On shutdown a window write, heartbeat write, rule evaluation and alert
+    # publish (5 s each), marking alerts sent and reconnects announced (2 s
+    # each), an offset commit (5 s) and the metrics server (5 s) may still
+    # finish, leaving time to leave the group.
+    stop_grace_period: 45s
     restart: on-failure
 
   # The alert service (#10): consumes the alerts topic, drops alerts already
