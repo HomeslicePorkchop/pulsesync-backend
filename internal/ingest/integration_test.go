@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -24,6 +26,7 @@ import (
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
 
 // The integration tests run against the stack from `make up`: requests go
@@ -38,6 +41,11 @@ type stack struct {
 	// env holds infra/.env, which has the fleet's API key. It's read from the
 	// file so the key never appears on a command line or in CI logs.
 	env map[string]string
+	// liveDevice and livePatient are the simulated device liveFrame sends as
+	// and its patient: the last one registered, as simulators tend to use
+	// the first ones, whose heartbeat state the tests reset when they end
+	// (#106).
+	liveDevice, livePatient string
 }
 
 // setting returns a setting the way compose resolves it: from the
@@ -69,6 +77,9 @@ func integrationStack(t *testing.T) stack {
 	if s.setting("SIM_FLEET_API_KEY") == "" {
 		t.Fatalf("%s has no SIM_FLEET_API_KEY; run `make up`", envFile)
 	}
+	s.liveDevice, s.livePatient = lastSimDevice(t, s)
+	// The running workers get the accepted frames too (#106).
+	workerstest.ForgetDevices(t, s.env, s.liveDevice)
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		// Every instance Prometheus knows of answered its last scrape.
@@ -199,10 +210,39 @@ func (s stack) metric(t *testing.T, sample string) float64 {
 	}
 }
 
-// liveFrame is a valid frame for a simulated device, stamped now, with a
+// lastSimDevice returns the simulated device `make seed-sim` registered
+// last (the highest-numbered sim-dev-N), and its patient.
+func lastSimDevice(t *testing.T, s stack) (device, patient string) {
+	t.Helper()
+	// Built from the settings, never printed: it carries the password.
+	dsn := (&url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(s.setting("POSTGRES_USER"), s.setting("POSTGRES_PASSWORD")),
+		Host:     "127.0.0.1:" + cmp.Or(s.setting("POSTGRES_HOST_PORT"), "5432"),
+		Path:     s.setting("POSTGRES_DB"),
+		RawQuery: "sslmode=disable",
+	}).String()
+	db, err := pgx.Connect(t.Context(), dsn)
+	if err != nil {
+		t.Fatal("connect to TimescaleDB failed")
+	}
+	defer func() { _ = db.Close(context.Background()) }()
+	// By length first: the numbers are zero-padded to 5 digits, not to the
+	// same width.
+	err = db.QueryRow(t.Context(), `SELECT id, patient_id FROM devices
+		WHERE id LIKE 'sim-dev-%' AND patient_id IS NOT NULL
+		ORDER BY length(id) DESC, id DESC LIMIT 1`).Scan(&device, &patient)
+	if err != nil {
+		t.Fatalf("find a simulated device: %v; run `make up`", err)
+	}
+	return device, patient
+}
+
+// liveFrame is a valid frame for the stack's liveDevice, stamped now, with a
 // random seq so the test can find it on the topic.
-func liveFrame() *pulsesyncv1.TelemetryFrame {
+func (s stack) liveFrame() *pulsesyncv1.TelemetryFrame {
 	f := validFrame()
+	f.DeviceId, f.PatientId = s.liveDevice, s.livePatient
 	f.Seq = rand.Uint32() //nolint:gosec // not security-sensitive
 	f.SentAt = timestamppb.Now()
 	return f
@@ -230,7 +270,7 @@ func TestIntegrationFramesReachKafka(t *testing.T) {
 	sent := map[uint32]*pulsesyncv1.TelemetryFrame{}
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		f := liveFrame()
+		f := s.liveFrame()
 		if code, reply := s.post(t, "application/x-protobuf", marshal(t, f)); code != http.StatusAccepted {
 			t.Fatalf("POST valid frame: %d %q, want 202", code, reply)
 		}
@@ -277,13 +317,13 @@ func TestIntegrationInvalidFramesAreRejectedAndCounted(t *testing.T) {
 			f.SentAt = timestamppb.New(time.Now().Add(-time.Hour))
 		}},
 		{reasonUnknownDevice, http.StatusForbidden, func(f *pulsesyncv1.TelemetryFrame) { f.DeviceId = "not-a-registered-device" }},
-		{reasonPatientMismatch, http.StatusForbidden, func(f *pulsesyncv1.TelemetryFrame) { f.PatientId = "sim-pat-00002" }},
+		{reasonPatientMismatch, http.StatusForbidden, func(f *pulsesyncv1.TelemetryFrame) { f.PatientId = "it-not-" + f.GetPatientId() }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.reason, func(t *testing.T) {
 			sample := `ingest_frames_rejected_total{reason="` + tt.reason + `"}`
 			before := s.metric(t, sample)
-			f := liveFrame()
+			f := s.liveFrame()
 			tt.modify(f)
 			want := tt.reason
 			if tt.code == http.StatusForbidden {
@@ -304,7 +344,7 @@ func TestIntegrationKongRequiresTheFleetKey(t *testing.T) {
 	before := s.metric(t, "ingest_frames_accepted_total")
 	for name, key := range map[string]string{"no key": "", "wrong key": strings.Repeat("x", 32)} {
 		t.Run(name, func(t *testing.T) {
-			if code, reply, _ := s.postWithKey(t, key, "application/x-protobuf", marshal(t, liveFrame())); code != http.StatusUnauthorized {
+			if code, reply, _ := s.postWithKey(t, key, "application/x-protobuf", marshal(t, s.liveFrame())); code != http.StatusUnauthorized {
 				t.Errorf("got %d %q, want 401 from Kong", code, reply)
 			}
 		})
@@ -314,7 +354,7 @@ func TestIntegrationKongRequiresTheFleetKey(t *testing.T) {
 	// "No API key found" only if it didn't read the query parameter at all
 	// (a key it read but didn't recognise gets "Unauthorized").
 	t.Run("key in the query string", func(t *testing.T) {
-		code, reply, _ := s.postTo(t, "/v1/telemetry?apikey="+strings.Repeat("q", 32), "", "application/x-protobuf", marshal(t, liveFrame()))
+		code, reply, _ := s.postTo(t, "/v1/telemetry?apikey="+strings.Repeat("q", 32), "", "application/x-protobuf", marshal(t, s.liveFrame()))
 		if code != http.StatusUnauthorized || !strings.Contains(reply, "No API key found") {
 			t.Errorf("got %d %q, want 401 with the query parameter ignored", code, reply)
 		}
@@ -347,7 +387,7 @@ func TestIntegrationOnlyKongReachesIngest(t *testing.T) {
 	// healthcheck uses it).
 	direct := func(t *testing.T, headers ...string) int {
 		t.Helper()
-		body, err := protojson.Marshal(liveFrame())
+		body, err := protojson.Marshal(s.liveFrame())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -391,7 +431,7 @@ func TestIntegrationOnlyKongReachesIngest(t *testing.T) {
 	}
 
 	t.Run("through Kong with a client-sent gateway key", func(t *testing.T) {
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, s.url+"/v1/telemetry", bytes.NewReader(marshal(t, liveFrame())))
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, s.url+"/v1/telemetry", bytes.NewReader(marshal(t, s.liveFrame())))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -419,7 +459,7 @@ func TestIntegrationKongCountsTheFleetRateLimit(t *testing.T) {
 	if want == "" {
 		want = "20000" // the compose default
 	}
-	code, reply, h := s.postWithKey(t, s.setting("SIM_FLEET_API_KEY"), "application/x-protobuf", marshal(t, liveFrame()))
+	code, reply, h := s.postWithKey(t, s.setting("SIM_FLEET_API_KEY"), "application/x-protobuf", marshal(t, s.liveFrame()))
 	if code != http.StatusAccepted {
 		t.Fatalf("got %d %q, want 202", code, reply)
 	}
@@ -452,7 +492,7 @@ func TestIntegrationKongUpstreamsHaveEveryInstance(t *testing.T) {
 	s := integrationStack(t)
 	// Kong reports an upstream's health once it has proxied a request
 	// through it; the API answers these without a token with 401.
-	s.post(t, "application/x-protobuf", marshal(t, liveFrame()))
+	s.post(t, "application/x-protobuf", marshal(t, s.liveFrame()))
 	for _, path := range []string{"/v1/me", "/v1/live"} {
 		resp, err := http.Get(s.url + path) //nolint:gosec,noctx // test URL from the environment
 		if err != nil {
