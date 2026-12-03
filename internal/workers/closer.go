@@ -103,7 +103,7 @@ func (c *closer) closeDue(ctx context.Context) (int, error) {
 		if len(cleared) == 0 {
 			return len(cs), c.mark(ctx, cs)
 		}
-		c.pending, c.pendingCs, c.pendingCleared = c.publish(nil, cleared), cs, cleared
+		c.pending, c.pendingCs, c.pendingCleared = c.publish(nil, cleared, nil), cs, cleared
 	}
 	stepCtx, cancel := context.WithTimeout(ctx, c.stepTimeout)
 	defer cancel()

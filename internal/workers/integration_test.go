@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -611,7 +612,9 @@ func TestIntegrationCriticalFrameRaisesOneAlert(t *testing.T) {
 				if err := proto.Unmarshal(r.Value, &a); err != nil {
 					t.Fatal(err)
 				}
-				if a.GetPatientId() == patient {
+				// The test device's disconnect alert, once it falls silent,
+				// isn't the one under test.
+				if a.GetPatientId() == patient && a.GetMetric() != pulsesyncv1.Metric_METRIC_DEVICE_CONNECTION {
 					alerts = append(alerts, &a)
 				}
 			})
@@ -693,5 +696,372 @@ func TestIntegrationShutdownLeavesTheGroup(t *testing.T) {
 	case <-closed:
 	case <-time.After(10 * time.Second):
 		t.Fatal("closing the client (leaving the group) hung after run returned")
+	}
+}
+
+// testDevices returns heartbeat state with its own due set, out of the
+// running workers' way, and deletes it and the test's device keys afterwards.
+func (s stack) testDevices(t *testing.T, timeout time.Duration, devices ...string) *Devices {
+	t.Helper()
+	d := NewDevices(s.rdb, timeout, slog.New(slog.DiscardHandler))
+	d.due = fmt.Sprintf("it-device-heartbeats-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
+	t.Cleanup(func() {
+		ctx := context.Background()
+		s.rdb.Del(ctx, d.due)
+		for _, id := range devices {
+			s.rdb.Del(ctx, deviceKey(id))
+		}
+	})
+	return d
+}
+
+// TestIntegrationHeartbeatScripts runs seenScript, takeScript, downScript
+// and doneScript against Redis, whose clock they use, with the timeout,
+// takeover and renotify times scaled down. Frames are dated when they're
+// recorded, as a worker caps their arrival at its clock.
+func TestIntegrationHeartbeatScripts(t *testing.T) {
+	s := integrationStack(t)
+	patient := s.testPatient(t)
+	dev := fmt.Sprintf("it-hb-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
+	d := s.testDevices(t, time.Second, dev)
+	const takeOver, renotify = 2 * time.Second, time.Second
+	newFrame := func() *pulsesyncv1.TelemetryFrame {
+		at := time.Now().Truncate(time.Microsecond)
+		return &pulsesyncv1.TelemetryFrame{DeviceId: dev, PatientId: patient, Seq: 1, SentAt: timestamppb.New(at), IngestedAt: timestamppb.New(at)}
+	}
+	seen := func(f *pulsesyncv1.TelemetryFrame) []reconnect {
+		t.Helper()
+		rs, err := d.seen(t.Context(), []*pulsesyncv1.TelemetryFrame{f}, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rs
+	}
+	take := func() []silent {
+		t.Helper()
+		got, err := d.takeDue(t.Context(), 10, takeOver)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.dropped) != 0 {
+			t.Fatalf("dropped %v", got.dropped)
+		}
+		return got.silent
+	}
+	markDown := func(ss []silent, alertID string) []bool {
+		t.Helper()
+		for i := range ss {
+			ss[i].alertID = alertID
+		}
+		ours, err := d.markDown(t.Context(), ss, renotify)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ours
+	}
+	hget := func(field string) string { return s.rdb.HGet(t.Context(), deviceKey(dev), field).Val() }
+
+	f1 := newFrame()
+	if rs := seen(f1); len(rs) != 0 {
+		t.Fatalf("a new device reconnected: %v", rs)
+	}
+	if ss := take(); len(ss) != 0 {
+		t.Fatalf("took %v before the timeout", ss)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	ss := take()
+	if len(ss) != 1 || ss[0].deviceID != dev || ss[0].patientID != patient || ss[0].down || ss[0].alerts != 0 ||
+		!ss[0].seen.Equal(f1.GetIngestedAt().AsTime()) || !ss[0].sentAt.Equal(f1.GetSentAt().AsTime()) || time.Since(ss[0].taken) > 5*time.Second {
+		t.Fatalf("took %+v, want the device online with its last frame", ss)
+	}
+	if again := take(); len(again) != 0 {
+		t.Errorf("took %v again within the takeover time", again)
+	}
+	if ours := markDown(ss, "aa"); !ours[0] {
+		t.Error("markDown said another sweep took the device")
+	}
+	if st, aid := hget("state"), hget("aid"); st != "down" || aid != "aa" {
+		t.Errorf("state, aid = %q, %q after its alert was published, want down, aa", st, aid)
+	}
+
+	// It alerts again after renotify; a frame while that's in flight ends
+	// the silence, naming both the published alert and the one in flight.
+	time.Sleep(1200 * time.Millisecond)
+	ss = take()
+	if len(ss) != 1 || !ss[0].down || ss[0].alerts != 1 {
+		t.Fatalf("took %+v after the renotify time, want the device down with one alert", ss)
+	}
+	f2 := newFrame()
+	rs := seen(f2)
+	if len(rs) != 1 || rs[0].deviceID != dev || rs[0].patientID != patient || rs[0].published != "aa" || rs[0].inflight != 1 ||
+		!rs[0].silentSince.Equal(f1.GetIngestedAt().AsTime()) || !rs[0].seen.Equal(f2.GetIngestedAt().AsTime()) {
+		t.Fatalf("reconnects = %+v, want the silence since f1 with aa published and its second alert in flight", rs)
+	}
+	if ours := markDown(ss, "bb"); !ours[0] {
+		t.Error("markDown said another sweep took a device a frame overtook")
+	}
+	if st, aid := hget("state"), hget("aid"); st != "online" || aid != "" {
+		t.Errorf("state, aid = %q, %q after a sweep the frame overtook finished, want online and no alert", st, aid)
+	}
+	if again := seen(f2); len(again) != 1 || again[0].back != rs[0].back {
+		t.Errorf("redelivered frame gave %v, want the unannounced reconnect again", again)
+	}
+	if stale := seen(f1); len(stale) != 0 {
+		t.Errorf("an older frame gave %v", stale)
+	}
+	if err := d.done(t.Context(), rs); err != nil {
+		t.Fatal(err)
+	}
+	if again := seen(f2); len(again) != 0 {
+		t.Errorf("redelivered frame gave %v after the reconnect was announced", again)
+	}
+
+	// Silent again: one alert, then a frame clears that one alone.
+	time.Sleep(1200 * time.Millisecond)
+	ss = take()
+	if len(ss) != 1 || ss[0].down || ss[0].alerts != 0 || !ss[0].seen.Equal(f2.GetIngestedAt().AsTime()) {
+		t.Fatalf("took %+v, want a new silence since f2", ss)
+	}
+	markDown(ss, "cc")
+	rs = seen(newFrame())
+	if len(rs) != 1 || rs[0].published != "cc" || rs[0].inflight != -1 || !rs[0].silentSince.Equal(f2.GetIngestedAt().AsTime()) {
+		t.Errorf("reconnects = %+v, want the silence since f2 with cc published", rs)
+	}
+	if ttl := s.rdb.PTTL(t.Context(), deviceKey(dev)).Val(); ttl <= deviceForget-time.Minute || ttl > deviceForget {
+		t.Errorf("device key TTL = %v, want about %v", ttl, deviceForget)
+	}
+
+	if err := d.done(t.Context(), rs); err != nil {
+		t.Fatal(err)
+	}
+
+	// Silent again; a frame while its first alert is in flight names that
+	// one alone.
+	time.Sleep(1200 * time.Millisecond)
+	ss = take()
+	if len(ss) != 1 || ss[0].down || ss[0].alerts != 0 {
+		t.Fatalf("took %+v, want a new silence", ss)
+	}
+	silentSince := ss[0].seen
+	rs = seen(newFrame())
+	if len(rs) != 1 || rs[0].published != "" || rs[0].inflight != 0 || !rs[0].silentSince.Equal(silentSince) {
+		t.Errorf("reconnects = %+v, want the silence with its first alert in flight", rs)
+	}
+	markDown(ss, "dd")
+	if st, aid := hget("state"), hget("aid"); st != "online" || aid != "" {
+		t.Errorf("state, aid = %q, %q after a sweep the frame overtook finished, want online and no alert", st, aid)
+	}
+	if err := d.done(t.Context(), rs); err != nil {
+		t.Fatal(err)
+	}
+
+	// A sweep that outlasts the takeover time loses the device to the sweep
+	// that takes it again, which marks it.
+	time.Sleep(1200 * time.Millisecond)
+	slow := take()
+	time.Sleep(takeOver + 200*time.Millisecond)
+	ss = take()
+	if len(slow) != 1 || len(ss) != 1 || ss[0].down || !ss[0].taken.After(slow[0].taken) {
+		t.Fatalf("took %+v, then %+v after the takeover time; want the device both times", slow, ss)
+	}
+	if ours := markDown(slow, "ee"); ours[0] {
+		t.Error("the slow sweep marked a device another sweep had taken again")
+	}
+	if st := hget("state"); st != "online" {
+		t.Errorf("state = %q after the slow sweep finished, want online", st)
+	}
+	if ours := markDown(ss, "ee"); !ours[0] {
+		t.Error("the sweep holding the device didn't mark it")
+	}
+	if st, aid := hget("state"), hget("aid"); st != "down" || aid != "ee" {
+		t.Errorf("state, aid = %q, %q, want down, ee", st, aid)
+	}
+
+	// State this build didn't write doesn't fail the device's frames: a
+	// "seen" that isn't a number counts as none, and a reconnect that can't
+	// be parsed is removed.
+	s.rdb.HSet(t.Context(), deviceKey(dev), "seen", "soon")
+	f3 := newFrame()
+	if rs := seen(f3); len(rs) != 0 {
+		t.Errorf("reconnects = %+v after a malformed seen, want none", rs)
+	}
+	s.rdb.HSet(t.Context(), deviceKey(dev), "back", patient+"|soon||")
+	if rs := seen(f3); len(rs) != 0 || s.rdb.HExists(t.Context(), deviceKey(dev), "back").Val() {
+		t.Errorf("reconnects = %+v from a malformed reconnect, want none and it removed", rs)
+	}
+
+	// A device whose state is malformed is dropped, not left to hold up the
+	// rest.
+	s.rdb.HSet(t.Context(), deviceKey(dev), "seen", "soon")
+	time.Sleep(1200 * time.Millisecond)
+	got, err := d.takeDue(t.Context(), 10, takeOver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.silent) != 0 || len(got.dropped) != 1 || got.scanned != 1 ||
+		s.rdb.Exists(t.Context(), deviceKey(dev)).Val() != 0 || s.rdb.ZScore(t.Context(), d.due, dev).Err() == nil {
+		t.Errorf("took %+v from malformed state, want it dropped and deleted", got)
+	}
+
+	// A device whose state expired is dropped.
+	seen(newFrame())
+	s.rdb.Del(t.Context(), deviceKey(dev))
+	time.Sleep(1200 * time.Millisecond)
+	if ss := take(); len(ss) != 0 {
+		t.Errorf("took %v with the device's state gone", ss)
+	}
+	if s.rdb.ZScore(t.Context(), d.due, dev).Err() == nil {
+		t.Error("a device with no state was kept in the due set")
+	}
+}
+
+// TestIntegrationSilentDevicesAreFlagged is #13's acceptance test, against
+// the workers container with its default 5 s timeout: devices that stop
+// sending are flagged DISCONNECTED on the device-status topic, and get a
+// disconnect alert, within 10 s of their last frame, every time; when they
+// send again they're ONLINE and the alert clears.
+func TestIntegrationSilentDevicesAreFlagged(t *testing.T) {
+	s := integrationStack(t)
+	const n = 3
+	var devices, patients []string
+	for range n {
+		devices = append(devices, fmt.Sprintf("it-hb-%08x", rand.Uint32())) //nolint:gosec // not security-sensitive
+		patients = append(patients, s.testPatient(t))
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		for _, id := range devices {
+			s.rdb.ZRem(ctx, devicesKey, id)
+			s.rdb.Del(ctx, deviceKey(id))
+		}
+	})
+	topics := []string{DeviceStatusTopic, AlertsTopic, ClearsTopic}
+	ends, err := kadm.NewClient(s.kafka).ListEndOffsets(t.Context(), topics...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := map[string]map[int32]kgo.Offset{}
+	ends.Each(func(o kadm.ListedOffset) {
+		if from[o.Topic] == nil {
+			from[o.Topic] = map[int32]kgo.Offset{}
+		}
+		from[o.Topic][o.Partition] = kgo.NewOffset().At(o.Offset)
+	})
+	cl, err := kgo.NewClient(kgo.SeedBrokers(s.brokers...), kgo.ConsumePartitions(from))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cl.Close)
+
+	type seenStatus struct {
+		status *pulsesyncv1.DeviceStatus
+		at     time.Time
+	}
+	statuses := map[string][]seenStatus{}
+	alerts := map[string][]*pulsesyncv1.Alert{}
+	clears := map[string][]*pulsesyncv1.AlertCleared{}
+	isOurs := func(id string, ids []string) bool { return slices.Contains(ids, id) }
+	// collect polls until done reports true or the deadline passes.
+	collect := func(d time.Duration, done func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(d)
+		for !done() && time.Now().Before(deadline) {
+			ctx, cancel := context.WithDeadline(t.Context(), deadline)
+			fetches := cl.PollFetches(ctx)
+			cancel()
+			now := time.Now()
+			fetches.EachRecord(func(r *kgo.Record) {
+				switch r.Topic {
+				case DeviceStatusTopic:
+					var st pulsesyncv1.DeviceStatus
+					if err := proto.Unmarshal(r.Value, &st); err != nil {
+						t.Fatal(err)
+					}
+					if isOurs(st.GetDeviceId(), devices) {
+						statuses[st.GetDeviceId()] = append(statuses[st.GetDeviceId()], seenStatus{&st, now})
+					}
+				case AlertsTopic:
+					var a pulsesyncv1.Alert
+					if err := proto.Unmarshal(r.Value, &a); err != nil {
+						t.Fatal(err)
+					}
+					if isOurs(a.GetPatientId(), patients) {
+						alerts[a.GetPatientId()] = append(alerts[a.GetPatientId()], &a)
+					}
+				case ClearsTopic:
+					var c pulsesyncv1.AlertCleared
+					if err := proto.Unmarshal(r.Value, &c); err != nil {
+						t.Fatal(err)
+					}
+					if isOurs(c.GetPatientId(), patients) {
+						clears[c.GetPatientId()] = append(clears[c.GetPatientId()], &c)
+					}
+				}
+			})
+		}
+	}
+	send := func(seq uint32) time.Time {
+		t.Helper()
+		var last time.Time
+		for i, dev := range devices {
+			f := liveFrame(patients[i], seq, 72)
+			f.DeviceId = dev
+			s.produce(t, marshal(t, f))
+			last = time.Now()
+		}
+		return last
+	}
+
+	// A few seconds of frames at 1 Hz, then silence.
+	var lastSent time.Time
+	for seq := range uint32(3) {
+		lastSent = send(seq + 1)
+		time.Sleep(time.Second)
+	}
+	collect(15*time.Second, func() bool { return len(statuses) == n && len(alerts) == n })
+	for i, dev := range devices {
+		got := statuses[dev]
+		if len(got) == 0 {
+			t.Errorf("device %d: no status within 15 s of falling silent", i)
+			continue
+		}
+		st := got[0]
+		if st.status.GetState() != pulsesyncv1.DeviceState_DEVICE_STATE_DISCONNECTED {
+			t.Errorf("device %d: first status %v, want DISCONNECTED", i, st.status)
+		}
+		if delay := st.at.Sub(lastSent); delay > 10*time.Second {
+			t.Errorf("device %d: flagged %v after its last frame, want within 10 s", i, delay)
+		}
+		if delay := st.status.GetDetectedAt().AsTime().Sub(st.status.GetLastSeenAt().AsTime()); delay < 5*time.Second || delay > 10*time.Second {
+			t.Errorf("device %d: detected_at - last_seen_at = %v, want from the 5 s timeout to 10 s", i, delay)
+		}
+		as := alerts[patients[i]]
+		if len(as) != 1 || as[0].GetMetric() != pulsesyncv1.Metric_METRIC_DEVICE_CONNECTION ||
+			as[0].GetSeverity() != pulsesyncv1.Severity_SEVERITY_WARNING || as[0].GetThreshold() != 5 {
+			t.Errorf("device %d: alerts %v, want one 5 s device connection warning", i, as)
+		}
+	}
+	if t.Failed() {
+		return
+	}
+
+	send(10)
+	collect(10*time.Second, func() bool {
+		for i, dev := range devices {
+			if len(statuses[dev]) < 2 || len(clears[patients[i]]) == 0 {
+				return false
+			}
+		}
+		return true
+	})
+	for i, dev := range devices {
+		got := statuses[dev]
+		if len(got) < 2 || got[len(got)-1].status.GetState() != pulsesyncv1.DeviceState_DEVICE_STATE_ONLINE {
+			t.Errorf("device %d: statuses %v after sending again, want ONLINE last", i, got)
+		}
+		cs := clears[patients[i]]
+		if len(cs) == 0 || cs[0].GetAlertId() != alerts[patients[i]][0].GetAlertId() {
+			t.Errorf("device %d: clears %v, want its disconnect alert %s cleared", i, cs, alerts[patients[i]][0].GetAlertId())
+		}
 	}
 }

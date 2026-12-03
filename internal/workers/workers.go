@@ -2,9 +2,10 @@
 // telemetry Kafka topic, in one consumer group, that keep each patient's
 // sliding window of recent vitals in Redis and evaluate every frame against
 // the patient's alert thresholds (the rules engine), publishing alerts to the
-// alerts topic. Because the windows and open alert conditions live in Redis,
-// any worker can pick up any partition, and restarting or scaling the
-// workers loses no state.
+// alerts topic. They also flag devices that stop sending (the heartbeat
+// detector, see heartbeat.go). Because the windows, open alert conditions
+// and devices' last frames live in Redis, any worker can pick up any
+// partition, and restarting or scaling the workers loses no state.
 package workers
 
 import (
@@ -46,12 +47,13 @@ const AlertsTopic = "alerts"
 const ClearsTopic = "alert-clears"
 
 const (
-	// stepTimeout bounds one attempt at a window write, rule evaluation or
-	// alert publish, markSentTimeout one at marking alerts sent, and
-	// commitTimeout one offset commit. They run without the service's
-	// context, so shutdown never abandons a batch half way; all four steps, a
-	// commit and the metrics server's shutdown (27 s) must fit in the compose
-	// stop_grace_period (35 s) with time left to leave the group.
+	// stepTimeout bounds one attempt at a window write, heartbeat write, rule
+	// evaluation or alert publish, markSentTimeout one at marking alerts sent
+	// or reconnects announced, and commitTimeout one offset commit. They run
+	// without the service's context, so shutdown never abandons a batch half
+	// way; all six steps, a commit and the metrics server's shutdown (34 s)
+	// must fit in the compose stop_grace_period (45 s) with time left to
+	// leave the group.
 	stepTimeout     = 5 * time.Second
 	markSentTimeout = 2 * time.Second
 	commitTimeout   = 5 * time.Second
@@ -95,8 +97,9 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 		Addr:                  cfg.RedisAddr,
 		Password:              string(cfg.RedisPassword),
 		ContextTimeoutEnabled: true,
-		// One batch is written at a time.
-		PoolSize: 2,
+		// One batch is written at a time, alongside the closer and the
+		// heartbeat sweep.
+		PoolSize: 4,
 		// Skip CLIENT SETINFO and the maintenance notifications handshake,
 		// which only Redis Enterprise and Cloud use.
 		DisableIdentity:          true,
@@ -175,22 +178,25 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 
 	log.Info("consuming", slog.String("topic", Topic), slog.String("group", cfg.Group),
 		slog.Int("batch_size", cfg.BatchSize), slog.Duration("window", cfg.Window), slog.Int("rules", th.rules.Load().len()),
-		slog.String("metrics_addr", cfg.MetricsAddr))
+		slog.Duration("heartbeat_timeout", cfg.HeartbeatTimeout), slog.String("metrics_addr", cfg.MetricsAddr))
 	windows := NewWindows(rdb, cfg.Window)
+	devices := NewDevices(rdb, cfg.HeartbeatTimeout, log)
+	ids := newAlertIDs(common.LogHashKey)
 	c := &consumer{
 		kafka: kafka,
 		add:   windows.Add,
 		rules: &rules{
 			thresholds: th, read: windows.readMany, claim: windows.claimConditions,
-			ids: newAlertIDs(common.LogHashKey),
+			ids: ids,
 			policy: claimPolicy{
 				clearAfter: cfg.AlertClearAfter, takeOver: claimTakeOver, renotify: cfg.AlertRenotify,
 			},
 			maxAge: cfg.AlertMaxAge, now: time.Now, m: m,
 		},
-		publish:   publishTo(kafka.ProduceSync),
-		markSent:  windows.markSent,
-		batchSize: cfg.BatchSize, maxSkew: cfg.MaxSkew, stepTimeout: stepTimeout, now: time.Now, m: m, log: log,
+		heartbeats: &heartbeats{seen: devices.seen, done: devices.done, ids: ids},
+		publish:    publishTo(kafka.ProduceSync),
+		markSent:   windows.markSent,
+		batchSize:  cfg.BatchSize, maxSkew: cfg.MaxSkew, stepTimeout: stepTimeout, now: time.Now, m: m, log: log,
 	}
 	consumeErr := make(chan error, 1)
 	go func() { consumeErr <- c.run(runCtx) }()
@@ -198,10 +204,20 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 		take: windows.takeDue, publish: c.publish, markClosed: windows.markClosed,
 		takeOver: claimTakeOver, batch: closeBatch, stepTimeout: stepTimeout, m: m, log: log,
 	}
+	sw := &sweeper{
+		take: devices.takeDue, publish: c.publish, markDown: devices.markDown, ids: ids,
+		timeout: cfg.HeartbeatTimeout, renotify: cfg.AlertRenotify, takeOver: sweepTakeOver,
+		batch: sweepBatch, stepTimeout: stepTimeout, now: time.Now, m: m, log: log,
+	}
 	closed := make(chan struct{})
+	swept := make(chan struct{})
 	go func() {
 		defer close(closed)
 		cl.run(runCtx, closeInterval)
+	}()
+	go func() {
+		defer close(swept)
+		sw.run(runCtx, cfg.HeartbeatInterval)
 	}()
 
 	select {
@@ -210,9 +226,11 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 		stop()
 		err = errors.Join(err, <-consumeErr)
 	}
-	// The closer stops with the consumer, before the Kafka client closes.
+	// The closer and sweeper stop with the consumer, before the Kafka client
+	// closes.
 	stop()
 	<-closed
+	<-swept
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if serr := srv.Shutdown(shutdownCtx); serr != nil {
@@ -226,18 +244,21 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 // Windows.Add).
 type addFunc func(ctx context.Context, frames []*pulsesyncv1.TelemetryFrame, now time.Time) (isNew []bool, capTrimmed int64, err error)
 
-// publishFunc starts publishing alerts to the alerts topic and clears to the
-// clears topic, and returns a channel that receives the result once Kafka
-// acknowledges them all or fails.
-type publishFunc func(alerts []*pulsesyncv1.Alert, cleared []*pulsesyncv1.AlertCleared) <-chan error
+// publishFunc starts publishing alerts to the alerts topic, clears to the
+// clears topic and device statuses to the device status topic, and returns
+// a channel that receives the result once Kafka acknowledges them all or
+// fails.
+type publishFunc func(alerts []*pulsesyncv1.Alert, cleared []*pulsesyncv1.AlertCleared, statuses []*pulsesyncv1.DeviceStatus) <-chan error
 
 // consumer polls batches of frames and, for each batch, writes the frames to
-// the windows, evaluates them against the thresholds, publishes any alerts
-// and then commits the batch's offsets.
+// the windows, records their devices' heartbeats, evaluates them against the
+// thresholds, publishes any alerts and reconnects and then commits the
+// batch's offsets.
 type consumer struct {
 	kafka       *kgo.Client
 	add         addFunc
 	rules       *rules
+	heartbeats  *heartbeats
 	publish     publishFunc
 	markSent    func(context.Context, []claim) error
 	batchSize   int
@@ -306,9 +327,9 @@ func (c *consumer) decode(records []*kgo.Record, now time.Time) []*pulsesyncv1.T
 	return frames
 }
 
-// process writes frames to the windows, evaluates them, publishes their
-// alerts and marks them sent, in that order, each step retried until it
-// succeeds. It returns
+// process writes frames to the windows, records their devices' heartbeats,
+// evaluates them, publishes their alerts and the reconnects found, and marks
+// both done, in that order, each step retried until it succeeds. It returns
 // false only if ctx is cancelled first; while Redis or Kafka is down, nothing
 // is committed and the backlog grows.
 func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryFrame, now time.Time) bool {
@@ -327,20 +348,33 @@ func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryF
 		}
 		return nil
 	})
-	if !ok || c.rules == nil {
-		return ok
+	if !ok {
+		return false
+	}
+	var back []reconnect
+	if c.heartbeats != nil && !c.retry(ctx, "heartbeat write", c.m.redisErrors, len(frames), c.stepTimeout, func(ctx context.Context) error {
+		var err error
+		back, err = c.heartbeats.seen(ctx, frames, now)
+		return err
+	}) {
+		return false
 	}
 	var out []outgoing
 	var cleared []*pulsesyncv1.AlertCleared
-	if !c.retry(ctx, "rule evaluation", c.m.redisErrors, len(frames), c.stepTimeout, func(ctx context.Context) error {
+	if c.rules != nil && !c.retry(ctx, "rule evaluation", c.m.redisErrors, len(frames), c.stepTimeout, func(ctx context.Context) error {
 		var err error
 		out, cleared, err = c.rules.evaluate(ctx, frames, now)
 		return err
 	}) {
 		return false
 	}
-	if len(out) == 0 {
+	if len(out) == 0 && len(back) == 0 {
 		return true
+	}
+	var statuses []*pulsesyncv1.DeviceStatus
+	var backCleared []*pulsesyncv1.AlertCleared
+	if len(back) > 0 {
+		statuses, backCleared = c.heartbeats.reconnected(back, c.now())
 	}
 	alerts := make([]*pulsesyncv1.Alert, len(out))
 	claims := make([]claim, len(out))
@@ -356,7 +390,7 @@ func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryF
 	var done <-chan error
 	if !c.retry(ctx, "alert publish", c.m.produceErrors, len(frames), c.stepTimeout, func(ctx context.Context) error {
 		if done == nil {
-			done = c.publish(alerts, nil)
+			done = c.publish(alerts, backCleared, statuses)
 		}
 		select {
 		case err := <-done:
@@ -370,8 +404,14 @@ func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryF
 	}
 	// Until this succeeds a later breach may take a condition over after
 	// takeOver and publish a second alert, which beats publishing none.
-	if !c.retry(ctx, "alert mark sent", c.m.redisErrors, len(frames), markSentTimeout, func(ctx context.Context) error {
+	if len(claims) > 0 && !c.retry(ctx, "alert mark sent", c.m.redisErrors, len(frames), markSentTimeout, func(ctx context.Context) error {
 		return c.markSent(ctx, claims)
+	}) {
+		return false
+	}
+	// Until this succeeds the devices' next frames announce them again.
+	if len(back) > 0 && !c.retry(ctx, "reconnect mark done", c.m.redisErrors, len(frames), markSentTimeout, func(ctx context.Context) error {
+		return c.heartbeats.done(ctx, back)
 	}) {
 		return false
 	}
@@ -380,6 +420,11 @@ func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryF
 		c.m.detectDelay.Observe(a.GetHops().GetDetectedAt().AsTime().Sub(a.GetHops().GetConsumedAt().AsTime()).Seconds())
 		c.log.Info("alert published", slog.Any("alert", a))
 	}
+	for _, st := range statuses {
+		c.m.reconnects.Inc()
+		c.log.Info("device reconnected", slog.Any("status", st))
+	}
+	countCleared(c.m, c.log, backCleared)
 	return true
 }
 
@@ -390,7 +435,7 @@ func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryF
 // blocks the next. One still pending after stepTimeout is reported then,
 // once.
 func (c *consumer) publishCleared(cleared []*pulsesyncv1.AlertCleared) {
-	done := c.publish(nil, cleared)
+	done := c.publish(nil, cleared, nil)
 	go func() {
 		var err error
 		select {
@@ -448,15 +493,16 @@ func countCleared(m *metrics, log *slog.Logger, cleared []*pulsesyncv1.AlertClea
 	}
 }
 
-// publishTo returns a publishFunc that produces alerts to AlertsTopic and
-// clears to ClearsTopic with produce (a client's ProduceSync), keyed by
-// patient so a patient's alerts, and their clears, stay in order. The
-// produce isn't bound to any attempt's context, so it ends only when Kafka
-// answers or the client closes.
+// publishTo returns a publishFunc that produces alerts to AlertsTopic,
+// clears to ClearsTopic and statuses to DeviceStatusTopic with produce (a
+// client's ProduceSync). Alerts and clears are keyed by patient, so a
+// patient's alerts, and their clears, stay in order, and statuses by device.
+// The produce isn't bound to any attempt's context, so it ends only when
+// Kafka answers or the client closes.
 func publishTo(produce func(context.Context, ...*kgo.Record) kgo.ProduceResults) publishFunc {
-	return func(alerts []*pulsesyncv1.Alert, cleared []*pulsesyncv1.AlertCleared) <-chan error {
+	return func(alerts []*pulsesyncv1.Alert, cleared []*pulsesyncv1.AlertCleared, statuses []*pulsesyncv1.DeviceStatus) <-chan error {
 		done := make(chan error, 1)
-		records := make([]*kgo.Record, 0, len(alerts)+len(cleared))
+		records := make([]*kgo.Record, 0, len(alerts)+len(cleared)+len(statuses))
 		for _, a := range alerts {
 			b, err := proto.Marshal(a)
 			if err != nil {
@@ -472,6 +518,14 @@ func publishTo(produce func(context.Context, ...*kgo.Record) kgo.ProduceResults)
 				return done
 			}
 			records = append(records, &kgo.Record{Topic: ClearsTopic, Key: []byte(a.GetPatientId()), Value: b})
+		}
+		for _, s := range statuses {
+			b, err := proto.Marshal(s)
+			if err != nil {
+				done <- fmt.Errorf("device status: %w", err)
+				return done
+			}
+			records = append(records, &kgo.Record{Topic: DeviceStatusTopic, Key: []byte(s.GetDeviceId()), Value: b})
 		}
 		go func() { done <- produce(context.Background(), records...).FirstErr() }()
 		return done

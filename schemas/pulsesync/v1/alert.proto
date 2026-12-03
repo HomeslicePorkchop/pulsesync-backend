@@ -11,6 +11,11 @@ enum Metric {
   METRIC_HEART_RATE = 1;
   METRIC_SPO2 = 2;
   METRIC_TEMPERATURE = 3;
+  // The patient's device stopped sending: no frame within the heartbeat
+  // timeout (WORKERS_HEARTBEAT_TIMEOUT). Its value is how long the device had
+  // been silent, and its threshold the timeout, both in seconds. The alert
+  // clears when the device sends again.
+  METRIC_DEVICE_CONNECTION = 4;
 }
 
 // Severity of an alert.

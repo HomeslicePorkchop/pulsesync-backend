@@ -64,6 +64,7 @@ var (
 		"pulsesync.v1.HopTimestamps.received_at":   true,
 		"pulsesync.v1.DeviceStatus.last_seen_at":   true,
 		"pulsesync.v1.DeviceStatus.state":          true,
+		"pulsesync.v1.DeviceStatus.detected_at":    true,
 	}
 )
 

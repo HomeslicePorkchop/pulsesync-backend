@@ -74,6 +74,7 @@ func TestDeviceStatusRoundTrip(t *testing.T) {
 		DeviceId:   "dev-1",
 		LastSeenAt: timestamppb.New(time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)),
 		State:      pulsesyncv1.DeviceState_DEVICE_STATE_DISCONNECTED,
+		DetectedAt: timestamppb.New(time.Date(2026, 10, 30, 12, 0, 6, 0, time.UTC)),
 	}
 
 	if out := roundTrip(t, in); !proto.Equal(in, out) {

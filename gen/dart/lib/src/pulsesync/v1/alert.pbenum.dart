@@ -25,15 +25,23 @@ class Metric extends $pb.ProtobufEnum {
   static const Metric METRIC_TEMPERATURE =
       Metric._(3, _omitEnumNames ? '' : 'METRIC_TEMPERATURE');
 
+  /// The patient's device stopped sending: no frame within the heartbeat
+  /// timeout (WORKERS_HEARTBEAT_TIMEOUT). Its value is how long the device had
+  /// been silent, and its threshold the timeout, both in seconds. The alert
+  /// clears when the device sends again.
+  static const Metric METRIC_DEVICE_CONNECTION =
+      Metric._(4, _omitEnumNames ? '' : 'METRIC_DEVICE_CONNECTION');
+
   static const $core.List<Metric> values = <Metric>[
     METRIC_UNSPECIFIED,
     METRIC_HEART_RATE,
     METRIC_SPO2,
     METRIC_TEMPERATURE,
+    METRIC_DEVICE_CONNECTION,
   ];
 
   static final $core.List<Metric?> _byValue =
-      $pb.ProtobufEnum.$_initByValueList(values, 3);
+      $pb.ProtobufEnum.$_initByValueList(values, 4);
   static Metric? valueOf($core.int value) =>
       value < 0 || value >= _byValue.length ? null : _byValue[value];
 

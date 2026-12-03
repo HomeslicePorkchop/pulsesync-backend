@@ -73,14 +73,25 @@ func (DeviceState) EnumDescriptor() ([]byte, []int) {
 	return file_pulsesync_v1_device_status_proto_rawDescGZIP(), []int{0}
 }
 
-// DeviceStatus is published by the heartbeat detector when a device's state
-// changes.
+// DeviceStatus is published by the heartbeat detector (the stream workers) to
+// the device-status topic when a device's state changes, and forwarded to the
+// API's live feed. Different workers may publish one device's changes, so
+// they can arrive out of order: keep the one with the latest last_seen_at,
+// and on a tie the DISCONNECTED one (a device that goes silent again is
+// flagged with the same last_seen_at as its reconnect). A change can also be
+// published more than once.
 type DeviceStatus struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	DeviceId string                 `protobuf:"bytes,1,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
-	// When the last frame from the device was ingested.
-	LastSeenAt    *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=last_seen_at,json=lastSeenAt,proto3" json:"last_seen_at,omitempty"`
-	State         DeviceState            `protobuf:"varint,3,opt,name=state,proto3,enum=pulsesync.v1.DeviceState" json:"state,omitempty"`
+	// When the last frame from the device was ingested (ingest's clock, never
+	// later than the worker's).
+	LastSeenAt *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=last_seen_at,json=lastSeenAt,proto3" json:"last_seen_at,omitempty"`
+	State      DeviceState            `protobuf:"varint,3,opt,name=state,proto3,enum=pulsesync.v1.DeviceState" json:"state,omitempty"`
+	// When a stream worker detected the change (the worker's clock): for
+	// DISCONNECTED, when it found the device silent longer than the heartbeat
+	// timeout (WORKERS_HEARTBEAT_TIMEOUT); for ONLINE, when it consumed the
+	// first frame after that.
+	DetectedAt    *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=detected_at,json=detectedAt,proto3" json:"detected_at,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -136,16 +147,25 @@ func (x *DeviceStatus) GetState() DeviceState {
 	return DeviceState_DEVICE_STATE_UNSPECIFIED
 }
 
+func (x *DeviceStatus) GetDetectedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.DetectedAt
+	}
+	return nil
+}
+
 var File_pulsesync_v1_device_status_proto protoreflect.FileDescriptor
 
 const file_pulsesync_v1_device_status_proto_rawDesc = "" +
 	"\n" +
-	" pulsesync/v1/device_status.proto\x12\fpulsesync.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x9a\x01\n" +
+	" pulsesync/v1/device_status.proto\x12\fpulsesync.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xd7\x01\n" +
 	"\fDeviceStatus\x12\x1b\n" +
 	"\tdevice_id\x18\x01 \x01(\tR\bdeviceId\x12<\n" +
 	"\flast_seen_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"lastSeenAt\x12/\n" +
-	"\x05state\x18\x03 \x01(\x0e2\x19.pulsesync.v1.DeviceStateR\x05state*c\n" +
+	"\x05state\x18\x03 \x01(\x0e2\x19.pulsesync.v1.DeviceStateR\x05state\x12;\n" +
+	"\vdetected_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"detectedAt*c\n" +
 	"\vDeviceState\x12\x1c\n" +
 	"\x18DEVICE_STATE_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13DEVICE_STATE_ONLINE\x10\x01\x12\x1d\n" +
@@ -174,11 +194,12 @@ var file_pulsesync_v1_device_status_proto_goTypes = []any{
 var file_pulsesync_v1_device_status_proto_depIdxs = []int32{
 	2, // 0: pulsesync.v1.DeviceStatus.last_seen_at:type_name -> google.protobuf.Timestamp
 	0, // 1: pulsesync.v1.DeviceStatus.state:type_name -> pulsesync.v1.DeviceState
-	2, // [2:2] is the sub-list for method output_type
-	2, // [2:2] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	2, // 2: pulsesync.v1.DeviceStatus.detected_at:type_name -> google.protobuf.Timestamp
+	3, // [3:3] is the sub-list for method output_type
+	3, // [3:3] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_pulsesync_v1_device_status_proto_init() }

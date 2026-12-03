@@ -205,7 +205,7 @@ func TestLoadConfig(t *testing.T) {
 	t.Setenv("REDIS_PASSWORD", "secret")
 	t.Setenv("DATABASE_URL", "postgres://u:dbsecret@db/x")
 	for _, k := range []string{"WORKERS_METRICS_ADDR", "KAFKA_BROKERS", "WORKERS_GROUP", "REDIS_ADDR", "WORKERS_BATCH_SIZE", "WORKERS_WINDOW",
-		"WORKERS_MAX_SKEW", "WORKERS_THRESHOLDS_REFRESH", "WORKERS_ALERT_MAX_AGE", "WORKERS_ALERT_CLEAR_AFTER"} {
+		"WORKERS_MAX_SKEW", "WORKERS_THRESHOLDS_REFRESH", "WORKERS_ALERT_MAX_AGE", "WORKERS_ALERT_CLEAR_AFTER", "WORKERS_HEARTBEAT_TIMEOUT", "WORKERS_HEARTBEAT_INTERVAL"} {
 		t.Setenv(k, "")
 	}
 	cfg, err := LoadConfig()
@@ -215,6 +215,7 @@ func TestLoadConfig(t *testing.T) {
 	if cfg.MetricsAddr != ":9103" || cfg.Group != "workers" || cfg.RedisAddr != "redis:6379" ||
 		cfg.BatchSize != 1000 || cfg.Window != time.Minute || cfg.MaxSkew != 5*time.Minute ||
 		cfg.ThresholdsRefresh != 30*time.Second || cfg.AlertMaxAge != 30*time.Second || cfg.AlertClearAfter != time.Minute ||
+		cfg.HeartbeatTimeout != 5*time.Second || cfg.HeartbeatInterval != time.Second ||
 		strings.Join(cfg.KafkaBrokers, ",") != "kafka:9092" {
 		t.Errorf("defaults = %+v", cfg)
 	}
@@ -225,13 +226,17 @@ func TestLoadConfig(t *testing.T) {
 
 func TestLoadConfigRejectsBadValues(t *testing.T) {
 	for name, env := range map[string][2]string{
-		"no password":      {"REDIS_PASSWORD", ""},
-		"batch 0":          {"WORKERS_BATCH_SIZE", "0"},
-		"batch too big":    {"WORKERS_BATCH_SIZE", "10001"},
-		"window too long":  {"WORKERS_WINDOW", "11m"},
-		"window too short": {"WORKERS_WINDOW", "500ms"},
-		"window garbage":   {"WORKERS_WINDOW", "soon"},
-		"skew too big":     {"WORKERS_MAX_SKEW", "2h"},
+		"no password":       {"REDIS_PASSWORD", ""},
+		"batch 0":           {"WORKERS_BATCH_SIZE", "0"},
+		"batch too big":     {"WORKERS_BATCH_SIZE", "10001"},
+		"window too long":   {"WORKERS_WINDOW", "11m"},
+		"window too short":  {"WORKERS_WINDOW", "500ms"},
+		"window garbage":    {"WORKERS_WINDOW", "soon"},
+		"skew too big":      {"WORKERS_MAX_SKEW", "2h"},
+		"timeout too short": {"WORKERS_HEARTBEAT_TIMEOUT", "500ms"},
+		"sweep too often":   {"WORKERS_HEARTBEAT_INTERVAL", "10ms"},
+		"sweep too rarely":  {"WORKERS_HEARTBEAT_INTERVAL", "2m"},
+		"sweep garbage":     {"WORKERS_HEARTBEAT_INTERVAL", "often"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("REDIS_PASSWORD", "secret")

@@ -25,7 +25,7 @@ _sym_db = _symbol_database.Default()
 from google.protobuf import timestamp_pb2 as google_dot_protobuf_dot_timestamp__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n pulsesync/v1/device_status.proto\x12\x0cpulsesync.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x9a\x01\n\x0c\x44\x65viceStatus\x12\x1b\n\tdevice_id\x18\x01 \x01(\tR\x08\x64\x65viceId\x12<\n\x0clast_seen_at\x18\x02 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\nlastSeenAt\x12/\n\x05state\x18\x03 \x01(\x0e\x32\x19.pulsesync.v1.DeviceStateR\x05state*c\n\x0b\x44\x65viceState\x12\x1c\n\x18\x44\x45VICE_STATE_UNSPECIFIED\x10\x00\x12\x17\n\x13\x44\x45VICE_STATE_ONLINE\x10\x01\x12\x1d\n\x19\x44\x45VICE_STATE_DISCONNECTED\x10\x02\x42\xc6\x01\n\x10\x63om.pulsesync.v1B\x11\x44\x65viceStatusProtoP\x01ZNgithub.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1;pulsesyncv1\xa2\x02\x03PXX\xaa\x02\x0cPulsesync.V1\xca\x02\x0cPulsesync\\V1\xe2\x02\x18Pulsesync\\V1\\GPBMetadata\xea\x02\rPulsesync::V1b\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n pulsesync/v1/device_status.proto\x12\x0cpulsesync.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xd7\x01\n\x0c\x44\x65viceStatus\x12\x1b\n\tdevice_id\x18\x01 \x01(\tR\x08\x64\x65viceId\x12<\n\x0clast_seen_at\x18\x02 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\nlastSeenAt\x12/\n\x05state\x18\x03 \x01(\x0e\x32\x19.pulsesync.v1.DeviceStateR\x05state\x12;\n\x0b\x64\x65tected_at\x18\x04 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\ndetectedAt*c\n\x0b\x44\x65viceState\x12\x1c\n\x18\x44\x45VICE_STATE_UNSPECIFIED\x10\x00\x12\x17\n\x13\x44\x45VICE_STATE_ONLINE\x10\x01\x12\x1d\n\x19\x44\x45VICE_STATE_DISCONNECTED\x10\x02\x42\xc6\x01\n\x10\x63om.pulsesync.v1B\x11\x44\x65viceStatusProtoP\x01ZNgithub.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1;pulsesyncv1\xa2\x02\x03PXX\xaa\x02\x0cPulsesync.V1\xca\x02\x0cPulsesync\\V1\xe2\x02\x18Pulsesync\\V1\\GPBMetadata\xea\x02\rPulsesync::V1b\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -33,8 +33,8 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'pulsesync.v1.device_status_
 if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._loaded_options = None
   _globals['DESCRIPTOR']._serialized_options = b'\n\020com.pulsesync.v1B\021DeviceStatusProtoP\001ZNgithub.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1;pulsesyncv1\242\002\003PXX\252\002\014Pulsesync.V1\312\002\014Pulsesync\\V1\342\002\030Pulsesync\\V1\\GPBMetadata\352\002\rPulsesync::V1'
-  _globals['_DEVICESTATE']._serialized_start=240
-  _globals['_DEVICESTATE']._serialized_end=339
+  _globals['_DEVICESTATE']._serialized_start=301
+  _globals['_DEVICESTATE']._serialized_end=400
   _globals['_DEVICESTATUS']._serialized_start=84
-  _globals['_DEVICESTATUS']._serialized_end=238
+  _globals['_DEVICESTATUS']._serialized_end=299
 # @@protoc_insertion_point(module_scope)

@@ -22,18 +22,25 @@ export 'package:protobuf/protobuf.dart' show GeneratedMessageGenericExtensions;
 
 export 'device_status.pbenum.dart';
 
-/// DeviceStatus is published by the heartbeat detector when a device's state
-/// changes.
+/// DeviceStatus is published by the heartbeat detector (the stream workers) to
+/// the device-status topic when a device's state changes, and forwarded to the
+/// API's live feed. Different workers may publish one device's changes, so
+/// they can arrive out of order: keep the one with the latest last_seen_at,
+/// and on a tie the DISCONNECTED one (a device that goes silent again is
+/// flagged with the same last_seen_at as its reconnect). A change can also be
+/// published more than once.
 class DeviceStatus extends $pb.GeneratedMessage {
   factory DeviceStatus({
     $core.String? deviceId,
     $0.Timestamp? lastSeenAt,
     DeviceState? state,
+    $0.Timestamp? detectedAt,
   }) {
     final result = DeviceStatus._();
     if (deviceId != null) result.deviceId = deviceId;
     if (lastSeenAt != null) result.lastSeenAt = lastSeenAt;
     if (state != null) result.state = state;
+    if (detectedAt != null) result.detectedAt = detectedAt;
     return result;
   }
 
@@ -55,6 +62,8 @@ class DeviceStatus extends $pb.GeneratedMessage {
         subBuilder: $0.Timestamp.$_createMessage)
     ..aE<DeviceState>(3, _omitFieldNames ? '' : 'state',
         enumValues: DeviceState.values)
+    ..aOM<$0.Timestamp>(4, _omitFieldNames ? '' : 'detectedAt',
+        subBuilder: $0.Timestamp.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -88,7 +97,8 @@ class DeviceStatus extends $pb.GeneratedMessage {
   @$pb.TagNumber(1)
   void clearDeviceId() => $_clearField(1);
 
-  /// When the last frame from the device was ingested.
+  /// When the last frame from the device was ingested (ingest's clock, never
+  /// later than the worker's).
   @$pb.TagNumber(2)
   $0.Timestamp get lastSeenAt => $_getN(1);
   @$pb.TagNumber(2)
@@ -108,6 +118,21 @@ class DeviceStatus extends $pb.GeneratedMessage {
   $core.bool hasState() => $_has(2);
   @$pb.TagNumber(3)
   void clearState() => $_clearField(3);
+
+  /// When a stream worker detected the change (the worker's clock): for
+  /// DISCONNECTED, when it found the device silent longer than the heartbeat
+  /// timeout (WORKERS_HEARTBEAT_TIMEOUT); for ONLINE, when it consumed the
+  /// first frame after that.
+  @$pb.TagNumber(4)
+  $0.Timestamp get detectedAt => $_getN(3);
+  @$pb.TagNumber(4)
+  set detectedAt($0.Timestamp value) => $_setField(4, value);
+  @$pb.TagNumber(4)
+  $core.bool hasDetectedAt() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearDetectedAt() => $_clearField(4);
+  @$pb.TagNumber(4)
+  $0.Timestamp ensureDetectedAt() => $_ensure(3);
 }
 
 const $core.bool _omitFieldNames =

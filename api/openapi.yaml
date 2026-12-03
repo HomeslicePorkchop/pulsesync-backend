@@ -44,7 +44,12 @@ info:
        second of that. Ignore an `alertCleared` whose alert_id isn't the
        condition's latest. Alerts and clears travel apart, so an `alert`
        may come after its own `alertCleared`; the server then sends the
-       `alertCleared` again after it.
+       `alertCleared` again after it. A device that sends nothing for 5 s
+       is flagged: a `deviceStatus` with state `DEVICE_STATE_DISCONNECTED`,
+       and an `alert` with metric `METRIC_DEVICE_CONNECTION` that clears
+       when the device sends again (`DEVICE_STATE_ONLINE`). Device statuses
+       can arrive out of order or more than once: keep the one with the
+       latest `lastSeenAt`, and on a tie the disconnected one.
     4. Before the token expires (an hour), send a fresh `auth` for the same
        user, or the server closes the connection.
 

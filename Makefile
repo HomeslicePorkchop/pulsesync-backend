@@ -135,7 +135,7 @@ seed-staff:
 	$(COMPOSE) exec -T -e STAFF_UID -e STAFF_EMAIL -e STAFF_ROLE timescaledb \
 		sh -c 'psql -q -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v uid="$$STAFF_UID" -v email="$$STAFF_EMAIL" -v role="$$STAFF_ROLE"' < infra/seed-staff.sql
 
-## alert-timeline: print one alert's hops, sent_at to each phone's received_at: make alert-timeline [ALERT_ID=<id>] (default: the latest dispatched)
+## alert-timeline: print one alert's hops, sent_at to each phone's received_at: make alert-timeline [ALERT_ID=<id>] (default: the latest dispatched threshold alert)
 # As in seed-staff, the ID reaches psql through the environment.
 alert-timeline: export ALERT_ID := $(ALERT_ID)
 alert-timeline:
