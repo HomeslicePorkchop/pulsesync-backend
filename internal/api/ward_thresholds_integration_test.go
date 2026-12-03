@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -217,7 +218,7 @@ func TestIntegrationWorkersApplyWardDefaults(t *testing.T) {
 	}
 	from := map[string]map[int32]kgo.Offset{alertsTopic: {}}
 	ends.Each(func(o kadm.ListedOffset) { from[alertsTopic][o.Partition] = kgo.NewOffset().At(o.Offset) })
-	alerts, err := kgo.NewClient(kgo.SeedBrokers(s.brokers...), kgo.ConsumePartitions(from))
+	alerts, err := kgo.NewClient(append(slices.Clip(s.auth), kgo.SeedBrokers(s.brokers...), kgo.ConsumePartitions(from))...)
 	if err != nil {
 		t.Fatal(err)
 	}

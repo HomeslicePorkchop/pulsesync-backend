@@ -24,6 +24,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
 )
 
@@ -33,8 +34,10 @@ import (
 // skipped otherwise.
 type stack struct {
 	brokers []string
-	kafka   *kgo.Client
-	rdb     *redis.Client
+	// auth connects to Kafka as admin.
+	auth  []kgo.Opt
+	kafka *kgo.Client
+	rdb   *redis.Client
 	// promURL is Prometheus, which scrapes the workers (their metrics port
 	// isn't published); empty skips the checks that need it.
 	promURL string
@@ -48,21 +51,23 @@ func integrationStack(t *testing.T) stack {
 			t.Skipf("%s isn't set: these tests need the stack from `make up`; run `make test-integration`", name)
 		}
 	}
+	env := readEnvFile(t, envFile)
 	password := os.Getenv("REDIS_PASSWORD")
 	if password == "" {
-		password = readEnvFile(t, envFile)["REDIS_PASSWORD"]
+		password = env["REDIS_PASSWORD"]
 	}
 	rdb := redis.NewClient(&redis.Options{Addr: redisAddr, Password: password})
 	t.Cleanup(func() { _ = rdb.Close() })
 	if err := rdb.Ping(t.Context()).Err(); err != nil {
 		t.Fatalf("connect to Redis: %v", err)
 	}
-	kafka, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(brokers, ",")...), kgo.DefaultProduceTopic(Topic))
+	auth := kafkaauthtest.Admin(t, env)
+	kafka, err := kgo.NewClient(append(auth, kgo.SeedBrokers(strings.Split(brokers, ",")...), kgo.DefaultProduceTopic(Topic))...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(kafka.Close)
-	return stack{brokers: strings.Split(brokers, ","), kafka: kafka, rdb: rdb, promURL: os.Getenv("WORKERS_TEST_PROMETHEUS_URL")}
+	return stack{brokers: strings.Split(brokers, ","), auth: auth, kafka: kafka, rdb: rdb, promURL: os.Getenv("WORKERS_TEST_PROMETHEUS_URL")}
 }
 
 // readEnvFile parses KEY=value lines, ignoring comments and blank lines.
@@ -345,7 +350,7 @@ func TestIntegrationCommitsOnlyWrittenBatches(t *testing.T) {
 
 	consume := func(add addFunc, until func() bool) {
 		t.Helper()
-		cl, err := kafkagroup.NewClient(s.brokers, group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute))
+		cl, err := kafkagroup.NewClient(s.brokers, group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute), s.auth...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -594,7 +599,7 @@ func TestIntegrationCriticalFrameRaisesOneAlert(t *testing.T) {
 	}
 	from := map[string]map[int32]kgo.Offset{AlertsTopic: {}}
 	ends.Each(func(o kadm.ListedOffset) { from[AlertsTopic][o.Partition] = kgo.NewOffset().At(o.Offset) })
-	cl, err := kgo.NewClient(kgo.SeedBrokers(s.brokers...), kgo.ConsumePartitions(from))
+	cl, err := kgo.NewClient(append(slices.Clip(s.auth), kgo.SeedBrokers(s.brokers...), kgo.ConsumePartitions(from))...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -664,7 +669,7 @@ func TestIntegrationCriticalFrameRaisesOneAlert(t *testing.T) {
 func TestIntegrationShutdownLeavesTheGroup(t *testing.T) {
 	s := integrationStack(t)
 	group := fmt.Sprintf("it-workers-shutdown-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
-	cl, err := kafkagroup.NewClient(s.brokers, group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute))
+	cl, err := kafkagroup.NewClient(s.brokers, group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute), s.auth...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -947,7 +952,7 @@ func TestIntegrationSilentDevicesAreFlagged(t *testing.T) {
 		}
 		from[o.Topic][o.Partition] = kgo.NewOffset().At(o.Offset)
 	})
-	cl, err := kgo.NewClient(kgo.SeedBrokers(s.brokers...), kgo.ConsumePartitions(from))
+	cl, err := kgo.NewClient(append(slices.Clip(s.auth), kgo.SeedBrokers(s.brokers...), kgo.ConsumePartitions(from))...)
 	if err != nil {
 		t.Fatal(err)
 	}

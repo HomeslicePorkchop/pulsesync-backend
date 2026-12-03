@@ -130,12 +130,16 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 		return fmt.Errorf("alerts: database: %w", err)
 	}
 
+	auth, err := cfg.Kafka.Opts()
+	if err != nil {
+		return fmt.Errorf("alerts: %w", err)
+	}
 	// A new group starts at the newest alert: pushing a backlog of old
 	// alerts to phones would only alarm people about the past. Once the
 	// group has committed offsets, it resumes from them, so no alert is
 	// skipped across restarts.
 	kafka, err := kafkagroup.NewClient(cfg.KafkaBrokers, cfg.Group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute),
-		kgo.RebalanceTimeout(rebalanceTimeout))
+		append(auth, kgo.RebalanceTimeout(rebalanceTimeout))...)
 	if err != nil {
 		return fmt.Errorf("alerts: %w", err)
 	}

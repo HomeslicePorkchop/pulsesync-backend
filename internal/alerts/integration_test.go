@@ -29,6 +29,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/recipients"
 )
@@ -39,11 +40,13 @@ import (
 // otherwise.
 type stack struct {
 	brokers []string
-	topic   string
-	kafka   *kgo.Client
-	adm     *kadm.Client
-	rdb     *redis.Client
-	db      *pgxpool.Pool
+	// auth connects to Kafka as admin.
+	auth  []kgo.Opt
+	topic string
+	kafka *kgo.Client
+	adm   *kadm.Client
+	rdb   *redis.Client
+	db    *pgxpool.Pool
 }
 
 func integrationStack(t *testing.T) stack {
@@ -86,7 +89,8 @@ func integrationStack(t *testing.T) stack {
 	// by `make up`) and other packages' tests never see their alerts, and
 	// they never see anyone else's.
 	topic := fmt.Sprintf("it-alerts-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
-	kafka, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(brokers, ",")...), kgo.DefaultProduceTopic(topic))
+	auth := kafkaauthtest.Admin(t, env)
+	kafka, err := kgo.NewClient(append(auth, kgo.SeedBrokers(strings.Split(brokers, ",")...), kgo.DefaultProduceTopic(topic))...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +100,7 @@ func integrationStack(t *testing.T) stack {
 		t.Fatalf("create topic %s: %v", topic, err)
 	}
 	t.Cleanup(func() { _, _ = adm.DeleteTopics(context.Background(), topic) })
-	return stack{brokers: strings.Split(brokers, ","), topic: topic, kafka: kafka, adm: adm, rdb: rdb, db: db}
+	return stack{brokers: strings.Split(brokers, ","), auth: auth, topic: topic, kafka: kafka, adm: adm, rdb: rdb, db: db}
 }
 
 // readEnvFile parses KEY=value lines, ignoring comments and blank lines.
@@ -291,7 +295,7 @@ func TestIntegrationAlertsAreDispatchedOnce(t *testing.T) {
 // metrics.
 func (s stack) runConsumer(t *testing.T, group string, dedupe redisDedupe, fcmURL string, budget time.Duration) *metrics {
 	t.Helper()
-	kafka, err := kafkagroup.NewClient(s.brokers, group, s.topic, kgo.NewOffset().AtStart(), kgo.NewOffset().AtEnd())
+	kafka, err := kafkagroup.NewClient(s.brokers, group, s.topic, kgo.NewOffset().AtStart(), kgo.NewOffset().AtEnd(), s.auth...)
 	if err != nil {
 		t.Fatal(err)
 	}

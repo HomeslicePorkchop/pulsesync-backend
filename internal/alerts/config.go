@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth"
 )
 
 // defaultFCMEndpoint is FCM's HTTP v1 API.
@@ -24,6 +25,9 @@ type Config struct {
 	MetricsAddr string
 	// KafkaBrokers are the seed brokers (KAFKA_BROKERS, comma-separated).
 	KafkaBrokers []string
+	// Kafka is the service's Kafka user and TLS settings (KAFKA_SASL_*,
+	// KAFKA_TLS_CA_FILE).
+	Kafka kafkaauth.Config
 	// Group is the Kafka consumer group (ALERTS_GROUP). Every instance in the
 	// group shares the alerts partitions.
 	Group string
@@ -73,6 +77,10 @@ func LoadConfig() (Config, error) {
 		return Config{}, errors.New("alerts: DATABASE_URL is required")
 	case cfg.FirebaseProjectID == "":
 		return Config{}, errors.New("alerts: FIREBASE_PROJECT_ID is required")
+	}
+	var err error
+	if cfg.Kafka, err = kafkaauth.LoadConfig(); err != nil {
+		return Config{}, fmt.Errorf("alerts: %w", err)
 	}
 	if err := checkEndpoint(cfg.FCMEndpoint); err != nil {
 		return Config{}, err

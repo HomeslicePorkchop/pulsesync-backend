@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -68,7 +69,11 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	closeFeed, err := startFeed(runCtx, cfg.KafkaBrokers, h, cfg.OpenAlertsLookback(), cfg.MaxSkew, m, log)
+	kafkaAuth, err := cfg.Kafka.Opts()
+	if err != nil {
+		return fmt.Errorf("api: %w", err)
+	}
+	closeFeed, err := startFeed(runCtx, cfg.KafkaBrokers, kafkaAuth, h, cfg.OpenAlertsLookback(), cfg.MaxSkew, m, log)
 	if err != nil {
 		return err
 	}
@@ -148,9 +153,9 @@ const replayTimeout = 30 * time.Second
 // published within lookback before now, so the first acks report every open
 // condition (#36). There's no consumer group: every API instance forwards
 // every event to its own clients. Telemetry and device status start from the
-// newest, since the feed is about what happens next. The returned func closes
-// the clients.
-func startFeed(ctx context.Context, brokers []string, h *hub, lookback, maxSkew time.Duration, m *metrics, log *slog.Logger) (func(), error) {
+// newest, since the feed is about what happens next. auth are the kafkaauth
+// options. The returned func closes the clients.
+func startFeed(ctx context.Context, brokers []string, auth []kgo.Opt, h *hub, lookback, maxSkew time.Duration, m *metrics, log *slog.Logger) (func(), error) {
 	start := time.Now()
 	from := start.Add(-lookback).UnixMilli()
 	var clients []*kgo.Client
@@ -166,12 +171,12 @@ func startFeed(ctx context.Context, brokers []string, h *hub, lookback, maxSkew 
 		{[]string{telemetryTopic, deviceStatusTopic}, kgo.NewOffset().AtEnd()},
 		{[]string{alertsTopic, clearsTopic}, kgo.NewOffset().AfterMilli(from)},
 	} {
-		cl, err := kgo.NewClient(
+		cl, err := kgo.NewClient(append(slices.Clip(auth),
 			kgo.SeedBrokers(brokers...),
 			kgo.ConsumeTopics(c.topics...),
 			kgo.ConsumeResetOffset(c.from),
 			kgo.FetchMaxWait(time.Second),
-		)
+		)...)
 		if err != nil {
 			closeAll()
 			return nil, fmt.Errorf("api: kafka: %w", err)

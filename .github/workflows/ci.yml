@@ -110,7 +110,8 @@ jobs:
         run: |
           topics() {
             docker compose -f infra/docker-compose.yml exec -T kafka \
-              /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 "$@"
+              /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9095 \
+              --command-config /etc/kafka/pulsesync/admin.properties "$@"
           }
           topics --list --exclude-internal | sort | tr '\n' ' ' | tee /dev/stderr \
             | grep -qx 'alert-clears alerts device-status telemetry '

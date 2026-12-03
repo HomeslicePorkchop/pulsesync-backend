@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth"
 )
 
 // Config holds the ingest service's own settings, read from the environment.
@@ -20,6 +21,9 @@ type Config struct {
 	MetricsAddr string
 	// KafkaBrokers are the seed brokers (KAFKA_BROKERS, comma-separated).
 	KafkaBrokers []string
+	// Kafka is the service's Kafka user and TLS settings (KAFKA_SASL_*,
+	// KAFKA_TLS_CA_FILE).
+	Kafka kafkaauth.Config
 	// DatabaseURL is the Postgres connection string for the device registry
 	// (DATABASE_URL). It carries a password, so it never prints.
 	DatabaseURL config.Secret
@@ -42,6 +46,9 @@ func LoadConfig() (Config, error) {
 		return Config{}, errors.New("ingest: DATABASE_URL is required")
 	}
 	var err error
+	if cfg.Kafka, err = kafkaauth.LoadConfig(); err != nil {
+		return Config{}, fmt.Errorf("ingest: %w", err)
+	}
 	if cfg.MaxSkew, err = duration("INGEST_MAX_SKEW", 5*time.Minute); err != nil {
 		return Config{}, err
 	}

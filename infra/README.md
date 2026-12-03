@@ -7,7 +7,7 @@ make up     # start the infrastructure (not the opt-in Kafka UI), then build and
 make down   # stop and remove the containers (data volumes are kept)
 ```
 
-`make up` is safe to re-run. On the first run it creates `infra/.env` from `.env.example` with random passwords (the file is gitignored and readable only by you). After the services are healthy it runs two one-shot jobs: `kafka-init` creates the Kafka topics, and `migrate` applies the SQL migrations in `../migrations`. It then registers the simulator's devices (`make seed-sim`, below) and builds and starts the PulseSync services (compose profile `app`).
+`make up` is safe to re-run. On the first run it creates `infra/.env` from `.env.example` with random passwords (the file is gitignored and readable only by you). After the services are healthy it runs two one-shot jobs: `kafka-init` creates the Kafka topics, and `migrate` applies the SQL migrations in `../migrations`. `kafka-init` also sets the services' Kafka users and permissions (see [Kafka security](#kafka-security)). It then registers the simulator's devices (`make seed-sim`, below) and builds and starts the PulseSync services (compose profile `app`).
 
 ## Services
 
@@ -15,13 +15,13 @@ All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash wi
 
 | Service | Image | Host port | Notes |
 | --- | --- | --- | --- |
-| Kafka (KRaft, no ZooKeeper) | `apache/kafka` | 9094 | Containers use `kafka:9092`; host processes use `localhost:9094`. Auto topic creation is off. |
+| Kafka (KRaft, no ZooKeeper) | `apache/kafka` | 9094 | Containers use `kafka:9092`; host processes use `localhost:9094`. Both need TLS and a Kafka user (see [Kafka security](#kafka-security)). Auto topic creation is off. |
 | Redis | `redis` | 6379 | Password `REDIS_PASSWORD`; append-only persistence. |
 | TimescaleDB (PostgreSQL 18) | `timescale/timescaledb` | 5432 | User/password/database from `infra/.env`. Telemetry reporting to Timescale is off (`timescaledb.telemetry_level=off`). |
 | Kong (DB-less) | `kong` | 8000 proxy | Routes `POST /v1/telemetry` to ingest, with fleet API keys and rate limiting, and relays the dashboard's API and live feed to `api` (see [Kong](#kong) below). The admin API isn't published (it has no auth and accepts cross-origin requests); inspect it from inside the container (see below). |
 | Prometheus | `prom/prometheus` | 9090 | Scrape config in `prometheus/prometheus.yml`; 7-day retention. |
 | Grafana | `grafana/grafana` | 3000 | Log in as `admin` / `GRAFANA_ADMIN_PASSWORD`. The "PulseSync stack overview" and "PulseSync alert latency" dashboards are provisioned from `grafana/dashboards/`. |
-| Kafka UI (Redpanda Console) | `redpandadata/console` | 8080 | Browse topics and messages. Not started by `make up`; opt-in only (see [Kafka UI](#kafka-ui)). |
+| Kafka UI (Redpanda Console) | `redpandadata/console` | 8080 | Browse topics and messages. Not started by `make up`; opt-in only (see [Kafka UI](#kafka-ui)). Its Kafka user `kafka-ui` can read every topic but not write. |
 | Ingest | built from `cmd/ingest` | none | `POST /v1/telemetry` on 8081, reachable only through Kong. `/metrics` and `/healthz` on 9101 inside the compose network only, so ingest can be scaled (see [Scaling ingest and the API](#scaling-ingest-and-the-api)); Prometheus scrapes every instance as job `ingest`. |
 | Persist | built from `cmd/persist` | none | Stores every frame from `telemetry` in TimescaleDB (consumer group `persist`). `/metrics` and `/healthz` on 9102 inside the compose network only, so persist can be scaled; Prometheus scrapes every instance as job `persist`. |
 | API | built from `cmd/api` | none | The read/config REST API and live WebSocket feed (see [API](#api) below), on 8082, reachable only through Kong. `/metrics` and `/healthz` on 9104 inside the compose network only, so the API can be scaled; Prometheus scrapes every instance as job `api`. |
@@ -32,7 +32,7 @@ Images are pinned by tag and digest in `docker-compose.yml`.
 
 ### Kafka UI
 
-The Kafka UI has no authentication and accepts any `Host` header, so a web page could reach it through DNS rebinding and read the `telemetry` and `alerts` topics (patient IDs and vitals) or use its write actions. It is in the compose profile `debug`, which `make up` and plain `docker compose up` leave off. Start it only when you need it, with synthetic data (#17), and stop it afterwards:
+The Kafka UI has no authentication and accepts any `Host` header, so a web page could reach it through DNS rebinding and read the `telemetry` and `alerts` topics (patient IDs and vitals). Its write actions fail, since its Kafka user may only read (#79). It is in the compose profile `debug`, which `make up` and plain `docker compose up` leave off. Start it only when you need it, with synthetic data (#17), and stop it afterwards:
 
 ```sh
 docker compose -f infra/docker-compose.yml --profile debug up -d --wait kafka-ui   # http://localhost:8080
@@ -190,7 +190,8 @@ After writing a batch to the windows, the workers evaluate every frame against i
 To watch the alerts topic:
 
 ```sh
-docker compose -f infra/docker-compose.yml exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic alerts
+docker compose -f infra/docker-compose.yml exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server kafka:9095 --command-config /etc/kafka/pulsesync/admin.properties --topic alerts
 ```
 
 (Values are Protobuf-encoded; the opt-in [Kafka UI](#kafka-ui) shows them too.)
@@ -334,6 +335,29 @@ make seed-sim SIM_DEVICES=10000 SIM_PREFIX=sim SIM_WARDS=10
 
 A consumer group can use at most one consumer per partition, so `telemetry` supports up to 12 stream workers (it splits evenly across 1, 2, 3, 4, 6 or 12). `kafka-init` never shrinks or changes an existing topic: to change a partition count, wipe the data (below) or use `kafka-topics.sh --alter`.
 
+## Kafka security
+
+Kafka turns away any client without a valid user and password, and each service's user can only use the topics and consumer group it needs (#79). Forged telemetry would otherwise be stored as real vitals, and a forged alert would be pushed to the patient's followers.
+
+- **Listeners.** `INTERNAL` (`kafka:9092`, for containers) and `EXTERNAL` (`localhost:9094`, for the host) need SASL/SCRAM-SHA-512 over TLS. `BROKER` (`kafka:9095`, not published) is for traffic between brokers and the admin tools, with SASL/PLAIN over TLS as `admin`. `CONTROLLER` listens only on the container's loopback, with SASL/PLAIN as `admin`. Every listener a client on another host could reach uses TLS, so the services can run on other hosts (#15). This holds for a single broker only: adding brokers or a separate controller needs `CONTROLLER` on `SASL_SSL` (it carries `admin`'s password) and a certificate per broker from a new CA, since the CA's key is deleted after signing, with the new `ca.pem` given to every client.
+- **TLS.** `make up` (`init-env.sh`) creates a CA and the broker's certificate in `infra/kafka-tls/` (gitignored), with `openssl`: `ca.pem` is the CA that clients trust, and `kafka.pem` holds the broker's certificate and its key, encrypted with `KAFKA_TLS_KEY_PASSWORD`. The CA's key is deleted after signing. The certificate is valid for 825 days for the names in `KAFKA_TLS_SANS` (`kafka`, `localhost` and `127.0.0.1` by default); once it expires within 30 days, `make up` creates new ones and stops, asking you to run `make down` and then `make up`. To add a name, or after changing `KAFKA_TLS_KEY_PASSWORD`, delete `infra/kafka-tls/` and run `make up`. After new certificates are created, run `make down` and `make up`, so every container reads the new files.
+- **Users.** Each has its own password in `infra/.env`, generated by `make up`. `kafka-init` sets them on every `make up`, so to change one, edit `infra/.env` and run `make up`. Passwords must be letters and digits only.
+
+  | User | Password | May |
+  | --- | --- | --- |
+  | `ingest` | `KAFKA_INGEST_PASSWORD` | write `telemetry` |
+  | `persist` | `KAFKA_PERSIST_PASSWORD` | read `telemetry` in group `persist` |
+  | `workers` | `KAFKA_WORKERS_PASSWORD` | read `telemetry` in group `workers`; write `alerts`, `alert-clears` and `device-status` |
+  | `alerts` | `KAFKA_ALERTS_PASSWORD` | read `alerts` in group `alerts` |
+  | `api` | `KAFKA_API_PASSWORD` | read `telemetry`, `alerts`, `alert-clears` and `device-status`, without a group |
+  | `kafka-ui` | `KAFKA_UI_PASSWORD` | read and describe every topic, describe every group and the cluster |
+  | `admin` | `KAFKA_ADMIN_PASSWORD` | anything (super user): `kafka-init`, the healthcheck and the integration tests |
+
+  The ACLs are in [`kafka/init.sh`](kafka/init.sh). A service given another group (`PERSIST_GROUP`, `WORKERS_GROUP`, `ALERTS_GROUP`) can't join it without a matching ACL. `kafka-init` only adds ACLs: to take one away, remove it with `kafka-acls.sh --remove` as well as from `init.sh`.
+- **Running a service on the host**, e.g. `go run ./cmd/persist`, set `KAFKA_BROKERS=localhost:9094`, `KAFKA_TLS_CA_FILE=infra/kafka-tls/ca.pem`, `KAFKA_SASL_USERNAME=persist` and `KAFKA_SASL_PASSWORD` to `KAFKA_PERSIST_PASSWORD` from `infra/.env`.
+- **Integration tests** connect as `admin`, which can log in on every listener and do anything, and they write test data to the real topics. Only run `make test-integration` against a local stack, never a shared one.
+- **Admin tools.** Kafka's command-line tools in the `kafka` container connect as `admin` with `--bootstrap-server kafka:9095 --command-config /etc/kafka/pulsesync/admin.properties`, e.g. `kafka-acls.sh ... --list`.
+
 ## Database migrations
 
 Migrations live in `../migrations` as numbered [golang-migrate](https://github.com/golang-migrate/migrate) files (`NNNNNN_name.up.sql` / `.down.sql`). Add a new pair for every schema change, never edit an applied one. `make up` applies anything new.
@@ -346,6 +370,6 @@ Migrations live in `../migrations` as numbered [golang-migrate](https://github.c
 docker compose -p pulsesync down --volumes
 ```
 
-This deletes the Kafka, Redis, TimescaleDB, Prometheus and Grafana volumes. `infra/.env` is kept, so the credentials stay the same.
+This deletes the Kafka, Redis, TimescaleDB, Prometheus and Grafana volumes. `infra/.env` and `infra/kafka-tls/` are kept, so the credentials and certificates stay the same; the next `make up` sets the Kafka users again.
 
 **If you delete `infra/.env`, wipe the volumes too.** The volumes remember the passwords and Kafka cluster ID they were created with, so after `make up` generates new ones, Kafka exits with `Invalid cluster.id` and `migrate` fails with `password authentication failed`.

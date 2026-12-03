@@ -19,6 +19,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
 )
 
@@ -29,6 +30,8 @@ import (
 // every instance: no metrics port is published, so persist can be scaled.
 type stack struct {
 	brokers []string
+	// auth connects to Kafka as admin.
+	auth    []kgo.Opt
 	kafka   *kgo.Client
 	db      *pgxpool.Pool
 	promURL string
@@ -65,12 +68,13 @@ func integrationStack(t *testing.T) stack {
 		t.Fatal("connect to TimescaleDB failed")
 	}
 	t.Cleanup(db.Close)
-	kafka, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(brokers, ",")...), kgo.DefaultProduceTopic(Topic))
+	auth := kafkaauthtest.Admin(t, env)
+	kafka, err := kgo.NewClient(append(auth, kgo.SeedBrokers(strings.Split(brokers, ",")...), kgo.DefaultProduceTopic(Topic))...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(kafka.Close)
-	s := stack{brokers: strings.Split(brokers, ","), kafka: kafka, db: db, promURL: promURL}
+	s := stack{brokers: strings.Split(brokers, ","), auth: auth, kafka: kafka, db: db, promURL: promURL}
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		// Every instance Prometheus knows of answered its last scrape.
@@ -254,7 +258,7 @@ func TestIntegrationInvalidRecordsDontBlockTheTopic(t *testing.T) {
 func TestIntegrationShutdownLeavesTheGroup(t *testing.T) {
 	s := integrationStack(t)
 	group := fmt.Sprintf("it-persist-shutdown-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
-	cl, err := kafkagroup.NewClient(s.brokers, group, Topic, kgo.NewOffset().AtEnd(), kgo.NewOffset().AtStart())
+	cl, err := kafkagroup.NewClient(s.brokers, group, Topic, kgo.NewOffset().AtEnd(), kgo.NewOffset().AtStart(), s.auth...)
 	if err != nil {
 		t.Fatal(err)
 	}

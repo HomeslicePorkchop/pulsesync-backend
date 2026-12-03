@@ -57,3 +57,6 @@ gen/dart/pubspec.lock
 
 # Frame logs the simulator writes when run from here.
 /logs/
+
+# Kafka TLS certificates created by infra/init-env.sh (#79).
+/infra/kafka-tls/

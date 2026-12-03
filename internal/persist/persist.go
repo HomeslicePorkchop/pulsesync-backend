@@ -72,11 +72,15 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 		return fmt.Errorf("persist: database: %w", err)
 	}
 
+	auth, err := cfg.Kafka.Opts()
+	if err != nil {
+		return fmt.Errorf("persist: %w", err)
+	}
 	// A new group starts from the oldest frame Kafka still has, so nothing
 	// produced before the first start is skipped.
 	// After data loss it re-reads from the oldest frame: storing is
 	// idempotent, so that costs time but never duplicates a row.
-	kafka, err := kafkagroup.NewClient(cfg.KafkaBrokers, cfg.Group, Topic, kgo.NewOffset().AtStart(), kgo.NewOffset().AtStart())
+	kafka, err := kafkagroup.NewClient(cfg.KafkaBrokers, cfg.Group, Topic, kgo.NewOffset().AtStart(), kgo.NewOffset().AtStart(), auth...)
 	if err != nil {
 		return fmt.Errorf("persist: %w", err)
 	}

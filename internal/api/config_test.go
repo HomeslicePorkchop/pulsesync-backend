@@ -8,6 +8,8 @@ import (
 
 func TestLoadConfig(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://u:p@db/x")
+	t.Setenv("KAFKA_SASL_USERNAME", "svc")
+	t.Setenv("KAFKA_SASL_PASSWORD", "SECRETPW")
 	t.Setenv("FIREBASE_PROJECT_ID", "pulsesync-48c25")
 	cfg, err := LoadConfig()
 	if err != nil {
@@ -39,6 +41,8 @@ func TestLoadConfigRejectsBadValues(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("DATABASE_URL", "postgres://u:p@db/x")
+			t.Setenv("KAFKA_SASL_USERNAME", "svc")
+			t.Setenv("KAFKA_SASL_PASSWORD", "SECRETPW")
 			t.Setenv("FIREBASE_PROJECT_ID", "pulsesync-48c25")
 			for k, v := range env {
 				t.Setenv(k, v)

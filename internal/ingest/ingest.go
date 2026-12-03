@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -60,7 +61,11 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 	}
 	log.Info("device registry loaded", slog.Int("devices", devices.len()))
 
-	kafka, err := newProducer(cfg.KafkaBrokers)
+	auth, err := cfg.Kafka.Opts()
+	if err != nil {
+		return fmt.Errorf("ingest: %w", err)
+	}
+	kafka, err := newProducer(cfg.KafkaBrokers, auth...)
 	if err != nil {
 		return err
 	}
@@ -167,9 +172,9 @@ func asyncProduce(try tryProduceFunc, wait time.Duration) produceFunc {
 // can't duplicate or reorder a device's frames. Records are keyed by device
 // ID, so the default partitioner keeps each device's frames in order on one
 // partition. A short linger batches concurrent requests without adding
-// noticeable latency.
-func newProducer(brokers []string) (*kgo.Client, error) {
-	cl, err := kgo.NewClient(
+// noticeable latency. auth are the kafkaauth options.
+func newProducer(brokers []string, auth ...kgo.Opt) (*kgo.Client, error) {
+	cl, err := kgo.NewClient(append(slices.Clip(auth),
 		kgo.SeedBrokers(brokers...),
 		kgo.DefaultProduceTopic(Topic),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
@@ -183,7 +188,7 @@ func newProducer(brokers []string) (*kgo.Client, error) {
 		// arrived just before may get 503 early. The linger is added, as
 		// franz-go recommends, so a record isn't timed out while lingering.
 		kgo.RecordDeliveryTimeout(produceWait+producerLinger),
-	)
+	)...)
 	if err != nil {
 		return nil, fmt.Errorf("ingest: kafka client: %w", err)
 	}

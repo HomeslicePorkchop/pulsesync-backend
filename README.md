@@ -36,6 +36,8 @@ make docker  # build a container image per service
 
 Services read `LOG_LEVEL` (`debug`, `info`, `warn`, `error`; default `info`) and log JSON to stdout. Logs redact secrets, vitals and personal details and hash patient/device IDs, but they're still sensitive: read the rules in [docs/logging.md](docs/logging.md) before logging anything about patients. Set `LOG_HASH_KEY` (32+ characters, the same for every service) so ID hashes match across services.
 
+Services connect to Kafka over TLS, logging in with SASL/SCRAM-SHA-512 as their own Kafka user, and may only use their own topics and consumer group: `KAFKA_SASL_USERNAME` and `KAFKA_SASL_PASSWORD` (both required), and `KAFKA_TLS_CA_FILE` (the CA that signed the brokers' certificates; default: the system's CAs). See [Kafka security](infra/README.md#kafka-security).
+
 ### Ingest
 
 Devices reach ingest through Kong (`http://localhost:8000/v1/telemetry`) with their fleet's API key in the `apikey` header; a missing or wrong key gets `401`, and a fleet over its rate limit gets `429` (see [infra/README.md](infra/README.md#kong)). `POST /v1/telemetry` accepts one `pulsesync.v1.TelemetryFrame`, as `application/x-protobuf` (or `application/protobuf`) or as `application/json` for debugging. The body may be at most 4 KiB in either format. Replies:
