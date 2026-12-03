@@ -13,8 +13,8 @@ import (
 
 func TestParseEdit(t *testing.T) {
 	for body, wantErr := range map[string]string{
-		`{"min_value": 90, "max_value": null}`:              "",
-		`{"min_value": null, "max_value": 99}`:              "",
+		`{"min_value": 90, "max_value": null, "expected_min": 90, "expected_max": null}`:      "",
+		`{"min_value": null, "max_value": 99, "expected_updated_at": "2026-11-20T09:30:00Z"}`: "",
 		`{"min_value": 90}`:                                 "max_value is required",
 		`{"max_value": 99}`:                                 "min_value is required",
 		`{}`:                                                "min_value is required",
@@ -37,7 +37,7 @@ func TestParseEdit(t *testing.T) {
 			t.Errorf("%s: error %v, want one containing %q", body, err, wantErr)
 		}
 	}
-	if _, err := parseEdit(strings.NewReader(`{"min_value": 40, "max_value": 150}`), "HEART_RATE"); err != nil {
+	if _, err := parseEdit(strings.NewReader(`{"min_value": 40, "max_value": 150, "expected_min": 40, "expected_max": 140}`), "HEART_RATE"); err != nil {
 		t.Errorf("heart rate 40 to 150 bpm rejected: %v", err)
 	}
 	if _, err := parseEdit(strings.NewReader(`{"min_value": 30, "max_value": 50}`), "TEMPERATURE"); err == nil ||

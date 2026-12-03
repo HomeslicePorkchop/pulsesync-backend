@@ -100,7 +100,7 @@ func TestIntegrationWardThresholds(t *testing.T) {
 		t.Errorf("a viewer's ward PUT = %d, want 403", code)
 	}
 	var set Threshold
-	if code := call(t, srv, "uid-c", "PUT", edit, `{"min_value": 92, "max_value": null}`, &set); code != 200 || set.Source != "ward" || val(set.MinValue) != 92 || set.WindowSeconds != 0 {
+	if code := call(t, srv, "uid-c", "PUT", edit, `{"min_value": 92, "max_value": null, "expected_min": 90, "expected_max": null}`, &set); code != 200 || set.Source != "ward" || val(set.MinValue) != 92 || set.WindowSeconds != 0 {
 		t.Fatalf("ward PUT = %d %+v, want the ward's rule with the default's window", code, set)
 	}
 	if !notified() {
@@ -122,14 +122,14 @@ func TestIntegrationWardThresholds(t *testing.T) {
 	// A patient's override replaces the ward's, and resetting it brings the
 	// ward's back; the audit records the ward's bounds as what was replaced.
 	own := "/v1/patients/" + patient + "/thresholds/spo2/critical"
-	if code := call(t, srv, "uid-c", "PUT", own, `{"min_value": 88, "max_value": null}`, nil); code != 200 {
+	if code := call(t, srv, "uid-c", "PUT", own, `{"min_value": 88, "max_value": null, "expected_min": 92, "expected_max": null}`, nil); code != 200 {
 		t.Fatalf("patient PUT = %d", code)
 	}
 	if src, lo := spo2("/v1/patients/" + patient + "/thresholds"); src != "override" || lo != 88 {
 		t.Errorf("after the patient's override: SpO2 %s %v, want override 88", src, lo)
 	}
 	var reset Threshold
-	if code := call(t, srv, "uid-c", "DELETE", own, "", &reset); code != 200 || reset.Source != "ward" || val(reset.MinValue) != 92 {
+	if code := call(t, srv, "uid-c", "DELETE", own+"?expected_min=88&expected_max=null", "", &reset); code != 200 || reset.Source != "ward" || val(reset.MinValue) != 92 {
 		t.Errorf("patient DELETE = %d %+v, want the ward's 92 back in force", code, reset)
 	}
 	var patientChanges struct{ Changes []ThresholdChange }
@@ -163,10 +163,10 @@ func TestIntegrationWardThresholds(t *testing.T) {
 		t.Errorf("patient on no ward: SpO2 %s %v, want the default 90", src, lo)
 	}
 	noWard := "/v1/patients/" + other + "/thresholds/spo2/critical"
-	if code := call(t, srv, "uid-c", "PUT", noWard, `{"min_value": 89, "max_value": null}`, &set); code != 200 || set.Source != "override" || val(set.MinValue) != 89 {
+	if code := call(t, srv, "uid-c", "PUT", noWard, `{"min_value": 89, "max_value": null, "expected_min": 90, "expected_max": null}`, &set); code != 200 || set.Source != "override" || val(set.MinValue) != 89 {
 		t.Errorf("override for a patient on no ward = %d %+v, want override 89", code, set)
 	}
-	if code := call(t, srv, "uid-c", "DELETE", noWard, "", &reset); code != 200 || reset.Source != "default" || val(reset.MinValue) != 90 {
+	if code := call(t, srv, "uid-c", "DELETE", noWard+"?expected_min=89&expected_max=null", "", &reset); code != 200 || reset.Source != "default" || val(reset.MinValue) != 90 {
 		t.Errorf("reset for a patient on no ward = %d %+v, want the default 90", code, reset)
 	}
 
@@ -176,10 +176,10 @@ func TestIntegrationWardThresholds(t *testing.T) {
 		len(wardChanges.Changes) != 1 || wardChanges.Changes[0].Action != "set" || val(wardChanges.Changes[0].OldMin) != 90 || val(wardChanges.Changes[0].NewMin) != 92 {
 		t.Errorf("ward changes = %d %+v, want one set from 90 to 92", code, wardChanges.Changes)
 	}
-	if code := call(t, srv, "uid-c", "DELETE", edit, "", &reset); code != 200 || reset.Source != "default" || val(reset.MinValue) != 90 {
+	if code := call(t, srv, "uid-c", "DELETE", edit+"?expected_min=92&expected_max=null", "", &reset); code != 200 || reset.Source != "default" || val(reset.MinValue) != 90 {
 		t.Errorf("ward DELETE = %d %+v, want the default 90", code, reset)
 	}
-	if code := call(t, srv, "uid-c", "DELETE", edit, "", nil); code != 404 {
+	if code := call(t, srv, "uid-c", "DELETE", edit+"?expected_min=90&expected_max=null", "", nil); code != 404 {
 		t.Errorf("a second ward DELETE = %d, want 404", code)
 	}
 	if src, lo := spo2("/v1/patients/" + patient + "/thresholds"); src != "default" || lo != 90 {
@@ -188,7 +188,7 @@ func TestIntegrationWardThresholds(t *testing.T) {
 
 	// Wards with no patients can't get rules; unknown wards are 404.
 	empty := "/v1/wards/it-api-no-such-ward"
-	if code := call(t, srv, "uid-c", "PUT", empty+"/thresholds/spo2/critical", `{"min_value": 92, "max_value": null}`, nil); code != 404 {
+	if code := call(t, srv, "uid-c", "PUT", empty+"/thresholds/spo2/critical", `{"min_value": 92, "max_value": null, "expected_min": 90, "expected_max": null}`, nil); code != 404 {
 		t.Errorf("PUT on a ward with no patients = %d, want 404", code)
 	}
 	for _, path := range []string{empty + "/thresholds", empty + "/thresholds/changes"} {
@@ -266,7 +266,7 @@ func TestIntegrationWorkersApplyWardDefaults(t *testing.T) {
 		t.Fatalf("%s: no critical alert under the ward's bound within 8 s: the workers didn't reload", why)
 	}
 
-	if code := call(t, srv, "uid-c", "PUT", "/v1/wards/"+url.PathEscape(ward)+"/thresholds/spo2/critical", `{"min_value": 95, "max_value": null}`, nil); code != 200 {
+	if code := call(t, srv, "uid-c", "PUT", "/v1/wards/"+url.PathEscape(ward)+"/thresholds/spo2/critical", `{"min_value": 95, "max_value": null, "expected_min": 90, "expected_max": null}`, nil); code != 200 {
 		t.Fatalf("ward PUT = %d", code)
 	}
 	// Well inside the workers' 30 s interval reload.

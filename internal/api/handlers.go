@@ -152,6 +152,22 @@ func (h *handlers) fail(w http.ResponseWriter, r *http.Request, err error, what 
 	}
 }
 
+// countEdit counts a threshold edit's outcome (see api_threshold_edits_total),
+// given the error it failed with, if any. Other failures aren't counted.
+func (h *handlers) countEdit(action string, err error) {
+	var stale *staleError
+	outcome := "conditional"
+	switch {
+	case errors.Is(err, errUnconditional):
+		outcome = "unconditional"
+	case errors.As(err, &stale):
+		outcome = "stale"
+	case err != nil:
+		return
+	}
+	h.m.thresholdEdits.WithLabelValues(action, outcome).Inc()
+}
+
 func queryCtx(r *http.Request) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(r.Context(), queryTimeout)
 }
@@ -371,17 +387,18 @@ func (h *handlers) setThreshold(w http.ResponseWriter, r *http.Request) {
 	}
 	e, err := parseEdit(r.Body, metric)
 	if err != nil {
+		h.countEdit("set", err)
 		writeError(w, http.StatusBadRequest, "invalid_threshold", err.Error())
 		return
 	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
 	t, err := h.store.setOverride(ctx, r.PathValue("id"), metric, severity, e.MinValue, e.MaxValue, e.expect, principalFrom(r.Context()))
+	h.countEdit("set", err)
 	if err != nil {
 		h.fail(w, r, err, "patient")
 		return
 	}
-	h.m.thresholdEdits.WithLabelValues("set").Inc()
 	writeJSON(w, http.StatusOK, t)
 }
 
@@ -392,17 +409,18 @@ func (h *handlers) resetThreshold(w http.ResponseWriter, r *http.Request) {
 	}
 	expect, err := parseExpectation(r.URL.Query())
 	if err != nil {
+		h.countEdit("reset", err)
 		writeError(w, http.StatusBadRequest, "invalid_threshold", err.Error())
 		return
 	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
 	t, err := h.store.resetOverride(ctx, r.PathValue("id"), metric, severity, expect, principalFrom(r.Context()))
+	h.countEdit("reset", err)
 	if err != nil {
 		h.fail(w, r, err, "patient or override")
 		return
 	}
-	h.m.thresholdEdits.WithLabelValues("reset").Inc()
 	writeJSON(w, http.StatusOK, t)
 }
 
@@ -473,17 +491,18 @@ func (h *handlers) setWardThreshold(w http.ResponseWriter, r *http.Request) {
 	}
 	e, err := parseEdit(r.Body, metric)
 	if err != nil {
+		h.countEdit("ward_set", err)
 		writeError(w, http.StatusBadRequest, "invalid_threshold", err.Error())
 		return
 	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
 	t, err := h.store.setWardDefault(ctx, ward, metric, severity, e.MinValue, e.MaxValue, e.expect, principalFrom(r.Context()))
+	h.countEdit("ward_set", err)
 	if err != nil {
 		h.fail(w, r, err, "ward with patients")
 		return
 	}
-	h.m.thresholdEdits.WithLabelValues("ward_set").Inc()
 	writeJSON(w, http.StatusOK, t)
 }
 
@@ -498,17 +517,18 @@ func (h *handlers) resetWardThreshold(w http.ResponseWriter, r *http.Request) {
 	}
 	expect, err := parseExpectation(r.URL.Query())
 	if err != nil {
+		h.countEdit("ward_reset", err)
 		writeError(w, http.StatusBadRequest, "invalid_threshold", err.Error())
 		return
 	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
 	t, err := h.store.resetWardDefault(ctx, ward, metric, severity, expect, principalFrom(r.Context()))
+	h.countEdit("ward_reset", err)
 	if err != nil {
 		h.fail(w, r, err, "ward or its rule")
 		return
 	}
-	h.m.thresholdEdits.WithLabelValues("ward_reset").Inc()
 	writeJSON(w, http.StatusOK, t)
 }
 

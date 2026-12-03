@@ -415,7 +415,7 @@ func TestIntegrationThresholdEdits(t *testing.T) {
 		t.Errorf("a PUT for an unknown metric = %d, want 404", code)
 	}
 	var set Threshold
-	if code := call(t, srv, "uid-c", "PUT", path, `{"min_value": 92, "max_value": null}`, &set); code != 200 ||
+	if code := call(t, srv, "uid-c", "PUT", path, `{"min_value": 92, "max_value": null, "expected_min": 90, "expected_max": null}`, &set); code != 200 ||
 		set.Source != "override" || *set.MinValue != 92 || set.MaxValue != nil || set.WindowSeconds != 0 {
 		t.Fatalf("PUT = %d %+v, want the override in force", code, set)
 	}
@@ -428,13 +428,13 @@ func TestIntegrationThresholdEdits(t *testing.T) {
 	}
 
 	var reset Threshold
-	if code := call(t, srv, "uid-c", "DELETE", path, "", &reset); code != 200 || reset.Source != "default" || *reset.MinValue != 90 {
+	if code := call(t, srv, "uid-c", "DELETE", path+"?expected_min=92&expected_max=null", "", &reset); code != 200 || reset.Source != "default" || *reset.MinValue != 90 {
 		t.Errorf("DELETE = %d %+v, want the default back", code, reset)
 	}
 	if !notified() {
 		t.Error("no thresholds_changed notification after the DELETE")
 	}
-	if code := call(t, srv, "uid-c", "DELETE", path, "", nil); code != 404 {
+	if code := call(t, srv, "uid-c", "DELETE", path+"?expected_min=90&expected_max=null", "", nil); code != 404 {
 		t.Errorf("a second DELETE = %d, want 404", code)
 	}
 	var changes struct{ Changes []ThresholdChange }
@@ -475,7 +475,7 @@ func TestIntegrationWorkersApplyEditsAtOnce(t *testing.T) {
 	t.Cleanup(alerts.Close)
 
 	path := "/v1/patients/" + patient + "/thresholds/spo2/critical"
-	if code := call(t, srv, "uid-c", "PUT", path, `{"min_value": 95, "max_value": null}`, nil); code != 200 {
+	if code := call(t, srv, "uid-c", "PUT", path, `{"min_value": 95, "max_value": null, "expected_min": 90, "expected_max": null}`, nil); code != 200 {
 		t.Fatalf("PUT = %d", code)
 	}
 	edited := time.Now()

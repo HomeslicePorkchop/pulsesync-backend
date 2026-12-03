@@ -330,12 +330,11 @@ paths:
         (404 otherwise). Both bounds are required (null for none), and must
         be plausible for the metric, as for a patient override. The change is
         audited, and the stream workers apply it within about a second.
-        The edit can be made conditional on the rule in force being the one
-        the client loaded (`expected_min` and `expected_max` together, and/or
-        `expected_updated_at`, from the rule as `GET` returned it). If it has
-        changed since, the reply is 409 `stale_threshold` and nothing changes.
-        Without them the edit is unconditional; they'll become required once
-        the dashboard sends them.
+        The edit is conditional on the rule in force being the one the client
+        loaded: it must send `expected_min` and `expected_max` together,
+        and/or `expected_updated_at`, from the rule as `GET` returned it
+        (400 `invalid_threshold` without them). If the rule has changed
+        since, the reply is 409 `stale_threshold` and nothing changes.
       operationId: setWardThreshold
       requestBody:
         required: true
@@ -385,9 +384,10 @@ paths:
       description: |
         The global default applies to the ward's patients again. The change
         is audited.
-        The same expected values as a `PUT`'s make it conditional on the rule
-        being reset still being the one the client loaded, as query
-        parameters (`null` for no bound): otherwise 409 `stale_threshold`.
+        It needs the same expected values as a `PUT`, as query parameters
+        (`null` for no bound; 400 `invalid_threshold` without them): the
+        rule being reset must still be the one the client loaded, otherwise
+        409 `stale_threshold`.
       operationId: resetWardThreshold
       parameters:
         - $ref: "#/components/parameters/ExpectedMin"
@@ -581,12 +581,11 @@ paths:
         Bounds are exclusive and must be plausible for the metric (heart rate
         0–300 bpm, SpO2 0–100 %, temperature 25–45 °C). The change is
         audited, and the stream workers apply it within about a second.
-        The edit can be made conditional on the rule in force being the one
-        the client loaded (`expected_min` and `expected_max` together, and/or
-        `expected_updated_at`, from the rule as `GET` returned it). If it has
-        changed since, the reply is 409 `stale_threshold` and nothing changes.
-        Without them the edit is unconditional; they'll become required once
-        the dashboard sends them.
+        The edit is conditional on the rule in force being the one the client
+        loaded: it must send `expected_min` and `expected_max` together,
+        and/or `expected_updated_at`, from the rule as `GET` returned it
+        (400 `invalid_threshold` without them). If the rule has changed
+        since, the reply is 409 `stale_threshold` and nothing changes.
       operationId: setPatientThreshold
       requestBody:
         required: true
@@ -636,9 +635,10 @@ paths:
       description: |
         Their ward's default for the rule applies again if it has one,
         otherwise the global default. The change is audited.
-        The same expected values as a `PUT`'s make it conditional on the rule
-        being reset still being the one the client loaded, as query
-        parameters (`null` for no bound): otherwise 409 `stale_threshold`.
+        It needs the same expected values as a `PUT`, as query parameters
+        (`null` for no bound; 400 `invalid_threshold` without them): the
+        rule being reset must still be the one the client loaded, otherwise
+        409 `stale_threshold`.
       operationId: resetPatientThreshold
       parameters:
         - $ref: "#/components/parameters/ExpectedMin"
