@@ -26,6 +26,7 @@ import (
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
 
 // The integration tests run against the stack from `make up`: they produce
@@ -41,6 +42,8 @@ type stack struct {
 	// promURL is Prometheus, which scrapes the workers (their metrics port
 	// isn't published); empty skips the checks that need it.
 	promURL string
+	// env is infra/.env.
+	env map[string]string
 }
 
 func integrationStack(t *testing.T) stack {
@@ -67,7 +70,7 @@ func integrationStack(t *testing.T) stack {
 		t.Fatal(err)
 	}
 	t.Cleanup(kafka.Close)
-	return stack{brokers: strings.Split(brokers, ","), auth: auth, kafka: kafka, rdb: rdb, promURL: os.Getenv("WORKERS_TEST_PROMETHEUS_URL")}
+	return stack{brokers: strings.Split(brokers, ","), auth: auth, kafka: kafka, rdb: rdb, promURL: os.Getenv("WORKERS_TEST_PROMETHEUS_URL"), env: env}
 }
 
 // readEnvFile parses KEY=value lines, ignoring comments and blank lines.
@@ -97,7 +100,8 @@ func (s stack) produce(t *testing.T, values ...[]byte) {
 }
 
 // testPatient returns a patient ID no other test or simulator uses, and
-// deletes its windows afterwards.
+// deletes its windows afterwards, and the running workers' heartbeat state
+// for its device, testDevice(patient) (#106).
 func (s stack) testPatient(t *testing.T) string {
 	t.Helper()
 	patient := fmt.Sprintf("it-workers-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
@@ -108,14 +112,20 @@ func (s stack) testPatient(t *testing.T) string {
 			_ = s.rdb.Del(ctx, keys...).Err()
 		}
 	})
+	// Registered last, so it runs first: the deletes above wait until the
+	// workers have caught up, and can't be undone by the test's last frames.
+	workerstest.ForgetDevices(t, s.env, testDevice(patient))
 	return patient
 }
+
+// testDevice is the device liveFrame sends patient's frames as.
+func testDevice(patient string) string { return patient + "-dev" }
 
 // liveFrame returns a frame for patient sent and ingested just now.
 func liveFrame(patient string, seq uint32, hr float64) *pulsesyncv1.TelemetryFrame {
 	now := time.Now()
 	return &pulsesyncv1.TelemetryFrame{
-		DeviceId: "it-dev", PatientId: patient, Seq: seq, HeartRateBpm: proto.Float64(hr),
+		DeviceId: testDevice(patient), PatientId: patient, Seq: seq, HeartRateBpm: proto.Float64(hr),
 		SentAt: timestamppb.New(now), IngestedAt: timestamppb.New(now),
 	}
 }
@@ -920,6 +930,35 @@ func TestIntegrationHeartbeatScripts(t *testing.T) {
 	}
 }
 
+// TestIntegrationForgetDevices checks workerstest.ForgetDevices, which the
+// integration tests use so the devices they send as don't stay with the
+// running workers, flagged disconnected and alerting for a day (#106): even
+// a frame produced just as a test ends leaves no state behind.
+func TestIntegrationForgetDevices(t *testing.T) {
+	s := integrationStack(t)
+	patient := s.testPatient(t)
+	dev := fmt.Sprintf("it-forget-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
+	t.Run("send", func(t *testing.T) {
+		workerstest.ForgetDevices(t, s.env, dev)
+		f := liveFrame(patient, 1, 72)
+		f.DeviceId = dev
+		b, err := proto.Marshal(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.produce(t, b)
+	})
+	// The workers record a frame within milliseconds, so state that
+	// outlived the subtest's cleanup would be there by now.
+	time.Sleep(2 * time.Second)
+	if n, err := s.rdb.Exists(t.Context(), deviceKey(dev)).Result(); err != nil || n != 0 {
+		t.Errorf("device state for %s after the test: %d keys, %v; want none", dev, n, err)
+	}
+	if _, err := s.rdb.ZScore(t.Context(), devicesKey, dev).Result(); !errors.Is(err, redis.Nil) {
+		t.Errorf("%s is still due for a sweep (%v); want it gone", dev, err)
+	}
+}
+
 // TestIntegrationSilentDevicesAreFlagged is #13's acceptance test, against
 // the workers container with its default 5 s timeout: devices that stop
 // sending are flagged DISCONNECTED on the device-status topic, and get a
@@ -933,13 +972,7 @@ func TestIntegrationSilentDevicesAreFlagged(t *testing.T) {
 		devices = append(devices, fmt.Sprintf("it-hb-%08x", rand.Uint32())) //nolint:gosec // not security-sensitive
 		patients = append(patients, s.testPatient(t))
 	}
-	t.Cleanup(func() {
-		ctx := context.Background()
-		for _, id := range devices {
-			s.rdb.ZRem(ctx, devicesKey, id)
-			s.rdb.Del(ctx, deviceKey(id))
-		}
-	})
+	workerstest.ForgetDevices(t, s.env, devices...)
 	topics := []string{DeviceStatusTopic, AlertsTopic, ClearsTopic}
 	ends, err := kadm.NewClient(s.kafka).ListEndOffsets(t.Context(), topics...)
 	if err != nil {

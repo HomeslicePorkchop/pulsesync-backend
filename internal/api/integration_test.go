@@ -29,6 +29,7 @@ import (
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
 
 // The integration tests run the API's handlers in-process against the stack
@@ -52,6 +53,8 @@ type stack struct {
 	// redisAddr and redisPassword reach the workers' Redis; an empty address
 	// skips the tests that need it.
 	redisAddr, redisPassword string
+	// env is infra/.env.
+	env map[string]string
 }
 
 func integrationStack(t *testing.T) stack {
@@ -95,6 +98,7 @@ func integrationStack(t *testing.T) stack {
 		dashboardOrigins: strings.Split(setting("DASHBOARD_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"), ","),
 		liveOrigins:      strings.Split(setting("API_LIVE_ORIGINS", "localhost:5173,127.0.0.1:5173"), ","),
 		redisAddr:        os.Getenv("WORKERS_TEST_REDIS_ADDR"), redisPassword: setting("REDIS_PASSWORD", ""),
+		env: env,
 	}
 }
 
@@ -455,6 +459,8 @@ func TestIntegrationWorkersApplyEditsAtOnce(t *testing.T) {
 	// A scrape taken after now includes every notification so far.
 	notifiedBefore := notifiedTotal(t, promURL, time.Now())
 	patient, _, device := s.testPatient(t)
+	// The running workers get the frames too (#106).
+	workerstest.ForgetDevices(t, s.env, device)
 	srv := s.apiServer(t)
 	ends, err := kadm.NewClient(s.kafka).ListEndOffsets(t.Context(), alertsTopic)
 	if err != nil {
@@ -695,6 +701,8 @@ func TestIntegrationHistoryUpToNowByReceipt(t *testing.T) {
 func TestIntegrationLiveFeed(t *testing.T) {
 	s := integrationStack(t)
 	patient, ward, device := s.testPatient(t)
+	// The running workers get the frames too (#106).
+	workerstest.ForgetDevices(t, s.env, device)
 	srv := s.apiServer(t)
 	ws, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/live", nil)
 	if resp != nil && resp.Body != nil {
@@ -745,10 +753,13 @@ func TestIntegrationLiveFeed(t *testing.T) {
 			return nil
 		}
 	}
-	other, _, _ := s.testPatient(t)
+	other, _, otherDevice := s.testPatient(t)
+	workerstest.ForgetDevices(t, s.env, otherDevice)
 	var got *pulsesyncv1.LiveEvent
 	for seq := uint32(1); got == nil && seq <= 50; seq++ {
-		produce(telemetryTopic, liveFrame(other, seq)) // not subscribed
+		o := liveFrame(other, seq) // not subscribed
+		o.DeviceId = otherDevice
+		produce(telemetryTopic, o)
 		f := liveFrame(patient, seq)
 		f.DeviceId = device
 		produce(telemetryTopic, f)
@@ -804,6 +815,9 @@ func TestIntegrationAlertConditionsOnTheLiveFeed(t *testing.T) {
 		_ = rdb.Del(context.Background(), conditionKey).Err()
 		_ = rdb.ZRem(context.Background(), "alert-conditions", conditionKey).Err()
 	})
+	// The running workers get the frames too (#106). Registered after the
+	// condition's cleanup, so that runs once they've caught up.
+	workerstest.ForgetDevices(t, s.env, device)
 
 	// Open the condition, and wait for its alert.
 	ends, err := kadm.NewClient(s.kafka).ListEndOffsets(t.Context(), alertsTopic)

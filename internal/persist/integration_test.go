@@ -19,8 +19,10 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
 
 // The integration tests run against the stack from `make up`: they produce
@@ -35,6 +37,8 @@ type stack struct {
 	kafka   *kgo.Client
 	db      *pgxpool.Pool
 	promURL string
+	// env is infra/.env.
+	env map[string]string
 }
 
 func integrationStack(t *testing.T) stack {
@@ -74,7 +78,7 @@ func integrationStack(t *testing.T) stack {
 		t.Fatal(err)
 	}
 	t.Cleanup(kafka.Close)
-	s := stack{brokers: strings.Split(brokers, ","), auth: auth, kafka: kafka, db: db, promURL: promURL}
+	s := stack{brokers: strings.Split(brokers, ","), auth: auth, kafka: kafka, db: db, promURL: promURL, env: env}
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		// Every instance Prometheus knows of answered its last scrape.
@@ -196,23 +200,27 @@ func (s stack) metric(t *testing.T, sample string) float64 {
 	}
 }
 
-// testDevice returns a device ID no other test or simulator uses, and deletes
-// its rows afterwards.
-func (s stack) testDevice(t *testing.T) string {
+// testFrame returns a frame stamped now, from a device and patient no other
+// test or simulator uses, and deletes its rows afterwards. The running
+// workers get the frame too, so their heartbeat state for the device is
+// removed as well (#106).
+func (s stack) testFrame(t *testing.T) *pulsesyncv1.TelemetryFrame {
 	t.Helper()
-	device := fmt.Sprintf("it-persist-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
+	n := rand.Uint32() //nolint:gosec // not security-sensitive
+	f := frame()
+	f.DeviceId, f.PatientId = fmt.Sprintf("it-persist-%08x", n), fmt.Sprintf("it-persist-pat-%08x", n)
+	f.SentAt, f.IngestedAt = timestamppb.Now(), timestamppb.Now()
 	t.Cleanup(func() {
-		_, _ = s.db.Exec(context.Background(), "DELETE FROM telemetry WHERE device_id = $1", device)
+		_, _ = s.db.Exec(context.Background(), "DELETE FROM telemetry WHERE device_id = $1", f.GetDeviceId())
 	})
-	return device
+	workerstest.ForgetDevices(t, s.env, f.GetDeviceId())
+	return f
 }
 
 func TestIntegrationRedeliveredFramesAreStoredOnce(t *testing.T) {
 	s := integrationStack(t)
-	device := s.testDevice(t)
-	f := frame()
-	f.DeviceId = device
-	f.SentAt, f.IngestedAt = timestamppb.Now(), timestamppb.Now()
+	f := s.testFrame(t)
+	device := f.GetDeviceId()
 	before := s.metric(t, "persist_rows_duplicate_total")
 
 	// The same frame twice, as after a restart or rebalance.
@@ -235,12 +243,10 @@ func TestIntegrationRedeliveredFramesAreStoredOnce(t *testing.T) {
 
 func TestIntegrationInvalidRecordsDontBlockTheTopic(t *testing.T) {
 	s := integrationStack(t)
-	device := s.testDevice(t)
+	f := s.testFrame(t)
+	device := f.GetDeviceId()
 	const sample = `persist_records_invalid_total{reason="malformed"}`
 	before := s.metric(t, sample)
-	f := frame()
-	f.DeviceId = device
-	f.SentAt, f.IngestedAt = timestamppb.Now(), timestamppb.Now()
 
 	s.produce(t, []byte("not a frame"), marshal(t, f))
 	if n := s.rows(t, device, 1); n != 1 {

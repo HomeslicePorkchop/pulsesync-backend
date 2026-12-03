@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
 
 // cleanWard deletes ward's rules and recorded changes after the test.
@@ -211,6 +212,9 @@ func TestIntegrationWorkersApplyWardDefaults(t *testing.T) {
 	patient, ward, device := s.testPatient(t)
 	mover, _, moverDevice := s.testPatient(t)
 	s.cleanWard(t, ward)
+	// The running workers get the frames too (#106). Registered after the
+	// ward's cleanup, so that runs once they've caught up.
+	workerstest.ForgetDevices(t, s.env, device, moverDevice)
 	srv := s.apiServer(t)
 	ends, err := kadm.NewClient(s.kafka).ListEndOffsets(t.Context(), alertsTopic)
 	if err != nil {
