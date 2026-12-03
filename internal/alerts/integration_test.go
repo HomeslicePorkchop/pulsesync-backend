@@ -457,7 +457,7 @@ func TestIntegrationRedeliveredAlertHops(t *testing.T) {
 	s.runConsumer(t, fmt.Sprintf("it-alerts-group-%08x", n), dedupe, srv.URL, batchBudget)
 
 	// deliver produces the alert, with its dedupe mark cleared, and returns
-	// the dispatched_at of its push number want.
+	// the dispatched_at of its push number want once the dispatch is done.
 	deliver := func(want int) time.Time {
 		t.Helper()
 		if err := s.rdb.Del(t.Context(), dedupe.key(id)).Err(); err != nil {
@@ -470,6 +470,14 @@ func TestIntegrationRedeliveredAlertHops(t *testing.T) {
 		for fcm.count(tok) < want {
 			if time.Now().After(deadline) {
 				t.Fatalf("timed out waiting for push %d", want)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		// The dedupe mark is set after the push. Clearing it for the next
+		// delivery before then would leave the next one a duplicate.
+		for s.rdb.Exists(t.Context(), dedupe.key(id)).Val() == 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for dispatch %d to be marked", want)
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
