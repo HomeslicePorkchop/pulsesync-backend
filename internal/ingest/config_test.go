@@ -11,6 +11,8 @@ func TestLoadConfig(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://u:SECRETPW@db/x")
 	t.Setenv("KAFKA_SASL_USERNAME", "svc")
 	t.Setenv("KAFKA_SASL_PASSWORD", "SECRETPW")
+	// Exactly the minimum length, with a marker to look for in the output.
+	t.Setenv("INGEST_GATEWAY_KEY", "GATEWAYKEY"+strings.Repeat("k", minGatewayKeyLen-len("GATEWAYKEY")))
 	for _, k := range []string{"INGEST_ADDR", "INGEST_METRICS_ADDR", "KAFKA_BROKERS", "INGEST_MAX_SKEW", "INGEST_REGISTRY_REFRESH"} {
 		t.Setenv(k, "")
 	}
@@ -22,8 +24,8 @@ func TestLoadConfig(t *testing.T) {
 		cfg.MaxSkew != 5*time.Minute || cfg.RegistryRefresh != 30*time.Second {
 		t.Errorf("unexpected defaults: %+v", cfg)
 	}
-	if s := fmt.Sprintf("%v %+v", cfg, cfg); strings.Contains(s, "SECRETPW") {
-		t.Errorf("formatting the config prints the database password: %s", s)
+	if s := fmt.Sprintf("%v %+v", cfg, cfg); strings.Contains(s, "SECRETPW") || strings.Contains(s, "GATEWAYKEY") {
+		t.Errorf("formatting the config prints the database password or the gateway key: %s", s)
 	}
 
 	t.Setenv("KAFKA_BROKERS", "a:1,b:2")
@@ -35,14 +37,20 @@ func TestLoadConfig(t *testing.T) {
 
 func TestLoadConfigErrors(t *testing.T) {
 	for name, env := range map[string]map[string]string{
-		"no database":      {"DATABASE_URL": ""},
-		"bad skew":         {"INGEST_MAX_SKEW": "5"},
-		"negative refresh": {"INGEST_REGISTRY_REFRESH": "-1s"},
+		"no database":                  {"DATABASE_URL": ""},
+		"no gateway key":               {"INGEST_GATEWAY_KEY": ""},
+		"short gateway key":            {"INGEST_GATEWAY_KEY": strings.Repeat("k", minGatewayKeyLen-1)},
+		"gateway key with a CR":        {"INGEST_GATEWAY_KEY": strings.Repeat("k", minGatewayKeyLen) + "\r"},
+		"gateway key with a space":     {"INGEST_GATEWAY_KEY": strings.Repeat("k", minGatewayKeyLen) + " "},
+		"gateway key with punctuation": {"INGEST_GATEWAY_KEY": strings.Repeat("k", minGatewayKeyLen) + "-"},
+		"bad skew":                     {"INGEST_MAX_SKEW": "5"},
+		"negative refresh":             {"INGEST_REGISTRY_REFRESH": "-1s"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("DATABASE_URL", "postgres://db/x")
 			t.Setenv("KAFKA_SASL_USERNAME", "svc")
 			t.Setenv("KAFKA_SASL_PASSWORD", "SECRETPW")
+			t.Setenv("INGEST_GATEWAY_KEY", strings.Repeat("k", minGatewayKeyLen))
 			t.Setenv("INGEST_MAX_SKEW", "")
 			t.Setenv("INGEST_REGISTRY_REFRESH", "")
 			for k, v := range env {

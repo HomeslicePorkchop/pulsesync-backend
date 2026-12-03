@@ -32,6 +32,15 @@ func (d staticDevices) patientFor(id string) (string, bool) {
 
 type record struct{ key, value []byte }
 
+// testGatewayKey is the key the test handler expects from Kong.
+var testGatewayKey = []byte(strings.Repeat("k", minGatewayKeyLen))
+
+// fromGateway sets the header Kong adds to requests it forwards.
+func fromGateway(req *http.Request) *http.Request {
+	req.Header.Set(gatewayHeader, string(testGatewayKey))
+	return req
+}
+
 // newTestHandler returns a handler whose produced records are appended to
 // *got. produceErr, if set, fails every produce.
 func newTestHandler(got *[]record, produceErr error) *handler {
@@ -43,18 +52,19 @@ func newTestHandler(got *[]record, produceErr error) *handler {
 			*got = append(*got, record{key, value})
 			return nil
 		},
-		devices:  staticDevices{"sim-dev-00001": "sim-pat-00001"},
-		maxSkew:  5 * time.Minute,
-		now:      func() time.Time { return testNow },
-		m:        newMetrics(),
-		log:      slog.New(slog.DiscardHandler),
-		failures: &failureLog{log: slog.New(slog.DiscardHandler), every: time.Minute},
+		gatewayKey: testGatewayKey,
+		devices:    staticDevices{"sim-dev-00001": "sim-pat-00001"},
+		maxSkew:    5 * time.Minute,
+		now:        func() time.Time { return testNow },
+		m:          newMetrics(),
+		log:        slog.New(slog.DiscardHandler),
+		failures:   &failureLog{log: slog.New(slog.DiscardHandler), every: time.Minute},
 	}
 }
 
 func post(t *testing.T, h http.Handler, contentType string, body []byte) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/telemetry", bytes.NewReader(body))
+	req := fromGateway(httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/telemetry", bytes.NewReader(body)))
 	req.Header.Set("Content-Type", contentType)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -198,14 +208,14 @@ func TestRejections(t *testing.T) {
 			if method == "" {
 				method = http.MethodPost
 			}
-			req := httptest.NewRequestWithContext(t.Context(), method, "/v1/telemetry", bytes.NewReader(tt.body))
+			req := fromGateway(httptest.NewRequestWithContext(t.Context(), method, "/v1/telemetry", bytes.NewReader(tt.body)))
 			if tt.contentType != "" {
 				req.Header.Set("Content-Type", tt.contentType)
 			}
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 
-			// Both 403 reasons reply "forbidden"; the metric keeps the reason.
+			// Every 403 reason replies "forbidden"; the metric keeps the reason.
 			reply := tt.reason
 			if tt.code == http.StatusForbidden {
 				reply = "forbidden"
@@ -218,6 +228,44 @@ func TestRejections(t *testing.T) {
 			}
 			if v := testutil.ToFloat64(h.m.rejected.WithLabelValues(tt.reason)); v != 1 {
 				t.Errorf("rejected{reason=%q} = %v, want 1", tt.reason, v)
+			}
+		})
+	}
+}
+
+// Only requests Kong forwarded, carrying its key, are served (#80). The check
+// comes first, so a caller that bypassed Kong learns nothing about the frame
+// or the method.
+func TestRequestsNotFromGatewayAreRefused(t *testing.T) {
+	for name, tt := range map[string]struct {
+		method string
+		key    *string
+	}{
+		"no key":          {http.MethodPost, nil},
+		"empty key":       {http.MethodPost, new("")},
+		"wrong key":       {http.MethodPost, new(strings.Repeat("x", minGatewayKeyLen))},
+		"key prefix":      {http.MethodPost, new(string(testGatewayKey[:minGatewayKeyLen-1]))},
+		"key and more":    {http.MethodPost, new(string(testGatewayKey) + "k")},
+		"GET without key": {http.MethodGet, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var got []record
+			h := newTestHandler(&got, nil)
+			req := httptest.NewRequestWithContext(t.Context(), tt.method, "/v1/telemetry", bytes.NewReader(marshal(t, validFrame())))
+			req.Header.Set("Content-Type", "application/x-protobuf")
+			if tt.key != nil {
+				req.Header.Set(gatewayHeader, *tt.key)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden || strings.TrimSpace(rec.Body.String()) != "forbidden" {
+				t.Errorf("got %d %q, want 403 \"forbidden\"", rec.Code, rec.Body)
+			}
+			if len(got) != 0 {
+				t.Error("a frame that didn't come through Kong was produced")
+			}
+			if v := testutil.ToFloat64(h.m.rejected.WithLabelValues(reasonNotFromGateway)); v != 1 {
+				t.Errorf("rejected{reason=%q} = %v, want 1", reasonNotFromGateway, v)
 			}
 		})
 	}
@@ -253,7 +301,7 @@ func TestClientLeavingIsNotAKafkaFailure(t *testing.T) {
 		return ctx.Err()
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/telemetry", bytes.NewReader(marshal(t, validFrame())))
+	req := fromGateway(httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/telemetry", bytes.NewReader(marshal(t, validFrame()))))
 	req.Header.Set("Content-Type", "application/x-protobuf")
 	cancel()
 	rec := httptest.NewRecorder()

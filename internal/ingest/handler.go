@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"io"
 	"log/slog"
@@ -23,6 +24,10 @@ import (
 // 100 bytes as Protobuf and 300 as JSON.
 const maxBodyBytes = 4 << 10
 
+// gatewayHeader carries the key Kong adds to every request it forwards to
+// ingest. Kong removes any copy the client sent first.
+const gatewayHeader = "X-PulseSync-Gateway-Key"
+
 // statusClientClosed counts requests whose client went away while waiting
 // for Kafka (nginx's convention). Nobody receives the response.
 const statusClientClosed = 499
@@ -36,7 +41,10 @@ type produceFunc func(ctx context.Context, key, value []byte) error
 // to Kafka. It replies 202 only after Kafka has acknowledged the frame.
 type handler struct {
 	produce produceFunc
-	devices interface {
+	// gatewayKey must be in gatewayHeader, so only requests forwarded by Kong,
+	// which checked the fleet's API key, are served (#80).
+	gatewayKey []byte
+	devices    interface {
 		patientFor(deviceID string) (string, bool)
 	}
 	maxSkew  time.Duration
@@ -72,6 +80,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // device ID. The decoder's own error is never logged or returned, because
 // protojson errors echo the offending input.
 func (h *handler) handle(w http.ResponseWriter, r *http.Request) (int, string) {
+	// First, so a caller that bypassed Kong learns nothing else.
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get(gatewayHeader)), h.gatewayKey) != 1 {
+		return h.reject(http.StatusForbidden, reasonNotFromGateway, nil)
+	}
 	if r.Method != http.MethodPost {
 		return h.reject(http.StatusMethodNotAllowed, reasonMethod, nil)
 	}
@@ -136,8 +148,8 @@ func (h *handler) handle(w http.ResponseWriter, r *http.Request) (int, string) {
 	return http.StatusAccepted, ""
 }
 
-// reject counts and logs a rejection and returns the reply. Both 403 reasons
-// reply "forbidden", so the reply doesn't reveal which device IDs are
+// reject counts and logs a rejection and returns the reply. Every 403 reason
+// replies "forbidden", so the reply doesn't reveal which device IDs are
 // registered; the metric and the debug log keep the detail.
 func (h *handler) reject(code int, reason string, frame *pulsesyncv1.TelemetryFrame) (int, string) {
 	h.m.rejected.WithLabelValues(reason).Inc()

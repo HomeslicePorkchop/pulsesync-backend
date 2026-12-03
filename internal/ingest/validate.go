@@ -11,6 +11,7 @@ import (
 // label, so they are a fixed set and never include the frame's contents. The
 // frame's own rules live in internal/telemetry, shared with the consumers.
 const (
+	reasonNotFromGateway  = "not_from_gateway"
 	reasonMethod          = "method_not_allowed"
 	reasonMediaType       = "unsupported_media_type"
 	reasonTooLarge        = "too_large"

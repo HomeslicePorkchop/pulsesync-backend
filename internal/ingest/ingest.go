@@ -78,13 +78,14 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 	}
 
 	h := &handler{
-		produce:  asyncProduce(kafka.TryProduce, produceWait),
-		devices:  devices,
-		maxSkew:  cfg.MaxSkew,
-		now:      time.Now,
-		m:        m,
-		log:      log,
-		failures: &failureLog{log: log, every: 10 * time.Second},
+		produce:    asyncProduce(kafka.TryProduce, produceWait),
+		gatewayKey: cfg.GatewayKey,
+		devices:    devices,
+		maxSkew:    cfg.MaxSkew,
+		now:        time.Now,
+		m:          m,
+		log:        log,
+		failures:   &failureLog{log: log, every: 10 * time.Second},
 	}
 	api := http.NewServeMux()
 	api.Handle("/v1/telemetry", h)

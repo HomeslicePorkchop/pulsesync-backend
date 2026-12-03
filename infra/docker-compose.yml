@@ -218,6 +218,9 @@ services:
       KAFKA_SASL_PASSWORD: ${KAFKA_INGEST_PASSWORD:?}
       KAFKA_TLS_CA_FILE: /etc/kafka/tls/ca.pem
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
+      # Kong adds it to every request it forwards; any other caller on the
+      # compose network gets 403 (#80).
+      INGEST_GATEWAY_KEY: ${INGEST_GATEWAY_KEY:?}
     volumes:
       - *kafka-ca
     healthcheck:
@@ -430,6 +433,7 @@ services:
       # DB-less: all routes and plugins come from kong.yml (rendered by render.sh).
       KONG_DATABASE: "off"
       SIM_FLEET_API_KEY: ${SIM_FLEET_API_KEY:?}
+      INGEST_GATEWAY_KEY: ${INGEST_GATEWAY_KEY:?}
       SIM_FLEET_RATE_LIMIT: ${SIM_FLEET_RATE_LIMIT:-20000}
       # The dashboard's routes to the API (#25): CORS origins and per-IP limits.
       DASHBOARD_ORIGINS: ${DASHBOARD_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}

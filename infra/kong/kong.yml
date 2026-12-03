@@ -1,9 +1,9 @@
 # Kong declarative configuration (DB-less).
 #
-# This file is a template: render.sh fills in the SIM_FLEET_* placeholders
-# from the environment (infra/.env) when the container starts, because Kong can't
-# read key-auth credentials from environment references. Never put a real key
-# in this file.
+# This file is a template: render.sh fills in the SIM_FLEET_* and
+# INGEST_GATEWAY_KEY placeholders from the environment (infra/.env) when the
+# container starts, because Kong can't read key-auth credentials from
+# environment references. Never put a real key in this file.
 _format_version: "3.0"
 
 services:
@@ -31,6 +31,20 @@ services:
               key_in_query: false
               key_in_body: false
               hide_credentials: true
+          # Ingest serves only requests carrying the gateway key, so nothing
+          # on the compose network can skip the fleet key check above (#80).
+          # Any copy the client sent is removed before the real one is added
+          # (the plugin removes, then adds). It runs after key-auth, so a
+          # request without a valid fleet key never gets it. A logging plugin
+          # (file-log, http-log, ...) would record the key with the request's
+          # headers: blank X-PulseSync-Gateway-Key in its custom_fields_by_lua
+          # before adding one.
+          - name: request-transformer
+            config:
+              remove:
+                headers: [X-PulseSync-Gateway-Key]
+              add:
+                headers: ["X-PulseSync-Gateway-Key:${INGEST_GATEWAY_KEY}"]
           # Ingest accepts at most 4 KiB; anything over 8 KiB gets 413 here.
           - name: request-size-limiting
             config:

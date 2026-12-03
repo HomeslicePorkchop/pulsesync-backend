@@ -46,11 +46,11 @@ Devices reach ingest through Kong (`http://localhost:8000/v1/telemetry`) with th
 | --- | --- | --- |
 | `202` | | Kafka acknowledged the frame on the `telemetry` topic, keyed by `device_id`. |
 | `400` | a fixed reason, e.g. `invalid_spo2` | Invalid frame: undecodable, IDs over 64 characters or not `[A-Za-z0-9._-]` starting with a letter or digit, vitals outside plausible ranges, or `sent_at` more than 5 minutes from the server clock. |
-| `403` | `forbidden` | The device isn't registered with a patient in the `devices` table, or `patient_id` isn't its assigned patient. The reason is in the metrics only. |
+| `403` | `forbidden` | The device isn't registered with a patient in the `devices` table, or `patient_id` isn't its assigned patient, or the request didn't come through Kong (no valid `X-PulseSync-Gateway-Key`, #80). The reason is in the metrics only. |
 | `405`, `413`, `415` | a fixed reason | Not a POST, body over 4 KiB, or another content type. |
 | `503` | `unavailable` | Kafka didn't acknowledge within 4 s, or too many frames are waiting for it. Retry with the same frame: storage (#8) deduplicates on `(device_id, seq, sent_at)`, so a frame that arrives twice is stored once. |
 
-Ingest overwrites `ingested_at`, and measures `sent_at` to `ingested_at` in `ingest_transit_delay_seconds` (see [Alert latency](infra/README.md#alert-latency)). Settings: `DATABASE_URL` (required), `KAFKA_BROKERS` (default `kafka:9092`), `INGEST_ADDR` (`:8081`), `INGEST_METRICS_ADDR` (`:9101`, serves `/metrics` and `/healthz`), `INGEST_MAX_SKEW` (`5m`), `INGEST_REGISTRY_REFRESH` (`30s`).
+Ingest overwrites `ingested_at`, and measures `sent_at` to `ingested_at` in `ingest_transit_delay_seconds` (see [Alert latency](infra/README.md#alert-latency)). Settings: `DATABASE_URL` (required), `INGEST_GATEWAY_KEY` (required: at least 32 letters and digits, the key Kong sends in `X-PulseSync-Gateway-Key`), `KAFKA_BROKERS` (default `kafka:9092`), `INGEST_ADDR` (`:8081`), `INGEST_METRICS_ADDR` (`:9101`, serves `/metrics` and `/healthz`), `INGEST_MAX_SKEW` (`5m`), `INGEST_REGISTRY_REFRESH` (`30s`).
 
 ### Persist
 
