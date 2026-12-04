@@ -100,6 +100,11 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # promtool check config (and so the rules), the rules' unit tests, and
+      # amtool check-config (#110).
+      - name: check Prometheus's rules and Alertmanager's config
+        run: make monitoring-check
+
       # Starts every service, waits for all health checks, creates the Kafka
       # topics, applies the migrations, registers the simulated devices, then
       # builds and starts the PulseSync services; fails if any step fails.

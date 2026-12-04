@@ -1,0 +1,45 @@
+# Alertmanager's routing for Prometheus's alerts (#110; the rules are in
+# ../prometheus/rules/). Every alert goes to a Discord channel through its
+# webhook, and the always-firing Watchdog to a dead man's switch, a service
+# such as healthchecks.io that raises the alarm when its pings stop. render.sh
+# writes both URLs, from ALERTMANAGER_DISCORD_WEBHOOK_URL and
+# ALERTMANAGER_WATCHDOG_URL (or their _FILE forms), to the files below. For
+# one that's unset it routes to "none" instead: alerts then show only in
+# Grafana, and nothing notices alerting going quiet.
+route:
+  receiver: discord
+  group_by: [alertname, job]
+  group_wait: 10s
+  group_interval: 1m
+  # A firing alert is sent again this often until it resolves.
+  repeat_interval: 4h
+  routes:
+    - matchers: [alertname="Watchdog"]
+      receiver: watchdog
+      group_wait: 0s
+      group_interval: 1m
+      repeat_interval: 1m
+    - matchers: [severity="critical"]
+      receiver: discord
+      repeat_interval: 1h
+
+inhibit_rules:
+  # A service with no instance up is one message, not one per target too.
+  - source_matchers: [alertname="ServiceDown"]
+    target_matchers: [alertname="TargetDown"]
+    equal: [job]
+  # Discord refusing the alerts stops the Watchdog's pings, so the dead man's
+  # switch raises the alarm that Discord can't.
+  - source_matchers: [alertname="AlertDeliveryFailing"]
+    target_matchers: [alertname="Watchdog"]
+
+receivers:
+  - name: discord
+    discord_configs:
+      - webhook_url_file: /tmp/alertmanager/discord-webhook-url
+        send_resolved: true
+  - name: watchdog
+    webhook_configs:
+      - url_file: /tmp/alertmanager/watchdog-url
+        send_resolved: false
+  - name: none

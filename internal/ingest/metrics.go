@@ -58,6 +58,9 @@ func newMetrics() *metrics {
 			Help: "Failed reloads of the device registry; the previous copy stays in use.",
 		}),
 	}
+	// Alerted on (infra/prometheus/rules), so the first after a restart shows
+	// as an increase.
+	m.rejected.WithLabelValues(reasonNotFromGateway)
 	m.reg.MustRegister(m.requests, m.rejected, m.accepted, m.produceDuration, m.transitDelay, m.transitNegative,
 		m.registryDevices, m.registryErrors,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))

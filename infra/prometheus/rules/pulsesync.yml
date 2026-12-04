@@ -1,0 +1,139 @@
+# Prometheus alert rules (#110), sent to Alertmanager (../../alertmanager/).
+# What each alert means and what to do about it: infra/README.md, "Monitoring
+# alerts". Each rule's tests are in ../tests/pulsesync.test.yml; run them with
+# `make monitoring-check`.
+groups:
+  - name: services
+    rules:
+      # Always firing: Alertmanager pings the dead man's switch with it about
+      # every 2 minutes (its repeat_interval, 1m, lands every other flush), so if Prometheus, Alertmanager or the rules stop, the pings
+      # stop and the switch raises the alarm.
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: "Alerting is working"
+          description: "Always firing, so the dead man's switch hears from Alertmanager while Prometheus and Alertmanager are up."
+
+      # Discord is refusing or failing Alertmanager's messages (a deleted
+      # webhook, an outage). This can't reach Discord, so Alertmanager holds
+      # back the Watchdog's pings instead and the dead man's switch alarms.
+      - alert: AlertDeliveryFailing
+        expr: sum(increase(alertmanager_notifications_failed_total{integration="discord"}[15m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Alertmanager can't deliver alerts to Discord"
+          description: "Discord refused or failed Alertmanager's messages in the last 15 minutes, so alerts may not have reached the channel."
+
+      # Kong is the only way in for telemetry and the dashboard: without it,
+      # every device looks silent.
+      # A stopped service container drops out of compose DNS, so its target
+      # and its up series disappear; Kong's target is static, so its up reads
+      # 0. absent(up == 1) catches both. With no workers, every heartbeat
+      # alert below goes quiet too.
+      - alert: ServiceDown
+        expr: |
+          label_replace(absent(up{job="ingest"} == 1), "job", "ingest", "", "")
+          or label_replace(absent(up{job="persist"} == 1), "job", "persist", "", "")
+          or label_replace(absent(up{job="workers"} == 1), "job", "workers", "", "")
+          or label_replace(absent(up{job="api"} == 1), "job", "api", "", "")
+          or label_replace(absent(up{job="alerts"} == 1), "job", "alerts", "", "")
+          or label_replace(absent(up{job="kong"} == 1), "job", "kong", "", "")
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No {{ $labels.job }} instance is up"
+          description: "Prometheus has scraped no running {{ $labels.job }} instance for a minute."
+
+      - alert: TargetDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.job }} target {{ $labels.instance }} is down"
+          description: "Prometheus has failed to scrape {{ $labels.instance }} for a minute."
+
+  - name: heartbeat
+    rules:
+      # Normally about 1 s. While it grows, no disconnect is announced (#100).
+      - alert: HeartbeatDetectionHeldBack
+        expr: max(workers_heartbeat_caught_up_lag_seconds) > 15
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Disconnect detection is held back: the workers are {{ $value | humanizeDuration }} behind"
+          description: "The heartbeat sweep only goes by the time the workers have caught up to, so devices that went silent since aren't flagged until WORKERS_HEARTBEAT_MAX_LAG passes."
+
+      - alert: HeartbeatLagFallback
+        expr: sum(increase(workers_heartbeat_lag_fallbacks_total[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "The heartbeat sweep fell back to WORKERS_HEARTBEAT_MAX_LAG"
+          description: "The workers were further behind than WORKERS_HEARTBEAT_MAX_LAG, so disconnects flagged in the last 5 minutes may be false: their frames may still have been waiting."
+
+      - alert: HeartbeatCaughtUpCheckFailing
+        expr: sum(rate(workers_heartbeat_caught_up_errors_total[1m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The workers can't check how far they've caught up"
+          description: "Kafka admin requests from the workers keep failing, so the caught-up time stands still and disconnect detection waits."
+
+      - alert: WorkersCommitErrors
+        expr: sum(increase(workers_commit_errors_total[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "The workers failed to commit Kafka offsets"
+          description: "Until a batch's offsets are committed, the caught-up time can't pass it. Failed commits in the last 5 minutes: {{ printf `%.0f` $value }}."
+
+      - alert: HeartbeatSweepErrors
+        expr: sum(increase(workers_heartbeat_errors_total[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Heartbeat sweeps are failing"
+          description: "Sweeps or disconnect publishes are failing (Redis or Kafka), so silent devices may not be flagged. Failures in the last 5 minutes: {{ printf `%.0f` $value }}."
+
+      # Each worker reports the whole group's lag.
+      - alert: WorkersBacklogHigh
+        expr: max(workers_backlog_records) > 5000
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The workers are {{ $value | humanize }} frames behind on telemetry"
+          description: "The workers' consumer group has lagged by more than 5000 frames for 2 minutes, which delays threshold alerts and disconnect detection."
+
+  - name: security
+    rules:
+      - alert: UnconditionalThresholdEdits
+        expr: sum(increase(api_threshold_edits_total{outcome="unconditional"}[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A client is sending threshold edits without the expected values"
+          description: "The API is refusing threshold edits sent without the expected values (#76): an outdated dashboard, or something editing thresholds directly. Refused in the last 15 minutes: {{ printf `%.0f` $value }}."
+
+      - alert: AlertPushesRefused
+        expr: sum(increase(alerts_pushes_total{result="service_error"}[5m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "FCM is refusing the alert service"
+          description: "FCM is refusing the service's requests (a revoked key, a missing role, a wrong endpoint), so alerts aren't reaching phones. Pushes failed in the last 5 minutes: {{ printf `%.0f` $value }}."
+
+      - alert: IngestBypassAttempts
+        expr: sum(increase(ingest_frames_rejected_total{reason="not_from_gateway"}[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Requests reached ingest without coming through Kong"
+          description: "Ingest is refusing requests without the gateway key (#80): something is trying to skip Kong, or Kong and ingest disagree on INGEST_GATEWAY_KEY. Refused in the last 5 minutes: {{ printf `%.0f` $value }}."
