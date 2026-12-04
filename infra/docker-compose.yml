@@ -311,6 +311,7 @@ services:
       # Heartbeat detector (#13).
       WORKERS_HEARTBEAT_TIMEOUT: ${WORKERS_HEARTBEAT_TIMEOUT:-5s}
       WORKERS_HEARTBEAT_INTERVAL: ${WORKERS_HEARTBEAT_INTERVAL:-1s}
+      WORKERS_HEARTBEAT_MAX_LAG: ${WORKERS_HEARTBEAT_MAX_LAG:-30s}
     volumes:
       - *kafka-ca
     healthcheck:

@@ -20,11 +20,12 @@ import (
 func newTestSweeper(ss []silent, publish publishFunc) (*sweeper, *[]silent) {
 	var marked []silent
 	return &sweeper{
-		take: func(context.Context, int64, time.Duration) (takenDevices, error) {
+		take: func(context.Context, int64, time.Duration, time.Time) (takenDevices, error) {
 			taken := ss
 			ss = nil
 			return takenDevices{silent: taken, scanned: len(taken)}, nil
 		},
+		upTo:    func() time.Time { return testTime.Add(6 * time.Second) },
 		publish: publish,
 		markDown: func(_ context.Context, s []silent, _ time.Duration) ([]bool, error) {
 			marked = append(marked, s...)
@@ -200,7 +201,7 @@ func TestSweeperCarriesOnPastAFullBatchOfNothing(t *testing.T) {
 	}))
 	s.batch = 2
 	takes := 0
-	s.take = func(context.Context, int64, time.Duration) (takenDevices, error) {
+	s.take = func(context.Context, int64, time.Duration, time.Time) (takenDevices, error) {
 		switch takes++; takes {
 		case 1:
 			return takenDevices{scanned: 2, dropped: []string{"sim-dev-00009"}}, nil
