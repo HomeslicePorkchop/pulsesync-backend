@@ -176,7 +176,9 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	go kafkagroup.MeasureLag(runCtx, kadm.NewClient(kafka), cfg.Group, backlogInterval, m.backlog.Set, m.backlogErrors.Inc)
+	adm := kadm.NewClient(kafka)
+	go kafkagroup.MeasureLag(runCtx, adm, cfg.Group, backlogInterval, m.backlog.Set, m.backlogErrors.Inc)
+	caught := newCaughtUp(adm, cfg.Group, cfg.HeartbeatMaxLag, m, log)
 	go th.run(runCtx, cfg.ThresholdsRefresh)
 	go th.listen(runCtx, pool)
 
@@ -209,12 +211,17 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 		takeOver: claimTakeOver, batch: closeBatch, stepTimeout: stepTimeout, m: m, log: log,
 	}
 	sw := &sweeper{
-		take: devices.takeDue, publish: c.publish, markDown: devices.markDown, ids: ids,
+		take: devices.takeDue, upTo: caught.upTo, publish: c.publish, markDown: devices.markDown, ids: ids,
 		timeout: cfg.HeartbeatTimeout, renotify: cfg.AlertRenotify, takeOver: sweepTakeOver,
 		batch: sweepBatch, stepTimeout: stepTimeout, now: time.Now, m: m, log: log,
 	}
 	closed := make(chan struct{})
 	swept := make(chan struct{})
+	checked := make(chan struct{})
+	go func() {
+		defer close(checked)
+		caught.run(runCtx, caughtUpInterval)
+	}()
 	go func() {
 		defer close(closed)
 		cl.run(runCtx, closeInterval)
@@ -230,11 +237,12 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 		stop()
 		err = errors.Join(err, <-consumeErr)
 	}
-	// The closer and sweeper stop with the consumer, before the Kafka client
+	// The closer, sweeper and caught-up check stop with the consumer, before the Kafka client
 	// closes.
 	stop()
 	<-closed
 	<-swept
+	<-checked
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if serr := srv.Shutdown(shutdownCtx); serr != nil {
@@ -258,8 +266,17 @@ type publishFunc func(alerts []*pulsesyncv1.Alert, cleared []*pulsesyncv1.AlertC
 // the windows, records their devices' heartbeats, evaluates them against the
 // thresholds, publishes any alerts and reconnects and then commits the
 // batch's offsets.
+// groupClient is what the consumer uses of its Kafka client, a *kgo.Client
+// in the consumer group.
+type groupClient interface {
+	PollRecords(ctx context.Context, maxPollRecords int) kgo.Fetches
+	AllowRebalance()
+	CommitRecords(ctx context.Context, rs ...*kgo.Record) error
+	CommitUncommittedOffsets(ctx context.Context) error
+}
+
 type consumer struct {
-	kafka       *kgo.Client
+	kafka       groupClient
 	add         addFunc
 	rules       *rules
 	heartbeats  *heartbeats
@@ -283,16 +300,33 @@ func (c *consumer) run(ctx context.Context) error {
 	// rebalancing until it is released. Closing the client leaves the group,
 	// which waits for that, so release it on every way out.
 	defer c.kafka.AllowRebalance()
+	// failed is whether a commit failed and hasn't been made since. Until it
+	// is, its partition holds the heartbeat sweep's caught-up time back
+	// (#100), however long the partition stays quiet: so polls give up after
+	// a second, to try again.
+	failed := false
 	for {
-		fetches := c.kafka.PollRecords(ctx, c.batchSize)
+		pollCtx, cancel := ctx, context.CancelFunc(func() {})
+		if failed {
+			pollCtx, cancel = context.WithTimeout(ctx, time.Second)
+		}
+		fetches := c.kafka.PollRecords(pollCtx, c.batchSize)
+		cancel()
 		if fetches.IsClientClosed() || ctx.Err() != nil {
 			return nil
 		}
 		fetches.EachError(func(topic string, partition int32, err error) {
+			if failed && errors.Is(err, context.DeadlineExceeded) {
+				return // the poll gave up, to retry the commit
+			}
 			c.log.Warn("fetch failed", slog.String("topic", topic), slog.Int("partition", int(partition)), slog.Any("error", err))
 		})
 		records := fetches.Records()
 		if len(records) == 0 {
+			if failed {
+				// Every record polled is processed by now.
+				failed = !c.commit(ctx, func(ctx context.Context) error { return c.kafka.CommitUncommittedOffsets(ctx) })
+			}
 			c.kafka.AllowRebalance()
 			continue
 		}
@@ -303,17 +337,30 @@ func (c *consumer) run(ctx context.Context) error {
 		if len(frames) > 0 && !c.process(ctx, frames, now) {
 			return nil // shutting down; the batch is redelivered later
 		}
-		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
-		if err := c.kafka.CommitRecords(commitCtx, records...); err != nil {
-			// The batch is processed; it will be redelivered, which writes
-			// nothing new and publishes at most its alerts again.
-			c.log.Warn("commit offsets failed", slog.Any("error", err))
+		if failed {
+			// Including the earlier batch whose commit failed.
+			failed = !c.commit(ctx, func(ctx context.Context) error { return c.kafka.CommitUncommittedOffsets(ctx) })
+		} else {
+			failed = !c.commit(ctx, func(ctx context.Context) error { return c.kafka.CommitRecords(ctx, records...) })
 		}
-		cancel()
 		c.m.batchDuration.Observe(time.Since(start).Seconds())
 		c.m.batchSize.Observe(float64(len(records)))
 		c.kafka.AllowRebalance()
 	}
+}
+
+// commit commits processed offsets with do, and reports whether it did. A
+// batch whose commit fails is processed; it will be redelivered, which
+// writes nothing new and publishes at most its alerts again.
+func (c *consumer) commit(ctx context.Context, do func(context.Context) error) bool {
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+	defer cancel()
+	if err := do(commitCtx); err != nil {
+		c.m.commitErrors.Inc()
+		c.log.Warn("commit offsets failed", slog.Any("error", err))
+		return false
+	}
+	return true
 }
 
 // decode returns the batch's usable frames, counting the rest as invalid.

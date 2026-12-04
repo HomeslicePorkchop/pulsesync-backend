@@ -65,6 +65,11 @@ type Config struct {
 	// (WORKERS_HEARTBEAT_INTERVAL, 100ms to 1m). A device is flagged at most
 	// this long after its timeout.
 	HeartbeatInterval time.Duration
+	// HeartbeatMaxLag is how long the heartbeat sweep waits for the workers
+	// to catch up before it goes by that long before now, risking false
+	// alarms rather than missing real ones (WORKERS_HEARTBEAT_MAX_LAG, 10s
+	// to 1h; #100).
+	HeartbeatMaxLag time.Duration
 }
 
 // LoadConfig reads the workers' settings.
@@ -115,6 +120,12 @@ func LoadConfig() (Config, error) {
 		if *d.dst, err = time.ParseDuration(v); err != nil || *d.dst < time.Second || *d.dst > d.max {
 			return Config{}, fmt.Errorf("workers: %s must be a duration from 1s to %s such as %s, got %q", d.key, d.max, d.def, v)
 		}
+	}
+	// At least the Kafka session timeout, after which a crashed worker's
+	// partitions are taken over: any less, and every crash falls back.
+	v = env("WORKERS_HEARTBEAT_MAX_LAG", "30s")
+	if cfg.HeartbeatMaxLag, err = time.ParseDuration(v); err != nil || cfg.HeartbeatMaxLag < 10*time.Second || cfg.HeartbeatMaxLag > time.Hour {
+		return Config{}, fmt.Errorf("workers: WORKERS_HEARTBEAT_MAX_LAG must be a duration from 10s to 1h such as 30s, got %q", v)
 	}
 	v = env("WORKERS_HEARTBEAT_INTERVAL", "1s")
 	if cfg.HeartbeatInterval, err = time.ParseDuration(v); err != nil || cfg.HeartbeatInterval < 100*time.Millisecond || cfg.HeartbeatInterval > time.Minute {

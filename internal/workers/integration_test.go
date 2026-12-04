@@ -740,6 +740,7 @@ func TestIntegrationHeartbeatScripts(t *testing.T) {
 	dev := fmt.Sprintf("it-hb-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
 	d := s.testDevices(t, time.Second, dev)
 	const takeOver, renotify = 2 * time.Second, time.Second
+	var takeUpTo func(time.Time) []silent
 	newFrame := func() *pulsesyncv1.TelemetryFrame {
 		at := time.Now().Truncate(time.Microsecond)
 		return &pulsesyncv1.TelemetryFrame{DeviceId: dev, PatientId: patient, Seq: 1, SentAt: timestamppb.New(at), IngestedAt: timestamppb.New(at)}
@@ -752,9 +753,10 @@ func TestIntegrationHeartbeatScripts(t *testing.T) {
 		}
 		return rs
 	}
-	take := func() []silent {
+	take := func() []silent { return takeUpTo(time.Now().Add(time.Hour)) }
+	takeUpTo = func(upTo time.Time) []silent {
 		t.Helper()
-		got, err := d.takeDue(t.Context(), 10, takeOver)
+		got, err := d.takeDue(t.Context(), 10, takeOver, upTo)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -784,6 +786,11 @@ func TestIntegrationHeartbeatScripts(t *testing.T) {
 		t.Fatalf("took %v before the timeout", ss)
 	}
 	time.Sleep(1200 * time.Millisecond)
+	// Due by now, but not by the time the workers have caught up to (#100):
+	// its frames since may still be on the topic.
+	if ss := takeUpTo(f1.GetIngestedAt().AsTime().Add(500 * time.Millisecond)); len(ss) != 0 {
+		t.Fatalf("took %v, due by now but not by the time caught up to", ss)
+	}
 	ss := take()
 	if len(ss) != 1 || ss[0].deviceID != dev || ss[0].patientID != patient || ss[0].down || ss[0].alerts != 0 ||
 		!ss[0].seen.Equal(f1.GetIngestedAt().AsTime()) || !ss[0].sentAt.Equal(f1.GetSentAt().AsTime()) || time.Since(ss[0].taken) > 5*time.Second {
@@ -909,7 +916,7 @@ func TestIntegrationHeartbeatScripts(t *testing.T) {
 	// rest.
 	s.rdb.HSet(t.Context(), deviceKey(dev), "seen", "soon")
 	time.Sleep(1200 * time.Millisecond)
-	got, err := d.takeDue(t.Context(), 10, takeOver)
+	got, err := d.takeDue(t.Context(), 10, takeOver, time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -119,17 +119,19 @@ redis.call('HDEL', KEYS[1], 'back')
 return 1
 `)
 
-// takeScript takes a device the sweep is due to look at: it sets "taken" to
-// now and moves its score takeOver ms on, so if the sweep dies before
+// takeScript takes a device the sweep is due to look at, by now and by the
+// time the workers have caught up to (see caughtUp): it sets "taken" to now
+// and moves its score takeOver ms on, so if the sweep dies before
 // publishing, another takes it again then. A device with no state left (its
 // key expired after deviceForget) is dropped. KEYS[1] = device key,
-// KEYS[2] = devicesKey; ARGV = device ID, takeOver ms. Returns {patient,
-// seen, sent, ingested, state, n, now ms}, or nil.
+// KEYS[2] = devicesKey; ARGV = device ID, takeOver ms, caught up to ms.
+// Returns {patient, seen, sent, ingested, state, n, now ms}, or nil.
 var takeScript = redis.NewScript(`
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local due = math.min(now, tonumber(ARGV[3]))
 local score = redis.call('ZSCORE', KEYS[2], ARGV[1])
-if not score or tonumber(score) > now then return false end
+if not score or tonumber(score) > due then return false end
 local h = redis.call('HMGET', KEYS[1], 'patient', 'seen', 'sent', 'ingested', 'state', 'n')
 if not h[1] or not h[2] then
   redis.call('ZREM', KEYS[2], ARGV[1])
@@ -304,16 +306,17 @@ type takenDevices struct {
 	dropped []string
 }
 
-// takeDue takes up to limit devices the sweep is due to look at (see
-// takeScript). A device whose state it can't parse is deleted, so it starts
-// afresh with its next frame, rather than holding up the rest.
-func (d *Devices) takeDue(ctx context.Context, limit int64, takeOver time.Duration) (takenDevices, error) {
+// takeDue takes up to limit devices the sweep is due to look at, by now and
+// by upTo, the time the workers have caught up to (see takeScript). A device
+// whose state it can't parse is deleted, so it starts afresh with its next
+// frame, rather than holding up the rest.
+func (d *Devices) takeDue(ctx context.Context, limit int64, takeOver time.Duration, upTo time.Time) (takenDevices, error) {
 	now, err := d.rdb.Time(ctx).Result()
 	if err != nil {
 		return takenDevices{}, wrapHeartbeat(err)
 	}
 	ids, err := d.rdb.ZRangeByScore(ctx, d.due, &redis.ZRangeBy{
-		Min: "-inf", Max: strconv.FormatInt(now.UnixMilli(), 10), Count: limit,
+		Min: "-inf", Max: strconv.FormatInt(min(now.UnixMilli(), upTo.UnixMilli()), 10), Count: limit,
 	}).Result()
 	if err != nil || len(ids) == 0 {
 		return takenDevices{}, wrapHeartbeat(err)
@@ -321,7 +324,7 @@ func (d *Devices) takeDue(ctx context.Context, limit int64, takeOver time.Durati
 	pipe := d.rdb.Pipeline()
 	cmds := make([]*redis.Cmd, len(ids))
 	for i, id := range ids {
-		cmds[i] = takeScript.Eval(ctx, pipe, []string{deviceKey(id), d.due}, id, takeOver.Milliseconds())
+		cmds[i] = takeScript.Eval(ctx, pipe, []string{deviceKey(id), d.due}, id, takeOver.Milliseconds(), upTo.UnixMilli())
 	}
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
 		return takenDevices{}, wrapHeartbeat(err)
@@ -458,8 +461,12 @@ func (h *heartbeats) reconnected(rs []reconnect, now time.Time) ([]*pulsesyncv1.
 // sweeper flags silent devices: every worker runs one, and takeScript hands
 // each due device to one of them at a time. One that dies part way is
 // taken again after takeOver, so each disconnect is announced at least once.
+// It only looks at devices due by the time the workers have caught up to
+// (caughtUp.upTo), so a device whose frames are still on the topic isn't
+// flagged.
 type sweeper struct {
-	take        func(ctx context.Context, limit int64, takeOver time.Duration) (takenDevices, error)
+	take        func(ctx context.Context, limit int64, takeOver time.Duration, upTo time.Time) (takenDevices, error)
+	upTo        func() time.Time
 	publish     publishFunc
 	markDown    func(context.Context, []silent, time.Duration) ([]bool, error)
 	ids         alertIDs
@@ -531,7 +538,7 @@ func (s *sweeper) sweepDue(ctx context.Context) {
 func (s *sweeper) sweep(ctx context.Context) (int, error) {
 	if s.pending == nil {
 		stepCtx, cancel := context.WithTimeout(ctx, s.stepTimeout)
-		taken, err := s.take(stepCtx, s.batch, s.takeOver)
+		taken, err := s.take(stepCtx, s.batch, s.takeOver, s.upTo())
 		cancel()
 		if err != nil {
 			return 0, err

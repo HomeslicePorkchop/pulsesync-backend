@@ -31,10 +31,14 @@ type metrics struct {
 	thresholdErrors    prometheus.Counter
 	thresholdsNotified prometheus.Counter
 
-	disconnects     prometheus.Counter
-	reconnects      prometheus.Counter
-	disconnectDelay prometheus.Histogram
-	heartbeatErrors prometheus.Counter
+	disconnects       prometheus.Counter
+	reconnects        prometheus.Counter
+	disconnectDelay   prometheus.Histogram
+	heartbeatErrors   prometheus.Counter
+	caughtUpLag       prometheus.Gauge
+	caughtUpErrors    prometheus.Counter
+	caughtUpFallbacks prometheus.Counter
+	commitErrors      prometheus.Counter
 }
 
 func newMetrics() *metrics {
@@ -134,18 +138,34 @@ func newMetrics() *metrics {
 		}),
 		disconnectDelay: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "workers_disconnect_detect_delay_seconds",
-			Help:    "Time from a disconnected device's last frame arriving (last_seen_at) to a worker flagging it (detected_at): WORKERS_HEARTBEAT_TIMEOUT plus up to a sweep interval, plus any consumer lag.",
+			Help:    "Time from a disconnected device's last frame arriving (last_seen_at) to a worker flagging it (detected_at): WORKERS_HEARTBEAT_TIMEOUT plus up to a sweep interval, plus the 1 s the caught-up time trails now, plus any consumer lag.",
 			Buckets: []float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 30, 60},
 		}),
 		heartbeatErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "workers_heartbeat_errors_total",
 			Help: "Failed heartbeat sweeps (Redis or Kafka), and disconnects Kafka hasn't acknowledged within 5 s (counted once each); a device not flagged is taken again after 2 s.",
 		}),
+		caughtUpLag: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "workers_heartbeat_caught_up_lag_seconds",
+			Help: "How long ago the time is that the workers have recorded every telemetry frame before, which the heartbeat sweep goes by: normally about 1 s; from the worker's start until a check first finds them caught up. While it grows (the workers are behind), no device is flagged or renotified, for up to WORKERS_HEARTBEAT_MAX_LAG.",
+		}),
+		caughtUpFallbacks: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "workers_heartbeat_lag_fallbacks_total",
+			Help: "Heartbeat sweeps that went by WORKERS_HEARTBEAT_MAX_LAG before now, the workers being further behind: devices whose frames were still waiting may have been flagged.",
+		}),
+		commitErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "workers_commit_errors_total",
+			Help: "Batches whose offsets couldn't be committed; they're delivered again later, and until then the heartbeat sweep's caught-up time can't pass them.",
+		}),
+		caughtUpErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "workers_heartbeat_caught_up_errors_total",
+			Help: "Failed checks of how far the workers have caught up (Kafka admin requests); the sweep goes by the last time found.",
+		}),
 	}
 	m.reg.MustRegister(m.windowed, m.duplicates, m.invalid, m.redisErrors, m.capTrimmed, m.consumeDelay, m.batchDuration,
 		m.batchSize, m.backlog, m.backlogErrors,
 		m.alerts, m.cleared, m.closeErrors, m.suppressed, m.late, m.produceErrors, m.detectDelay, m.rules, m.thresholdErrors, m.thresholdsNotified,
-		m.disconnects, m.reconnects, m.disconnectDelay, m.heartbeatErrors,
+		m.disconnects, m.reconnects, m.disconnectDelay, m.heartbeatErrors, m.caughtUpLag, m.caughtUpErrors, m.caughtUpFallbacks, m.commitErrors,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }
