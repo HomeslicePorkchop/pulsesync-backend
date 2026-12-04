@@ -63,6 +63,54 @@
         { "refId": "A", "expr": "scrape_duration_seconds", "legendFormat": "{{job}}" }
       ],
       "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Disconnect detection: caught-up lag",
+      "description": "How far each worker's caught-up time trails now, which the heartbeat sweep goes by (#100). Normally about 1 s; over 15 s for a minute alerts (HeartbeatDetectionHeldBack). Past WORKERS_HEARTBEAT_MAX_LAG the sweep falls back.",
+      "gridPos": { "x": 0, "y": 18, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "workers_heartbeat_caught_up_lag_seconds", "legendFormat": "{{instance}}" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": { "thresholdsStyle": { "mode": "line" } },
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 15 } ] }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Disconnect detection: fallbacks and errors per minute",
+      "description": "Heartbeat sweeps that fell back to WORKERS_HEARTBEAT_MAX_LAG (their disconnects may be false), failed offset commits, failed caught-up checks and failed sweeps, across the workers. Each alerts (infra/README.md, Monitoring alerts).",
+      "gridPos": { "x": 12, "y": 18, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum(increase(workers_heartbeat_lag_fallbacks_total[1m]))", "legendFormat": "fallbacks" },
+        { "refId": "B", "expr": "sum(increase(workers_commit_errors_total[1m]))", "legendFormat": "commit errors" },
+        { "refId": "C", "expr": "sum(increase(workers_heartbeat_caught_up_errors_total[1m]))", "legendFormat": "caught-up check errors" },
+        { "refId": "D", "expr": "sum(increase(workers_heartbeat_errors_total[1m]))", "legendFormat": "sweep errors" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0 } }
+    },
+    {
+      "id": 7,
+      "type": "table",
+      "title": "Firing alerts",
+      "description": "Prometheus's alerts now firing (infra/prometheus/rules), except the always-firing Watchdog, before Alertmanager's inhibitions (TargetDown shows beside its ServiceDown). Silences are under Alerting, Silences, choosing the Alertmanager data source.",
+      "gridPos": { "x": 0, "y": 26, "w": 24, "h": 6 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "ALERTS{alertstate=\"firing\", alertname!=\"Watchdog\"}", "instant": true, "format": "table" }
+      ],
+      "transformations": [
+        { "id": "organize", "options": { "excludeByName": { "Time": true, "Value": true, "__name__": true, "alertstate": true } } }
+      ]
     }
   ]
 }

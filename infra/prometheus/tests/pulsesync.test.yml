@@ -1,0 +1,327 @@
+# Tests for ../rules/pulsesync.yml (#110): each alert fires on the series it's
+# for, and not before its `for` or on what should leave it quiet. Run with
+# `make monitoring-check`. Series step every 15 s: 'a x n' is a, n more times.
+rule_files:
+  - ../rules/pulsesync.yml
+evaluation_interval: 15s
+tests:
+  # Every service up, then the workers' scrapes fail from 1m15s.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="ingest", instance="ingest:9101"}'
+        values: '1x20'
+      - series: 'up{job="persist", instance="persist:9102"}'
+        values: '1x20'
+      - series: 'up{job="workers", instance="workers:9103"}'
+        values: '1x4 0x16'
+      - series: 'up{job="api", instance="api:9104"}'
+        values: '1x20'
+      - series: 'up{job="alerts", instance="alerts:9105"}'
+        values: '1x20'
+      - series: 'up{job="kong", instance="kong:8100"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ServiceDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ServiceDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: TargetDown
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: ServiceDown
+        exp_alerts:
+          - exp_labels: { severity: critical, job: workers }
+            exp_annotations:
+              summary: "No workers instance is up"
+              description: "Prometheus has scraped no running workers instance for a minute."
+      - eval_time: 2m30s
+        alertname: TargetDown
+        exp_alerts:
+          - exp_labels: { severity: warning, job: workers, instance: "workers:9103" }
+            exp_annotations:
+              summary: "workers target workers:9103 is down"
+              description: "Prometheus has failed to scrape workers:9103 for a minute."
+
+  # A stopped container leaves no target at all: no up series for the workers
+  # or the API, while a second ingest instance is down but the first is up.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="ingest", instance="ingest-1:9101"}'
+        values: '1x20'
+      - series: 'up{job="ingest", instance="ingest-2:9101"}'
+        values: '0x20'
+      - series: 'up{job="persist", instance="persist:9102"}'
+        values: '1x20'
+      - series: 'up{job="alerts", instance="alerts:9105"}'
+        values: '1x20'
+      - series: 'up{job="kong", instance="kong:8100"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: ServiceDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ServiceDown
+        exp_alerts:
+          - exp_labels: { severity: critical, job: workers }
+            exp_annotations:
+              summary: "No workers instance is up"
+              description: "Prometheus has scraped no running workers instance for a minute."
+          - exp_labels: { severity: critical, job: api }
+            exp_annotations:
+              summary: "No api instance is up"
+              description: "Prometheus has scraped no running api instance for a minute."
+
+  # Kong's target is static: stopped, it stays listed, reading 0, which
+  # TargetDown also sees (Alertmanager inhibits it under ServiceDown).
+  - interval: 15s
+    input_series:
+      - series: 'up{job="ingest", instance="ingest:9101"}'
+        values: '1x20'
+      - series: 'up{job="persist", instance="persist:9102"}'
+        values: '1x20'
+      - series: 'up{job="workers", instance="workers:9103"}'
+        values: '1x20'
+      - series: 'up{job="api", instance="api:9104"}'
+        values: '1x20'
+      - series: 'up{job="alerts", instance="alerts:9105"}'
+        values: '1x20'
+      - series: 'up{job="kong", instance="kong:8100"}'
+        values: '1x4 0x16'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ServiceDown
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: ServiceDown
+        exp_alerts:
+          - exp_labels: { severity: critical, job: kong }
+            exp_annotations:
+              summary: "No kong instance is up"
+              description: "Prometheus has scraped no running kong instance for a minute."
+
+  # The Watchdog fires whatever the series.
+  - interval: 15s
+    alert_rule_test:
+      - eval_time: 0s
+        alertname: Watchdog
+        exp_alerts:
+          - exp_labels: { severity: none }
+            exp_annotations:
+              summary: "Alerting is working"
+              description: "Always firing, so the dead man's switch hears from Alertmanager while Prometheus and Alertmanager are up."
+
+  # Discord fails a message at 1m15s; a webhook failure clears 15 minutes
+  # later. Failures to another integration don't count.
+  - interval: 15s
+    input_series:
+      - series: 'alertmanager_notifications_failed_total{job="alertmanager", instance="alertmanager:9093", integration="discord", reason="clientError"}'
+        values: '0x4 1x80'
+      - series: 'alertmanager_notifications_failed_total{job="alertmanager", instance="alertmanager:9093", integration="webhook", reason="serverError"}'
+        values: '0x4 3x80'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: AlertDeliveryFailing
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: AlertDeliveryFailing
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Alertmanager can't deliver alerts to Discord"
+              description: "Discord refused or failed Alertmanager's messages in the last 15 minutes, so alerts may not have reached the channel."
+      - eval_time: 17m
+        alertname: AlertDeliveryFailing
+        exp_alerts: []
+
+  # One worker's caught-up time falls behind from 2m15s; the other keeps up.
+  - interval: 15s
+    input_series:
+      - series: 'workers_heartbeat_caught_up_lag_seconds{job="workers", instance="w1:9103"}'
+        values: '1x8 16+15x12'
+      - series: 'workers_heartbeat_caught_up_lag_seconds{job="workers", instance="w2:9103"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: HeartbeatDetectionHeldBack
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: HeartbeatDetectionHeldBack
+        exp_alerts: []
+      - eval_time: 3m30s
+        alertname: HeartbeatDetectionHeldBack
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Disconnect detection is held back: the workers are 1m 31s behind"
+              description: "The heartbeat sweep only goes by the time the workers have caught up to, so devices that went silent since aren't flagged until WORKERS_HEARTBEAT_MAX_LAG passes."
+
+  # A lag of exactly 15 s doesn't fire.
+  - interval: 15s
+    input_series:
+      - series: 'workers_heartbeat_caught_up_lag_seconds{job="workers", instance="w1:9103"}'
+        values: '15x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: HeartbeatDetectionHeldBack
+        exp_alerts: []
+
+  # Fallbacks at 2m15s; the alert clears 5 minutes later.
+  - interval: 15s
+    input_series:
+      - series: 'workers_heartbeat_lag_fallbacks_total{job="workers", instance="w1:9103"}'
+        values: '0x8 3x40'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: HeartbeatLagFallback
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: HeartbeatLagFallback
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "The heartbeat sweep fell back to WORKERS_HEARTBEAT_MAX_LAG"
+              description: "The workers were further behind than WORKERS_HEARTBEAT_MAX_LAG, so disconnects flagged in the last 5 minutes may be false: their frames may still have been waiting."
+      - eval_time: 8m
+        alertname: HeartbeatLagFallback
+        exp_alerts: []
+
+  # A worker restarting resets its counter: that's no increase.
+  - interval: 15s
+    input_series:
+      - series: 'workers_heartbeat_lag_fallbacks_total{job="workers", instance="w1:9103"}'
+        values: '7x8 0x8'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: HeartbeatLagFallback
+        exp_alerts: []
+
+  # Caught-up checks fail every 15 s from 1m15s; one failure on its own
+  # doesn't fire.
+  - interval: 15s
+    input_series:
+      - series: 'workers_heartbeat_caught_up_errors_total{job="workers", instance="w1:9103"}'
+        values: '0x4 1+1x20'
+      - series: 'workers_heartbeat_caught_up_errors_total{job="workers", instance="w2:9103"}'
+        values: '0x4 1x20'
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: HeartbeatCaughtUpCheckFailing
+        exp_alerts: []
+      - eval_time: 3m30s
+        alertname: HeartbeatCaughtUpCheckFailing
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "The workers can't check how far they've caught up"
+              description: "Kafka admin requests from the workers keep failing, so the caught-up time stands still and disconnect detection waits."
+  - interval: 15s
+    input_series:
+      - series: 'workers_heartbeat_caught_up_errors_total{job="workers", instance="w1:9103"}'
+        values: '0x4 1x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: HeartbeatCaughtUpCheckFailing
+        exp_alerts: []
+
+  # One failed commit and two failed sweeps at 1m15s.
+  - interval: 15s
+    input_series:
+      - series: 'workers_commit_errors_total{job="workers", instance="w1:9103"}'
+        values: '0x4 1x20'
+      - series: 'workers_heartbeat_errors_total{job="workers", instance="w1:9103"}'
+        values: '0x4 2x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: WorkersCommitErrors
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: HeartbeatSweepErrors
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: WorkersCommitErrors
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "The workers failed to commit Kafka offsets"
+              description: "Until a batch's offsets are committed, the caught-up time can't pass it. Failed commits in the last 5 minutes: 1."
+      - eval_time: 2m
+        alertname: HeartbeatSweepErrors
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Heartbeat sweeps are failing"
+              description: "Sweeps or disconnect publishes are failing (Redis or Kafka), so silent devices may not be flagged. Failures in the last 5 minutes: 2."
+
+  # The backlog passes 5000 at 1m15s; both workers report it.
+  - interval: 15s
+    input_series:
+      - series: 'workers_backlog_records{job="workers", instance="w1:9103"}'
+        values: '100x4 6000x20'
+      - series: 'workers_backlog_records{job="workers", instance="w2:9103"}'
+        values: '100x4 6000x20'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: WorkersBacklogHigh
+        exp_alerts: []
+      - eval_time: 3m30s
+        alertname: WorkersBacklogHigh
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "The workers are 6k frames behind on telemetry"
+              description: "The workers' consumer group has lagged by more than 5000 frames for 2 minutes, which delays threshold alerts and disconnect detection."
+
+  # The services export these at 0 from the start, so the first one shows
+  # as an increase. Stale threshold edits and other rejections don't fire.
+  - interval: 15s
+    input_series:
+      - series: 'api_threshold_edits_total{job="api", instance="api:9104", action="set", outcome="unconditional"}'
+        values: '0x4 1x60'
+      - series: 'api_threshold_edits_total{job="api", instance="api:9104", action="set", outcome="stale"}'
+        values: '0x4 5x60'
+      - series: 'alerts_pushes_total{job="alerts", instance="alerts:9105", result="service_error"}'
+        values: '0x4 4x60'
+      - series: 'alerts_pushes_total{job="alerts", instance="alerts:9105", result="timed_out"}'
+        values: '0x4 4x60'
+      - series: 'ingest_frames_rejected_total{job="ingest", instance="ingest:9101", reason="not_from_gateway"}'
+        values: '0x4 1x60'
+      - series: 'ingest_frames_rejected_total{job="ingest", instance="ingest:9101", reason="unknown_device"}'
+        values: '0x4 9x60'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: UnconditionalThresholdEdits
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: UnconditionalThresholdEdits
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "A client is sending threshold edits without the expected values"
+              description: "The API is refusing threshold edits sent without the expected values (#76): an outdated dashboard, or something editing thresholds directly. Refused in the last 15 minutes: 1."
+      - eval_time: 2m
+        alertname: AlertPushesRefused
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "FCM is refusing the alert service"
+              description: "FCM is refusing the service's requests (a revoked key, a missing role, a wrong endpoint), so alerts aren't reaching phones. Pushes failed in the last 5 minutes: 4."
+      - eval_time: 2m
+        alertname: IngestBypassAttempts
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Requests reached ingest without coming through Kong"
+              description: "Ingest is refusing requests without the gateway key (#80): something is trying to skip Kong, or Kong and ingest disagree on INGEST_GATEWAY_KEY. Refused in the last 5 minutes: 1."
+      - eval_time: 7m
+        alertname: AlertPushesRefused
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: IngestBypassAttempts
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: UnconditionalThresholdEdits
+        exp_alerts: []

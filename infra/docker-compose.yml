@@ -500,13 +500,44 @@ services:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=7d
+      # For the links in alert messages.
+      - --web.external-url=http://localhost:${PROMETHEUS_HOST_PORT:-9090}
     ports:
       - "127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # Alert rules (#110), sent to alertmanager.
+      - ./prometheus/rules:/etc/prometheus/rules:ro
       - prometheus-data:/prometheus
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/-/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # Routes Prometheus's alerts to a Discord channel, and pings a dead man's
+  # switch (#110; see infra/README.md). Its API has no authentication and
+  # accepts any Host header, so a DNS-rebinding web page could silence alerts:
+  # it isn't published. See and silence alerts in Grafana (its Alertmanager
+  # data source), or with `docker compose exec alertmanager amtool`.
+  alertmanager:
+    image: prom/alertmanager:v0.35.0@sha256:e638797febd034838eca8b98cdbd46f951e9bf7f178777aa8669167406a9946c
+    # Writes the webhook URL where alertmanager.yml reads it, then starts
+    # Alertmanager with these flags.
+    entrypoint: ["/bin/sh", "/etc/alertmanager/pulsesync/render.sh"]
+    command:
+      - --storage.path=/alertmanager
+      # A single instance: no gossip with peers.
+      - --cluster.listen-address=
+    environment:
+      # Never in the repo. Leave either empty to route its alerts nowhere.
+      ALERTMANAGER_DISCORD_WEBHOOK_URL: ${ALERTMANAGER_DISCORD_WEBHOOK_URL:-}
+      ALERTMANAGER_WATCHDOG_URL: ${ALERTMANAGER_WATCHDOG_URL:-}
+    volumes:
+      - ./alertmanager:/etc/alertmanager/pulsesync:ro
+      - alertmanager-data:/alertmanager
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9093/-/ready"]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -568,4 +599,5 @@ volumes:
   redis-data:
   timescaledb-data:
   prometheus-data:
+  alertmanager-data:
   grafana-data:

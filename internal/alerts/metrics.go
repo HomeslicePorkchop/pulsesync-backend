@@ -99,6 +99,9 @@ func newMetrics() *metrics {
 			Help: "1 if the service has no Firebase service account key and only logs pushes, else 0.",
 		}),
 	}
+	// Alerted on (infra/prometheus/rules), so the first after a restart shows
+	// as an increase.
+	m.pushes.WithLabelValues("service_error")
 	m.reg.MustRegister(
 		m.consumed, m.invalid, m.duplicates, m.dispatched, m.noRecipients, m.pushes, m.fcmErrors,
 		m.tokensRemoved, m.tokensPurged, m.stepErrors, m.hopsUnrecorded, m.dispatchDelay, m.backlog, m.backlogErrors, m.dryRun, m.batchesCut,

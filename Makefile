@@ -32,7 +32,11 @@ API_TEST_URL            ?= http://127.0.0.1:8000
 # Git ref that proto-breaking compares the schemas against.
 BREAKING_AGAINST ?= main
 
-.PHONY: all build $(SERVICES) test test-integration lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking up down seed-sim seed-staff alert-timeline docker clean
+# The images monitoring-check runs promtool and amtool from: compose's pinned ones.
+PROMETHEUS_IMAGE   := $(shell sed -n 's/^ *image: *\(prom\/prometheus:.*\)$$/\1/p' infra/docker-compose.yml)
+ALERTMANAGER_IMAGE := $(shell sed -n 's/^ *image: *\(prom\/alertmanager:.*\)$$/\1/p' infra/docker-compose.yml)
+
+.PHONY: all build $(SERVICES) test test-integration lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking monitoring-check up down seed-sim seed-staff alert-timeline docker clean
 
 all: build
 
@@ -107,6 +111,25 @@ proto-breaking:
 	else \
 		echo "proto-breaking: $${BREAKING_AGAINST} has no .proto files yet, nothing to compare"; \
 	fi
+
+## monitoring-check: check Prometheus's config and alert rules, run the rules' tests, and check Alertmanager's config and routes (needs Docker)
+monitoring-check: AMTOOL = docker run --rm --entrypoint amtool -v "$(CURDIR)/infra/alertmanager:/etc/alertmanager/pulsesync:ro" $(ALERTMANAGER_IMAGE)
+monitoring-check:
+	@test -n "$(PROMETHEUS_IMAGE)" -a -n "$(ALERTMANAGER_IMAGE)" || \
+		{ echo "monitoring-check: couldn't find the prom/prometheus and prom/alertmanager images in infra/docker-compose.yml" >&2; exit 1; }
+	docker run --rm --entrypoint promtool -v "$(CURDIR)/infra/prometheus:/etc/prometheus:ro" $(PROMETHEUS_IMAGE) \
+		check config /etc/prometheus/prometheus.yml
+	docker run --rm --entrypoint promtool -v "$(CURDIR)/infra/prometheus:/etc/prometheus:ro" $(PROMETHEUS_IMAGE) \
+		test rules /etc/prometheus/tests/pulsesync.test.yml
+	$(AMTOOL) check-config /etc/alertmanager/pulsesync/alertmanager.yml
+	$(AMTOOL) config routes test --config.file=/etc/alertmanager/pulsesync/alertmanager.yml \
+		--verify.receivers=watchdog alertname=Watchdog severity=none
+	$(AMTOOL) config routes test --config.file=/etc/alertmanager/pulsesync/alertmanager.yml \
+		--verify.receivers=discord alertname=ServiceDown severity=critical
+	$(AMTOOL) config routes test --config.file=/etc/alertmanager/pulsesync/alertmanager.yml \
+		--verify.receivers=discord alertname=AlertDeliveryFailing severity=critical
+	$(AMTOOL) config routes test --config.file=/etc/alertmanager/pulsesync/alertmanager.yml \
+		--verify.receivers=discord alertname=TargetDown severity=warning
 
 ## up: start local infrastructure, create topics, migrate, register the simulated devices, then build and start the services
 up:
