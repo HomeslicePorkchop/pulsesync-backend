@@ -250,7 +250,7 @@ func (s stack) liveFrame() *pulsesyncv1.TelemetryFrame {
 
 func TestIntegrationFramesReachKafka(t *testing.T) {
 	s := integrationStack(t)
-	cl, err := kgo.NewClient(append(kafkaauthtest.Admin(t, s.env),
+	cl, err := kgo.NewClient(append(kafkaauthtest.Tests(t, s.env),
 		kgo.SeedBrokers(s.brokers...),
 		kgo.ConsumeTopics(Topic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()),

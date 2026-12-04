@@ -12,7 +12,7 @@ import (
 )
 
 // Opts returns the client options that connect as user, whose password is
-// the setting passwordKey (e.g. KAFKA_ADMIN_PASSWORD) from the environment or,
+// the setting passwordKey (e.g. KAFKA_TESTS_PASSWORD) from the environment or,
 // if unset there, from env (the parsed infra/.env). The broker's CA is read
 // from KAFKA_TEST_CA_FILE, which `make test-integration` sets.
 func Opts(t testing.TB, env map[string]string, user, passwordKey string) []kgo.Opt {
@@ -21,23 +21,33 @@ func Opts(t testing.TB, env map[string]string, user, passwordKey string) []kgo.O
 	if caFile == "" {
 		t.Fatal("KAFKA_TEST_CA_FILE isn't set; run `make test-integration`")
 	}
-	password, ok := os.LookupEnv(passwordKey)
-	if !ok {
-		password = env[passwordKey]
-	}
-	if password == "" {
-		t.Fatalf("%s isn't set; run `make up`", passwordKey)
-	}
-	opts, err := kafkaauth.Config{Username: user, Password: []byte(password), CAFile: caFile}.Opts()
+	opts, err := kafkaauth.Config{Username: user, Password: []byte(Password(t, env, passwordKey)), CAFile: caFile}.Opts()
 	if err != nil {
 		t.Fatal(err)
 	}
 	return opts
 }
 
-// Admin returns the client options that connect as the super user admin, for
-// tests that create topics or read and write as any service would.
-func Admin(t testing.TB, env map[string]string) []kgo.Opt {
+// Password returns the setting key from the environment or, if unset there,
+// from env (the parsed infra/.env).
+func Password(t testing.TB, env map[string]string, key string) string {
 	t.Helper()
-	return Opts(t, env, "admin", "KAFKA_ADMIN_PASSWORD")
+	password, ok := os.LookupEnv(key)
+	if !ok {
+		password = env[key]
+	}
+	if password == "" {
+		t.Fatalf("%s isn't set; run `make up`", key)
+	}
+	return password
+}
+
+// Tests returns the client options that connect as the integration tests'
+// user, integration-tests (#103). It may read and write the services' topics
+// as any service would, create and delete it-* topics and consumer groups,
+// and describe the workers' group (infra/kafka/init.sh), but isn't a super
+// user.
+func Tests(t testing.TB, env map[string]string) []kgo.Opt {
+	t.Helper()
+	return Opts(t, env, "integration-tests", "KAFKA_TESTS_PASSWORD")
 }

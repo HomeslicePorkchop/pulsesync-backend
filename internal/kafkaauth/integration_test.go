@@ -4,12 +4,17 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 
@@ -18,7 +23,7 @@ import (
 
 // The integration tests check, against the stack from `make up`, that Kafka
 // turns away clients without valid credentials and that each service's user
-// can only do what infra/kafka/init.sh allows (#79). Run them with
+// can only do what infra/kafka/init.sh allows (#79, #103). Run them with
 // `make test-integration`; they're skipped otherwise. Nothing they try to
 // produce is allowed, so they never write to the stack's topics.
 
@@ -50,36 +55,39 @@ func (s stack) client(t *testing.T, opts ...kgo.Opt) *kgo.Client {
 }
 
 // as returns the client options of a service's user, whose password is
-// KAFKA_<SERVICE>_PASSWORD in infra/.env.
+// KAFKA_<SERVICE>_PASSWORD in infra/.env, or of the integration tests' user.
 func (s stack) as(t *testing.T, user string) []kgo.Opt {
 	t.Helper()
+	if user == "integration-tests" {
+		return kafkaauthtest.Tests(t, s.env)
+	}
 	service := strings.TrimPrefix(user, "kafka-")
 	return kafkaauthtest.Opts(t, s.env, user, "KAFKA_"+strings.ToUpper(service)+"_PASSWORD")
 }
 
 func TestIntegrationRejectsClientsWithoutCredentials(t *testing.T) {
 	s := integrationStack(t)
-	admin := kafkaauthtest.Admin(t, s.env)
+	tests := kafkaauthtest.Tests(t, s.env)
 	// First check the right credentials work, so the failures below can't
 	// come from an unreachable broker.
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	if err := s.client(t, admin...).Ping(ctx); err != nil {
-		t.Fatalf("Ping() as admin: %v", err)
+	if err := s.client(t, tests...).Ping(ctx); err != nil {
+		t.Fatalf("Ping() as integration-tests: %v", err)
 	}
 
-	// admin[0] is the TLS option and admin[1] the SASL one (kafkaauth.Opts).
+	// tests[0] is the TLS option and tests[1] the SASL one (kafkaauth.Opts).
 	sasl := func(user, password string) kgo.Opt {
 		return kafkaauthtest.Opts(t, map[string]string{"P": password}, user, "P")[1]
 	}
 	for name, opts := range map[string][]kgo.Opt{
 		"plaintext":        nil,
-		"TLS without SASL": admin[:1],
-		"SASL without TLS": admin[1:],
-		"wrong password":   {admin[0], sasl("admin", "wrong")},
-		"unknown user":     {admin[0], sasl("nobody", "x")},
+		"TLS without SASL": tests[:1],
+		"SASL without TLS": tests[1:],
+		"wrong password":   {tests[0], sasl("integration-tests", "wrong")},
+		"unknown user":     {tests[0], sasl("nobody", "x")},
 		// The client doesn't trust the stack's CA, so it rejects the broker.
-		"untrusted broker": {kgo.DialTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}), admin[1]},
+		"untrusted broker": {kgo.DialTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}), tests[1]},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -89,11 +97,11 @@ func TestIntegrationRejectsClientsWithoutCredentials(t *testing.T) {
 			}
 		})
 	}
-	for _, user := range []string{"admin", "nobody"} {
+	for _, user := range []string{"integration-tests", "nobody"} {
 		t.Run("SASL error for "+user, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			err := s.client(t, admin[0], sasl(user, "wrong")).Ping(ctx)
+			err := s.client(t, tests[0], sasl(user, "wrong")).Ping(ctx)
 			if !errors.Is(err, kerr.SaslAuthenticationFailed) {
 				t.Errorf("Ping() error = %v, want %v", err, kerr.SaslAuthenticationFailed)
 			}
@@ -153,6 +161,9 @@ func TestIntegrationServicesConsumeOnlyTheirTopics(t *testing.T) {
 		{"workers", "alerts", false},
 		{"ingest", "device-status", false},
 		{"persist", "__consumer_offsets", false},
+		// Named topics only (#103).
+		{"kafka-ui", "__consumer_offsets", false},
+		{"integration-tests", "__consumer_offsets", false},
 	} {
 		t.Run(c.user+" from "+c.topic, func(t *testing.T) {
 			t.Parallel()
@@ -203,6 +214,132 @@ func TestIntegrationServicesJoinOnlyTheirGroup(t *testing.T) {
 		})
 	}
 }
+
+// TestIntegrationKafkaUISeesOnlyTheServicesTopics checks that the Kafka UI's
+// user can't read a topic created after its ACLs were set (#103).
+func TestIntegrationKafkaUISeesOnlyTheServicesTopics(t *testing.T) {
+	s := integrationStack(t)
+	adm := kadm.NewClient(s.client(t, kafkaauthtest.Tests(t, s.env)...))
+	topic := fmt.Sprintf("it-kafkaauth-%08x", rand.Uint32()) //nolint:gosec // a test topic name
+	if _, err := adm.CreateTopic(t.Context(), 1, 1, nil, topic); err != nil {
+		t.Fatalf("create topic %s: %v", topic, err)
+	}
+	t.Cleanup(func() { _, _ = adm.DeleteTopics(context.Background(), topic) })
+
+	cl := s.client(t, append(s.as(t, "kafka-ui"),
+		kgo.ConsumeTopics(topic),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()),
+		kgo.FetchMaxWait(500*time.Millisecond),
+	)...)
+	if err := firstFetchError(t, cl, 10*time.Second); !errors.Is(err, kerr.TopicAuthorizationFailed) {
+		t.Errorf("fetch error = %v, want %v", err, kerr.TopicAuthorizationFailed)
+	}
+}
+
+// TestIntegrationTestsUserIsLimited checks the integration tests' user can't
+// do more than its ACLs allow (#103): it may create it-* topics, but no
+// other.
+func TestIntegrationTestsUserIsLimited(t *testing.T) {
+	s := integrationStack(t)
+	adm := kadm.NewClient(s.client(t, kafkaauthtest.Tests(t, s.env)...))
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	topic := fmt.Sprintf("kafkaauth-%08x", rand.Uint32()) //nolint:gosec // a test topic name
+	resp, err := adm.CreateTopic(ctx, 1, 1, nil, topic)
+	if err == nil {
+		err = resp.Err
+	}
+	switch {
+	case err == nil:
+		// This user can't delete it either.
+		t.Errorf("created topic %s, want %v; delete it as admin with kafka-topics.sh --delete", topic, kerr.TopicAuthorizationFailed)
+	case !errors.Is(err, kerr.TopicAuthorizationFailed):
+		t.Errorf("create topic error = %v, want %v", err, kerr.TopicAuthorizationFailed)
+	}
+}
+
+// TestIntegrationAdminCantLogInOnClientListeners checks the super user admin
+// has no SCRAM password, so it can't log in on INTERNAL or EXTERNAL even
+// with its real password; only on BROKER, with PLAIN (#103). It runs Kafka's
+// own client in the broker's container, which reaches INTERNAL (kafka:9092)
+// and EXTERNAL (its port 9094, advertised as localhost:KAFKA_HOST_PORT) and
+// holds admin's password, so the test doesn't need it. The integration tests' user, logging in the same way,
+// shows the check itself works.
+func TestIntegrationAdminCantLogInOnClientListeners(t *testing.T) {
+	s := integrationStack(t)
+	// The client goes on to the address EXTERNAL advertises, which is
+	// reachable in the container only if it's the port it listens on.
+	// Compose prefers the shell's KAFKA_HOST_PORT to infra/.env's.
+	port, ok := os.LookupEnv("KAFKA_HOST_PORT")
+	if !ok {
+		port = s.env["KAFKA_HOST_PORT"]
+	}
+	if port != "" && port != "9094" {
+		t.Skipf("KAFKA_HOST_PORT is %s: EXTERNAL advertises a port the broker's container doesn't listen on", port)
+	}
+	// Not a skip: this is the only check of admin's access, and the stack
+	// it runs against is already up.
+	docker, err := exec.LookPath("docker")
+	if err != nil {
+		t.Fatal("docker isn't on PATH: this test runs Kafka's client inside the broker's container")
+	}
+	// INGEST_TEST_ENV_FILE is infra/.env, next to the compose file.
+	composeFile := filepath.Join(filepath.Dir(os.Getenv("INGEST_TEST_ENV_FILE")), "docker-compose.yml")
+	// login connects as user (with admin's password when password is
+	// empty) to addr from inside the broker's container, and returns the
+	// client's output and whether it could log in. The password is passed
+	// on stdin, never on a command line.
+	login := func(t *testing.T, user, password, addr string) (string, bool) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, docker, "compose", "-f", composeFile, "exec", "-T", "kafka", "sh", "-c", loginScript) //nolint:gosec // fixed command
+		cmd.Stdin = strings.NewReader(user + "\n" + password + "\n" + addr + "\n")
+		out, err := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		if err != nil && !errors.As(err, &exit) {
+			t.Fatalf("docker compose exec: %v; output:\n%s", err, out)
+		}
+		return string(out), err == nil
+	}
+	testsPassword := kafkaauthtest.Password(t, s.env, "KAFKA_TESTS_PASSWORD")
+	for _, listener := range []struct{ name, addr string }{{"INTERNAL", "kafka:9092"}, {"EXTERNAL", "localhost:9094"}} {
+		t.Run(listener.name, func(t *testing.T) {
+			t.Parallel()
+			if out, ok := login(t, "integration-tests", testsPassword, listener.addr); !ok {
+				t.Fatalf("integration-tests can't log in on %s, so the check doesn't work; output:\n%s", listener.addr, out)
+			}
+			out, ok := login(t, "admin", "", listener.addr)
+			if ok {
+				t.Errorf("admin logged in on %s, want it refused", listener.addr)
+			} else if !strings.Contains(out, "SaslAuthenticationException") {
+				t.Errorf("admin on %s failed, but not to log in; output:\n%s", listener.addr, out)
+			}
+		})
+	}
+}
+
+// loginScript reads a user, a password (admin's if empty, from the broker's
+// environment or PULSESYNC_ADMIN_PASSWORD_FILE) and a broker address from
+// stdin, and exits 0 if Kafka's client can log in there with SCRAM-SHA-512
+// over TLS. Passwords are letters and digits only (.env.example). Without
+// admin's real password the check would pass whatever admin's access, so
+// the script fails differently then.
+const loginScript = `set -eu
+read -r user; read -r password; read -r addr
+if [ -z "$password" ]; then
+	password=${PULSESYNC_ADMIN_PASSWORD:-}
+	[ -n "$password" ] || [ -z "${PULSESYNC_ADMIN_PASSWORD_FILE:-}" ] || password=$(cat "$PULSESYNC_ADMIN_PASSWORD_FILE")
+	[ -n "$password" ] || { echo "no admin password in the broker's container" >&2; exit 3; }
+fi
+umask 077
+f=$(mktemp)
+trap 'rm -f "$f"' EXIT
+printf '%s\n' security.protocol=SASL_SSL sasl.mechanism=SCRAM-SHA-512 ssl.truststore.type=PEM \
+	ssl.truststore.location=/etc/kafka/tls/ca.pem \
+	"sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required username=\"$user\" password=\"$password\";" >"$f"
+/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server "$addr" --command-config "$f" >/dev/null
+`
 
 // firstFetchError polls cl for up to wait and returns the first error it
 // reports, or nil if there's none.

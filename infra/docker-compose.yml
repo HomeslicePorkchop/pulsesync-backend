@@ -99,7 +99,10 @@ services:
       - *kafka-tls
       - *kafka-admin
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9095 --command-config /etc/kafka/pulsesync/admin.properties >/dev/null 2>&1"]
+      # admin.properties reads admin's password from PULSESYNC_ADMIN_PASSWORD,
+      # or from the file PULSESYNC_ADMIN_PASSWORD_FILE names (README.md), not
+      # both.
+      test: ["CMD-SHELL", "if [ -n \"$${PULSESYNC_ADMIN_PASSWORD_FILE:-}\" ]; then if [ -n \"$${PULSESYNC_ADMIN_PASSWORD:-}\" ]; then echo 'set PULSESYNC_ADMIN_PASSWORD or PULSESYNC_ADMIN_PASSWORD_FILE, not both' >&2; exit 1; fi; PULSESYNC_ADMIN_PASSWORD=$$(cat \"$$PULSESYNC_ADMIN_PASSWORD_FILE\") || exit 1; export PULSESYNC_ADMIN_PASSWORD; fi; /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9095 --command-config /etc/kafka/pulsesync/admin.properties >/dev/null 2>&1"]
       interval: 5s
       timeout: 10s
       retries: 24
@@ -110,7 +113,7 @@ services:
   # because `up --wait` treats any container that exits as a failure.
 
   # Creates the topics, then sets the SCRAM users' passwords and the ACLs
-  # (kafka/init.sh), then exits. Safe to re-run.
+  # (kafka/init.sh), removing any it doesn't list, then exits. Safe to re-run.
   kafka-init:
     profiles: [init]
     image: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
@@ -128,6 +131,8 @@ services:
       KAFKA_ALERTS_PASSWORD: ${KAFKA_ALERTS_PASSWORD:?}
       KAFKA_API_PASSWORD: ${KAFKA_API_PASSWORD:?}
       KAFKA_UI_PASSWORD: ${KAFKA_UI_PASSWORD:?}
+      # Empty: no user for the integration tests (#103).
+      KAFKA_TESTS_PASSWORD: ${KAFKA_TESTS_PASSWORD:-}
     volumes:
       - *kafka-ca
       - *kafka-admin
@@ -532,8 +537,8 @@ services:
   # No authentication and any Host header is accepted, so a DNS-rebinding web
   # page could read or write topics (#78). Opt-in only (profile "debug", see
   # infra/README.md), with synthetic data on localhost (#17); never deploy it
-  # to a shared environment. Its Kafka user may read every topic but not
-  # write or join a group (#79).
+  # to a shared environment. Its Kafka user may read the services' topics but
+  # not write or join a group (#79, #103).
   kafka-ui:
     profiles: [debug]
     image: redpandadata/console:v3.15.0@sha256:aa055a971965606f89c00cc2367e38c95f93f0cb3a4ff96701cbb117af8e23f8

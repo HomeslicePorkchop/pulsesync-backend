@@ -32,7 +32,7 @@ import (
 // every instance: no metrics port is published, so persist can be scaled.
 type stack struct {
 	brokers []string
-	// auth connects to Kafka as admin.
+	// auth connects to Kafka as the integration tests' user.
 	auth    []kgo.Opt
 	kafka   *kgo.Client
 	db      *pgxpool.Pool
@@ -72,7 +72,7 @@ func integrationStack(t *testing.T) stack {
 		t.Fatal("connect to TimescaleDB failed")
 	}
 	t.Cleanup(db.Close)
-	auth := kafkaauthtest.Admin(t, env)
+	auth := kafkaauthtest.Tests(t, env)
 	kafka, err := kgo.NewClient(append(auth, kgo.SeedBrokers(strings.Split(brokers, ",")...), kgo.DefaultProduceTopic(Topic))...)
 	if err != nil {
 		t.Fatal(err)

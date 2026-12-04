@@ -70,7 +70,7 @@ func ForgetDevices(t testing.TB, env map[string]string, devices ...string) {
 		t.Logf("WORKERS_TEST_REDIS_ADDR or KAFKA_TEST_BROKERS isn't set: the workers' state for %v won't be removed", devices)
 		return
 	}
-	cl, err := kgo.NewClient(append(kafkaauthtest.Admin(t, env), kgo.SeedBrokers(strings.Split(brokers, ",")...))...)
+	cl, err := kgo.NewClient(append(kafkaauthtest.Tests(t, env), kgo.SeedBrokers(strings.Split(brokers, ",")...))...)
 	if err != nil {
 		t.Fatal(err)
 	}

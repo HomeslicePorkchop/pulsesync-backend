@@ -11,6 +11,7 @@ func TestLoadConfig(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://u:SECRETPW@db/x")
 	t.Setenv("KAFKA_SASL_USERNAME", "svc")
 	t.Setenv("KAFKA_SASL_PASSWORD", "SECRETPW")
+	t.Setenv("KAFKA_TLS_CA_FILE", "/etc/kafka/tls/ca.pem")
 	// Exactly the minimum length, with a marker to look for in the output.
 	t.Setenv("INGEST_GATEWAY_KEY", "GATEWAYKEY"+strings.Repeat("k", minGatewayKeyLen-len("GATEWAYKEY")))
 	for _, k := range []string{"INGEST_ADDR", "INGEST_METRICS_ADDR", "KAFKA_BROKERS", "INGEST_MAX_SKEW", "INGEST_REGISTRY_REFRESH"} {
@@ -50,6 +51,7 @@ func TestLoadConfigErrors(t *testing.T) {
 			t.Setenv("DATABASE_URL", "postgres://db/x")
 			t.Setenv("KAFKA_SASL_USERNAME", "svc")
 			t.Setenv("KAFKA_SASL_PASSWORD", "SECRETPW")
+			t.Setenv("KAFKA_TLS_CA_FILE", "/etc/kafka/tls/ca.pem")
 			t.Setenv("INGEST_GATEWAY_KEY", strings.Repeat("k", minGatewayKeyLen))
 			t.Setenv("INGEST_MAX_SKEW", "")
 			t.Setenv("INGEST_REGISTRY_REFRESH", "")

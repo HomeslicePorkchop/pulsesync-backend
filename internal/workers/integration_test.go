@@ -35,7 +35,7 @@ import (
 // skipped otherwise.
 type stack struct {
 	brokers []string
-	// auth connects to Kafka as admin.
+	// auth connects to Kafka as the integration tests' user.
 	auth  []kgo.Opt
 	kafka *kgo.Client
 	rdb   *redis.Client
@@ -64,7 +64,7 @@ func integrationStack(t *testing.T) stack {
 	if err := rdb.Ping(t.Context()).Err(); err != nil {
 		t.Fatalf("connect to Redis: %v", err)
 	}
-	auth := kafkaauthtest.Admin(t, env)
+	auth := kafkaauthtest.Tests(t, env)
 	kafka, err := kgo.NewClient(append(auth, kgo.SeedBrokers(strings.Split(brokers, ",")...), kgo.DefaultProduceTopic(Topic))...)
 	if err != nil {
 		t.Fatal(err)

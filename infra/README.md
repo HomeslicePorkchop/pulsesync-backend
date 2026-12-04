@@ -21,7 +21,7 @@ All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash wi
 | Kong (DB-less) | `kong` | 8000 proxy | Routes `POST /v1/telemetry` to ingest, with fleet API keys and rate limiting, and relays the dashboard's API and live feed to `api` (see [Kong](#kong) below). The admin API isn't published (it has no auth and accepts cross-origin requests); inspect it from inside the container (see below). |
 | Prometheus | `prom/prometheus` | 9090 | Scrape config in `prometheus/prometheus.yml`; 7-day retention. |
 | Grafana | `grafana/grafana` | 3000 | Log in as `admin` / `GRAFANA_ADMIN_PASSWORD`. The "PulseSync stack overview" and "PulseSync alert latency" dashboards are provisioned from `grafana/dashboards/`. |
-| Kafka UI (Redpanda Console) | `redpandadata/console` | 8080 | Browse topics and messages. Not started by `make up`; opt-in only (see [Kafka UI](#kafka-ui)). Its Kafka user `kafka-ui` can read every topic but not write. |
+| Kafka UI (Redpanda Console) | `redpandadata/console` | 8080 | Browse topics and messages. Not started by `make up`; opt-in only (see [Kafka UI](#kafka-ui)). Its Kafka user `kafka-ui` can read the services' topics but not write. |
 | Ingest | built from `cmd/ingest` | none | `POST /v1/telemetry` on 8081, served only for requests Kong forwards (see [Kong](#kong)). `/metrics` and `/healthz` on 9101 inside the compose network only, so ingest can be scaled (see [Scaling ingest and the API](#scaling-ingest-and-the-api)); Prometheus scrapes every instance as job `ingest`. |
 | Persist | built from `cmd/persist` | none | Stores every frame from `telemetry` in TimescaleDB (consumer group `persist`). `/metrics` and `/healthz` on 9102 inside the compose network only, so persist can be scaled; Prometheus scrapes every instance as job `persist`. |
 | API | built from `cmd/api` | none | The read/config REST API and live WebSocket feed (see [API](#api) below), on 8082, reachable only through Kong. `/metrics` and `/healthz` on 9104 inside the compose network only, so the API can be scaled; Prometheus scrapes every instance as job `api`. |
@@ -353,12 +353,51 @@ Kafka turns away any client without a valid user and password, and each service'
   | `workers` | `KAFKA_WORKERS_PASSWORD` | read `telemetry` in group `workers`; write `alerts`, `alert-clears` and `device-status` |
   | `alerts` | `KAFKA_ALERTS_PASSWORD` | read `alerts` in group `alerts` |
   | `api` | `KAFKA_API_PASSWORD` | read `telemetry`, `alerts`, `alert-clears` and `device-status`, without a group |
-  | `kafka-ui` | `KAFKA_UI_PASSWORD` | read and describe every topic, describe every group and the cluster |
-  | `admin` | `KAFKA_ADMIN_PASSWORD` | anything (super user): `kafka-init`, the healthcheck and the integration tests |
+  | `kafka-ui` | `KAFKA_UI_PASSWORD` | read and describe the four topics above, describe groups `persist`, `workers` and `alerts` and the cluster; not `__consumer_offsets` or any topic added later |
+  | `integration-tests` | `KAFKA_TESTS_PASSWORD` | read and write the four topics above; create, delete, read and write topics named `it-*`; join and delete groups named `it-*`; describe group `workers`. Only exists where `KAFKA_TESTS_PASSWORD` isn't empty |
+  | `admin` | `KAFKA_ADMIN_PASSWORD` | anything (super user), but only on `BROKER` (PLAIN): `kafka-init`, the healthcheck and the broker itself. It has no SCRAM password, so it can't log in on `INTERNAL` or `EXTERNAL` |
 
-  The ACLs are in [`kafka/init.sh`](kafka/init.sh). A service given another group (`PERSIST_GROUP`, `WORKERS_GROUP`, `ALERTS_GROUP`) can't join it without a matching ACL. `kafka-init` only adds ACLs: to take one away, remove it with `kafka-acls.sh --remove` as well as from `init.sh`.
+  The ACLs are in [`kafka/init.sh`](kafka/init.sh). A service given another group (`PERSIST_GROUP`, `WORKERS_GROUP`, `ALERTS_GROUP`) can't join it without a matching ACL.
+- **`init.sh` is the whole list (#103).** On every `make up`, `kafka-init` adds what `init.sh` lists, then removes every SCRAM user and every ALLOW ACL on the broker that it doesn't list, printing each one (`Removed Kafka user …`, `Removed Kafka ACL: …`). DENY ACLs added by hand are kept (`Kept Kafka ACL: …`), since they only take access away, e.g. to block a leaked user at once. So to retire a user or take away an ACL, delete it from `init.sh` and run `make up`. Anything added by hand with `kafka-configs.sh` or `kafka-acls.sh` is removed the same way: add it to `init.sh` instead. If the broker's listing doesn't show everything `init.sh` just set, `kafka-init` stops before removing anything; if it finds an ACL it can't remove, it removes the rest and then fails.
+- **Passwords from files.** Instead of the variables in `infra/.env`, each password can come from a file, such as a Docker secret or one written from a secret manager, so it isn't in the container's environment (`docker inspect`, `/proc/<pid>/environ`). `make up` keeps using the variables. A file holds only the password; the services and `kafka-init` ignore a trailing newline, the broker doesn't, so write it with `printf '%s'`.
+  - **Services:** `KAFKA_SASL_PASSWORD_FILE`, with `KAFKA_SASL_PASSWORD` set to empty (compose sets it; setting both is an error).
+  - **`kafka-init`:** `<NAME>_FILE` for each password `<NAME>` it reads, with `<NAME>` set to empty, e.g. `KAFKA_INGEST_PASSWORD_FILE`, and `PULSESYNC_ADMIN_PASSWORD_FILE` for admin's. A password that isn't letters and digits only is refused.
+  - **The broker:** Kafka's own config provider reads admin's password from a file named after it in a directory. Set `KAFKA_CONFIG_PROVIDERS: dir` and `KAFKA_CONFIG_PROVIDERS_DIR_CLASS: org.apache.kafka.common.config.provider.DirectoryConfigProvider`, and in both `KAFKA_LISTENER_NAME_BROKER_PLAIN_SASL_JAAS_CONFIG` and `KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG` replace both passwords with `$${dir:/run/secrets:kafka_admin_password}` (`$$` keeps compose from reading it as a variable). `KAFKA_SSL_KEY_PASSWORD` can be read the same way. For the healthcheck, set `PULSESYNC_ADMIN_PASSWORD_FILE: /run/secrets/kafka_admin_password` and `PULSESYNC_ADMIN_PASSWORD` to empty.
+
+  `docker-compose.yml` passes the variables, so switch with an override file that mounts the secrets and blanks the variables, e.g. `docker compose -f infra/docker-compose.yml -f secrets.yml up`, with in `secrets.yml` (ingest shown; the other services and their `kafka-init` settings follow the same pattern):
+
+  ```yaml
+  secrets:
+    kafka_admin_password: {file: /srv/pulsesync/secrets/kafka_admin_password}
+    kafka_ingest_password: {file: /srv/pulsesync/secrets/kafka_ingest_password}
+  services:
+    kafka:
+      secrets: [kafka_admin_password]
+      environment:
+        KAFKA_CONFIG_PROVIDERS: dir
+        KAFKA_CONFIG_PROVIDERS_DIR_CLASS: org.apache.kafka.common.config.provider.DirectoryConfigProvider
+        KAFKA_LISTENER_NAME_BROKER_PLAIN_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="$${dir:/run/secrets:kafka_admin_password}" user_admin="$${dir:/run/secrets:kafka_admin_password}";
+        KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="$${dir:/run/secrets:kafka_admin_password}" user_admin="$${dir:/run/secrets:kafka_admin_password}";
+        PULSESYNC_ADMIN_PASSWORD: ""
+        PULSESYNC_ADMIN_PASSWORD_FILE: /run/secrets/kafka_admin_password
+    kafka-init:
+      secrets: [kafka_admin_password, kafka_ingest_password]
+      environment:
+        PULSESYNC_ADMIN_PASSWORD: ""
+        PULSESYNC_ADMIN_PASSWORD_FILE: /run/secrets/kafka_admin_password
+        KAFKA_INGEST_PASSWORD: ""
+        KAFKA_INGEST_PASSWORD_FILE: /run/secrets/kafka_ingest_password
+    ingest:
+      secrets: [kafka_ingest_password]
+      environment:
+        KAFKA_SASL_PASSWORD: ""
+        KAFKA_SASL_PASSWORD_FILE: /run/secrets/kafka_ingest_password
+  ```
+
+  Compose still checks the base file's required variables (`${KAFKA_ADMIN_PASSWORD:?}` etc.) even where the override replaces their values, so set each to a placeholder such as `unused` instead of the password; every container that would get it must then be overridden as above. A `file:` secret keeps the file's own owner and mode, so give it to the user of the containers that read it, mode `0400` or `0440` with a group, never world-readable: uid 65532 (`nonroot`) for the services, the Kafka image's user (`docker compose exec kafka id -u`) for the broker and `kafka-init`. A secret can also come from a variable (`{environment: KAFKA_ADMIN_PASSWORD}`), which keeps it out of the containers' environment but not out of the host's.
+- **TLS is required of every client.** The services won't start without `KAFKA_TLS_CA_FILE`, so they never fall back to trusting any public CA for the broker's name (#103).
 - **Running a service on the host**, e.g. `go run ./cmd/persist`, set `KAFKA_BROKERS=localhost:9094`, `KAFKA_TLS_CA_FILE=infra/kafka-tls/ca.pem`, `KAFKA_SASL_USERNAME=persist` and `KAFKA_SASL_PASSWORD` to `KAFKA_PERSIST_PASSWORD` from `infra/.env`.
-- **Integration tests** connect as `admin`, which can log in on every listener and do anything, and they write test data to the real topics. Only run `make test-integration` against a local stack, never a shared one.
+- **Integration tests** connect as `integration-tests`, which may write to the real topics, and they write test data there. Only run `make test-integration` against a local stack, never a shared one, and leave `KAFKA_TESTS_PASSWORD` empty in a shared deployment's settings, so the user isn't created there (an existing one is removed).
 - **Admin tools.** Kafka's command-line tools in the `kafka` container connect as `admin` with `--bootstrap-server kafka:9095 --command-config /etc/kafka/pulsesync/admin.properties`, e.g. `kafka-acls.sh ... --list`.
 
 ## Database migrations
