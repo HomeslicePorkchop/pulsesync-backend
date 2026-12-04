@@ -24,7 +24,8 @@ WORKERS_TEST_REDIS_ADDR ?= 127.0.0.1:6379
 WORKERS_TEST_PROMETHEUS_URL ?= http://127.0.0.1:9090
 KAFKA_TEST_BROKERS      ?= 127.0.0.1:9094
 # The CA of Kafka's TLS certificate, created by `make up`. The tests connect
-# as admin, with the password from infra/.env (#79).
+# as the user integration-tests, with KAFKA_TESTS_PASSWORD from infra/.env
+# (#79, #103).
 KAFKA_TEST_CA_FILE      ?= $(CURDIR)/infra/kafka-tls/ca.pem
 API_TEST_URL            ?= http://127.0.0.1:8000
 

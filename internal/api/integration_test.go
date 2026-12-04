@@ -40,7 +40,7 @@ type stack struct {
 	db      *pgxpool.Pool
 	dsn     string
 	brokers []string
-	// auth connects to Kafka as admin, apiAuth as the API.
+	// auth connects to Kafka as the integration tests' user, apiAuth as the API.
 	auth, apiAuth []kgo.Opt
 	kafka         *kgo.Client
 	// apiURL is the api container through Kong (#25).
@@ -88,7 +88,7 @@ func integrationStack(t *testing.T) stack {
 		t.Fatal("connect to TimescaleDB failed")
 	}
 	t.Cleanup(db.Close)
-	auth := kafkaauthtest.Admin(t, env)
+	auth := kafkaauthtest.Tests(t, env)
 	kafka, err := kgo.NewClient(append(auth, kgo.SeedBrokers(strings.Split(brokers, ",")...))...)
 	if err != nil {
 		t.Fatal(err)

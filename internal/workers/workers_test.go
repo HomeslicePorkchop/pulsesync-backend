@@ -206,6 +206,7 @@ func TestLoadConfig(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://u:dbsecret@db/x")
 	t.Setenv("KAFKA_SASL_USERNAME", "svc")
 	t.Setenv("KAFKA_SASL_PASSWORD", "SECRETPW")
+	t.Setenv("KAFKA_TLS_CA_FILE", "/etc/kafka/tls/ca.pem")
 	for _, k := range []string{"WORKERS_METRICS_ADDR", "KAFKA_BROKERS", "WORKERS_GROUP", "REDIS_ADDR", "WORKERS_BATCH_SIZE", "WORKERS_WINDOW",
 		"WORKERS_MAX_SKEW", "WORKERS_THRESHOLDS_REFRESH", "WORKERS_ALERT_MAX_AGE", "WORKERS_ALERT_CLEAR_AFTER", "WORKERS_HEARTBEAT_TIMEOUT", "WORKERS_HEARTBEAT_INTERVAL", "WORKERS_HEARTBEAT_MAX_LAG"} {
 		t.Setenv(k, "")
@@ -248,6 +249,7 @@ func TestLoadConfigRejectsBadValues(t *testing.T) {
 			t.Setenv("DATABASE_URL", "postgres://db")
 			t.Setenv("KAFKA_SASL_USERNAME", "svc")
 			t.Setenv("KAFKA_SASL_PASSWORD", "SECRETPW")
+			t.Setenv("KAFKA_TLS_CA_FILE", "/etc/kafka/tls/ca.pem")
 			t.Setenv(env[0], env[1])
 			if _, err := LoadConfig(); err == nil {
 				t.Errorf("%s=%q was accepted", env[0], env[1])

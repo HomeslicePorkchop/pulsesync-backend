@@ -32,12 +32,46 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
+func TestLoadConfigPasswordFile(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "password")
+	if err := os.WriteFile(file, []byte("SECRETPW\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KAFKA_SASL_USERNAME", "persist")
+	t.Setenv("KAFKA_SASL_PASSWORD", "")
+	t.Setenv("KAFKA_SASL_PASSWORD_FILE", file)
+	t.Setenv("KAFKA_TLS_CA_FILE", "/etc/kafka/tls/ca.pem")
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cfg.Password) != "SECRETPW" {
+		t.Errorf("Password = %q, want the file's contents without the newline", cfg.Password)
+	}
+}
+
 func TestLoadConfigErrors(t *testing.T) {
+	dir := t.TempDir()
+	empty := filepath.Join(dir, "empty")
+	if err := os.WriteFile(empty, []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ok := map[string]string{
+		"KAFKA_SASL_USERNAME": "persist", "KAFKA_SASL_PASSWORD": "pw", "KAFKA_SASL_PASSWORD_FILE": "",
+		"KAFKA_TLS_CA_FILE": "/etc/kafka/tls/ca.pem",
+	}
 	for name, env := range map[string]map[string]string{
-		"no username": {"KAFKA_SASL_USERNAME": "", "KAFKA_SASL_PASSWORD": "pw"},
-		"no password": {"KAFKA_SASL_USERNAME": "persist", "KAFKA_SASL_PASSWORD": ""},
+		"no username":            {"KAFKA_SASL_USERNAME": ""},
+		"no password":            {"KAFKA_SASL_PASSWORD": ""},
+		"no CA file":             {"KAFKA_TLS_CA_FILE": " "},
+		"password and file":      {"KAFKA_SASL_PASSWORD_FILE": empty},
+		"missing password file":  {"KAFKA_SASL_PASSWORD": "", "KAFKA_SASL_PASSWORD_FILE": filepath.Join(dir, "missing")},
+		"password file is empty": {"KAFKA_SASL_PASSWORD": "", "KAFKA_SASL_PASSWORD_FILE": empty},
 	} {
 		t.Run(name, func(t *testing.T) {
+			for k, v := range ok {
+				t.Setenv(k, v)
+			}
 			for k, v := range env {
 				t.Setenv(k, v)
 			}
@@ -50,8 +84,8 @@ func TestLoadConfigErrors(t *testing.T) {
 
 func TestOpts(t *testing.T) {
 	cfg := Config{Username: "persist", Password: []byte("pw")}
-	if opts, err := cfg.Opts(); err != nil || len(opts) != 2 {
-		t.Errorf("Opts() without a CA file = %d options, %v; want 2, nil", len(opts), err)
+	if _, err := cfg.Opts(); err == nil {
+		t.Error("Opts() without a CA file: error = nil, want error")
 	}
 
 	dir := t.TempDir()

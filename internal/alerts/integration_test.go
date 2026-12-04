@@ -40,7 +40,7 @@ import (
 // otherwise.
 type stack struct {
 	brokers []string
-	// auth connects to Kafka as admin.
+	// auth connects to Kafka as the integration tests' user.
 	auth  []kgo.Opt
 	topic string
 	kafka *kgo.Client
@@ -89,7 +89,7 @@ func integrationStack(t *testing.T) stack {
 	// by `make up`) and other packages' tests never see their alerts, and
 	// they never see anyone else's.
 	topic := fmt.Sprintf("it-alerts-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
-	auth := kafkaauthtest.Admin(t, env)
+	auth := kafkaauthtest.Tests(t, env)
 	kafka, err := kgo.NewClient(append(auth, kgo.SeedBrokers(strings.Split(brokers, ",")...), kgo.DefaultProduceTopic(topic))...)
 	if err != nil {
 		t.Fatal(err)

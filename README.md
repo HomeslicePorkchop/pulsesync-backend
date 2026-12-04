@@ -36,7 +36,7 @@ make docker  # build a container image per service
 
 Services read `LOG_LEVEL` (`debug`, `info`, `warn`, `error`; default `info`) and log JSON to stdout. Logs redact secrets, vitals and personal details and hash patient/device IDs, but they're still sensitive: read the rules in [docs/logging.md](docs/logging.md) before logging anything about patients. Set `LOG_HASH_KEY` (32+ characters, the same for every service) so ID hashes match across services.
 
-Services connect to Kafka over TLS, logging in with SASL/SCRAM-SHA-512 as their own Kafka user, and may only use their own topics and consumer group: `KAFKA_SASL_USERNAME` and `KAFKA_SASL_PASSWORD` (both required), and `KAFKA_TLS_CA_FILE` (the CA that signed the brokers' certificates; default: the system's CAs). See [Kafka security](infra/README.md#kafka-security).
+Services connect to Kafka over TLS, logging in with SASL/SCRAM-SHA-512 as their own Kafka user, and may only use their own topics and consumer group: `KAFKA_SASL_USERNAME` and `KAFKA_SASL_PASSWORD` (or `KAFKA_SASL_PASSWORD_FILE`, a file holding it, e.g. a Docker secret), and `KAFKA_TLS_CA_FILE` (the CA that signed the brokers' certificates), all required. See [Kafka security](infra/README.md#kafka-security).
 
 ### Ingest
 
