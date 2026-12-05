@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +32,7 @@ import (
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/alertsig"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/promtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
 
@@ -640,12 +640,12 @@ func TestIntegrationThresholdEdits(t *testing.T) {
 // can't make the test pass on its own).
 func TestIntegrationWorkersApplyEditsAtOnce(t *testing.T) {
 	s := integrationStack(t)
-	promURL := os.Getenv("WORKERS_TEST_PROMETHEUS_URL")
+	promURL := os.Getenv("TEST_PROMETHEUS_URL")
 	if promURL == "" {
-		t.Skip("WORKERS_TEST_PROMETHEUS_URL isn't set; can't check the workers were notified")
+		t.Skip("TEST_PROMETHEUS_URL isn't set; can't check the workers were notified")
 	}
 	// A scrape taken after now includes every notification so far.
-	notifiedBefore := notifiedTotal(t, promURL, time.Now())
+	notifiedBefore := promtest.Metric(t, promURL, "workers", "workers_thresholds_notified_total")
 	patient, _, device := s.testPatient(t)
 	// The running workers get the frames too (#106).
 	workerstest.ForgetDevices(t, s.env, device)
@@ -695,58 +695,13 @@ func TestIntegrationWorkersApplyEditsAtOnce(t *testing.T) {
 				t.Errorf("alert = %v, want SpO2 92 below the edited 95", got)
 			}
 			t.Logf("alert %s after the edit", time.Since(edited).Round(time.Millisecond))
-			if n := notifiedTotal(t, promURL, time.Now()); n <= notifiedBefore {
+			if n := promtest.Metric(t, promURL, "workers", "workers_thresholds_notified_total"); n <= notifiedBefore {
 				t.Errorf("workers_thresholds_notified_total = %v, was %v before the edit: the alert came from an interval reload, not the notification", n, notifiedBefore)
 			}
 			return
 		}
 	}
 	t.Fatal("no critical alert under the edited bound within 9 s of the edit: the workers didn't reload on the notification")
-}
-
-// notifiedTotal waits for Prometheus to scrape the workers after since (it
-// scrapes every 5 s) and returns their workers_thresholds_notified_total.
-func notifiedTotal(t *testing.T, promURL string, since time.Time) float64 {
-	t.Helper()
-	query := func(q string) (float64, bool) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, promURL+"/api/v1/query?query="+url.QueryEscape(q), nil) //nolint:gosec // test URL from the environment
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp, err := http.DefaultClient.Do(req) //nolint:gosec // test URL from the environment
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		var body struct {
-			Data struct {
-				Result []struct {
-					Value [2]any `json:"value"`
-				} `json:"result"`
-			} `json:"data"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-			t.Fatal(err)
-		}
-		if len(body.Data.Result) == 0 {
-			return 0, false
-		}
-		v, _ := body.Data.Result[0].Value[1].(string)
-		f, err := strconv.ParseFloat(v, 64)
-		return f, err == nil
-	}
-	const series = "sum(workers_thresholds_notified_total)"
-	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
-		if at, ok := query("min(timestamp(workers_thresholds_notified_total))"); ok && at > float64(since.UnixMilli())/1000 {
-			if v, ok := query(series); ok {
-				return v
-			}
-		}
-	}
-	t.Fatal("Prometheus hasn't scraped the workers' workers_thresholds_notified_total in 20 s")
-	return 0
 }
 
 func TestIntegrationHistory(t *testing.T) {

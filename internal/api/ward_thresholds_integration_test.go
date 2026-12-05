@@ -206,8 +206,8 @@ func TestIntegrationWardThresholds(t *testing.T) {
 // their new ward's soon after they move (#46).
 func TestIntegrationWorkersApplyWardDefaults(t *testing.T) {
 	s := integrationStack(t)
-	if os.Getenv("WORKERS_TEST_PROMETHEUS_URL") == "" {
-		t.Skip("WORKERS_TEST_PROMETHEUS_URL isn't set; the workers aren't part of this run")
+	if os.Getenv("TEST_PROMETHEUS_URL") == "" {
+		t.Skip("TEST_PROMETHEUS_URL isn't set; the workers aren't part of this run")
 	}
 	patient, ward, device := s.testPatient(t)
 	mover, _, moverDevice := s.testPatient(t)

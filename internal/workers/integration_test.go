@@ -2,16 +2,12 @@ package workers
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
-	"net/http"
-	"net/url"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -26,6 +22,7 @@ import (
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/promtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
 
@@ -70,7 +67,7 @@ func integrationStack(t *testing.T) stack {
 		t.Fatal(err)
 	}
 	t.Cleanup(kafka.Close)
-	return stack{brokers: strings.Split(brokers, ","), auth: auth, kafka: kafka, rdb: rdb, promURL: os.Getenv("WORKERS_TEST_PROMETHEUS_URL"), env: env}
+	return stack{brokers: strings.Split(brokers, ","), auth: auth, kafka: kafka, rdb: rdb, promURL: os.Getenv("TEST_PROMETHEUS_URL"), env: env}
 }
 
 // readEnvFile parses KEY=value lines, ignoring comments and blank lines.
@@ -267,7 +264,7 @@ func TestIntegrationWorkersWindowEveryFrameOnce(t *testing.T) {
 		t.Fatalf("%d readings in the window, want the 5 distinct frames", n)
 	}
 	if s.promURL == "" {
-		t.Skip("WORKERS_TEST_PROMETHEUS_URL isn't set; can't check that the duplicate was counted")
+		t.Skip("TEST_PROMETHEUS_URL isn't set; can't check that the duplicate was counted")
 	}
 	deadline := time.Now().Add(20 * time.Second) // scraped every 5 s
 	for s.duplicates(t) < before+1 && time.Now().Before(deadline) {
@@ -278,37 +275,16 @@ func TestIntegrationWorkersWindowEveryFrameOnce(t *testing.T) {
 	}
 }
 
-// duplicates returns sum(workers_frames_duplicate_total) from Prometheus, or
-// 0 without Prometheus.
+// duplicates returns sum(workers_frames_duplicate_total) from Prometheus as of
+// a scrape of every workers instance that started after the call (see
+// promtest.Metric), so each call takes up to a scrape interval; or 0 without
+// Prometheus.
 func (s stack) duplicates(t *testing.T) float64 {
 	t.Helper()
 	if s.promURL == "" {
 		return 0
 	}
-	resp, err := http.Get(s.promURL + "/api/v1/query?query=" + url.QueryEscape("sum(workers_frames_duplicate_total)")) //nolint:gosec,noctx // test URL from the environment
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	var body struct {
-		Data struct {
-			Result []struct {
-				Value [2]any `json:"value"`
-			} `json:"result"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatal(err)
-	}
-	if len(body.Data.Result) == 0 {
-		return 0
-	}
-	v, _ := body.Data.Result[0].Value[1].(string)
-	f, err := strconv.ParseFloat(v, 64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return f
+	return promtest.Metric(t, s.promURL, "workers", "workers_frames_duplicate_total")
 }
 
 // TestIntegrationCommitsOnlyWrittenBatches runs the consumer loop against the

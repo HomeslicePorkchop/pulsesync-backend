@@ -2,14 +2,11 @@ package persist
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
-	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +22,7 @@ import (
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/promtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
 
@@ -46,8 +44,8 @@ type stack struct {
 
 func integrationStack(t *testing.T) stack {
 	t.Helper()
-	brokers, promURL, envFile := os.Getenv("KAFKA_TEST_BROKERS"), os.Getenv("PERSIST_TEST_PROMETHEUS_URL"), os.Getenv("INGEST_TEST_ENV_FILE")
-	for name, v := range map[string]string{"KAFKA_TEST_BROKERS": brokers, "PERSIST_TEST_PROMETHEUS_URL": promURL, "INGEST_TEST_ENV_FILE": envFile} {
+	brokers, promURL, envFile := os.Getenv("KAFKA_TEST_BROKERS"), os.Getenv("TEST_PROMETHEUS_URL"), os.Getenv("INGEST_TEST_ENV_FILE")
+	for name, v := range map[string]string{"KAFKA_TEST_BROKERS": brokers, "TEST_PROMETHEUS_URL": promURL, "INGEST_TEST_ENV_FILE": envFile} {
 		if v == "" {
 			t.Skipf("%s isn't set: these tests need the stack from `make up`; run `make test-integration`", name)
 		}
@@ -99,31 +97,7 @@ func integrationStack(t *testing.T) stack {
 // query runs an instant PromQL query that returns at most one series, and
 // returns its value; ok is false if it returned none.
 func (s stack) query(q string) (v float64, ok bool, err error) {
-	resp, err := http.Get(s.promURL + "/api/v1/query?query=" + url.QueryEscape(q)) //nolint:gosec,noctx // test URL from the environment
-	if err != nil {
-		return 0, false, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	var body struct {
-		Data struct {
-			Result []struct {
-				Value [2]any `json:"value"`
-			} `json:"result"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return 0, false, err
-	}
-	switch len(body.Data.Result) {
-	case 0:
-		return 0, false, nil
-	case 1:
-	default:
-		return 0, false, fmt.Errorf("%s returned %d series, want one", q, len(body.Data.Result))
-	}
-	str, _ := body.Data.Result[0].Value[1].(string)
-	v, err = strconv.ParseFloat(str, 64)
-	return v, err == nil, err
+	return promtest.Query(context.Background(), s.promURL, q)
 }
 
 // readEnvFile parses KEY=value lines, ignoring comments and blank lines.
@@ -170,37 +144,11 @@ func (s stack) rows(t *testing.T, device string, want int) int {
 }
 
 // metric returns sample, a PromQL selector, summed over the persist instances
-// Prometheus scrapes (0 if absent), as of a scrape of each that started after
-// the call: so it counts every record they handled before it. The instances
-// must stay the same for the length of a test: one Prometheus hasn't found yet
-// isn't counted, and one removed takes its counts with it.
+// Prometheus scrapes, as of a scrape of each that started after the call (see
+// promtest.Metric).
 func (s stack) metric(t *testing.T, sample string) float64 {
 	t.Helper()
-	// Prometheus's clock, which its scrape times are on, not this machine's
-	// (Docker may run in a VM whose clock drifts).
-	since, ok, err := s.query("vector(time())")
-	if err != nil || !ok {
-		t.Fatalf("no time from Prometheus (error: %v)", err)
-	}
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		// The oldest of the instances' last scrapes.
-		scraped, ok, err := s.query(`min(timestamp(up{job="persist"}))`)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ok && scraped > since {
-			v, _, err := s.query("sum(" + sample + ")")
-			if err != nil {
-				t.Fatal(err)
-			}
-			return v
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("Prometheus hasn't scraped every persist instance in 30 s")
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
+	return promtest.Metric(t, s.promURL, "persist", sample)
 }
 
 // testFrame returns a frame stamped now, from a device and patient no other
