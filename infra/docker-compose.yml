@@ -368,6 +368,12 @@ services:
       # The key mounted below; an empty file (no key set) means dry run.
       FCM_CREDENTIALS_FILE: /run/secrets/fcm-service-account.json
       FCM_ENDPOINT: ${FCM_ENDPOINT:-https://fcm.googleapis.com}
+      # Must match the workers': alerts detected longer ago than it plus a
+      # minute aren't pushed (#119).
+      ALERTS_ALERT_RENOTIFY: ${WORKERS_ALERT_RENOTIFY:-5m}
+      # At least WORKERS_ALERT_RENOTIFY plus two minutes, or the service won't
+      # start.
+      ALERTS_DEDUPE_FOR: ${ALERTS_DEDUPE_FOR:-24h}
     volumes:
       - *kafka-ca
       # FCM_CREDENTIALS_FILE in infra/.env: the absolute path of the Firebase

@@ -100,31 +100,10 @@ func Fatal(err error) error {
 // is cancelled. Every instance reports the whole group's lag, so with several
 // instances read it with max(), not sum(). A measurement with any partition's
 // offsets missing calls failed instead and doesn't call set, rather than
-// reporting a lag that's too low.
+// reporting a lag that's too low. A partition with no commit yet is counted
+// (from its log start) only while it's assigned in a stable group, so during
+// a rebalance its lag reads 0.
 func MeasureLag(ctx context.Context, adm *kadm.Client, group string, interval time.Duration, set func(float64), failed func()) {
-	measureLag(ctx, adm, group, interval, nil, set, failed)
-}
-
-// MeasureLagFromEnd is MeasureLag for a group that starts a partition with
-// no committed offset at its end (#14). kadm counts all of such a
-// partition's retained records as lag (end minus log start), though the
-// group skips them. So until a commit, a partition's lag is counted from its
-// end when first measured, which is where the group started, within an
-// interval. A record produced in that first interval isn't counted until a
-// commit.
-//
-// kadm lists an uncommitted partition only while it's assigned in a stable
-// group, so a rebalance starts its count over. A record on it that an
-// instance took but never committed, before its partition moved, is then
-// counted by neither: the next owner starts at the end too, so it's never
-// processed (#14's follow-up). If no measurement falls in the rebalance, the
-// count keeps it instead, until a later record on that partition is
-// committed.
-func MeasureLagFromEnd(ctx context.Context, adm *kadm.Client, group string, interval time.Duration, set func(float64), failed func()) {
-	measureLag(ctx, adm, group, interval, uncommittedEnds{}, set, failed)
-}
-
-func measureLag(ctx context.Context, adm *kadm.Client, group string, interval time.Duration, fromEnd uncommittedEnds, set func(float64), failed func()) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -152,54 +131,6 @@ func measureLag(ctx context.Context, adm *kadm.Client, group string, interval ti
 			}
 			continue
 		}
-		lags.Each(func(l kadm.DescribedGroupLag) {
-			if fromEnd != nil {
-				set(float64(fromEnd.total(l.Lag)))
-				return
-			}
-			set(float64(l.Lag.Total()))
-		})
+		lags.Each(func(l kadm.DescribedGroupLag) { set(float64(l.Lag.Total())) })
 	}
-}
-
-// uncommittedEnds holds, per topic and partition with no committed offset,
-// its end offset when first measured.
-type uncommittedEnds map[string]map[int32]int64
-
-// total returns lag's total, counting each partition with no commit from its
-// end when first measured rather than from its log start. A partition is
-// forgotten once it has a commit or leaves lag.
-func (u uncommittedEnds) total(lag kadm.GroupLag) int64 {
-	var total int64
-	seen := map[string]map[int32]bool{}
-	for t, ps := range lag {
-		seen[t] = map[int32]bool{}
-		for p, l := range ps {
-			if l.Commit.At >= 0 {
-				total += l.Lag
-				continue
-			}
-			seen[t][p] = true
-			if u[t] == nil {
-				u[t] = map[int32]int64{}
-			}
-			start, ok := u[t][p]
-			if !ok {
-				start = l.End.Offset
-				u[t][p] = start
-			}
-			total += max(0, l.End.Offset-start)
-		}
-	}
-	for t, ps := range u {
-		for p := range ps {
-			if !seen[t][p] {
-				delete(ps, p)
-			}
-		}
-		if len(ps) == 0 {
-			delete(u, t)
-		}
-	}
-	return total
 }

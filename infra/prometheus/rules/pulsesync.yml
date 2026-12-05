@@ -179,9 +179,8 @@ groups:
           summary: "{{ $labels.job }} lost its Kafka consumer group session"
           description: "An instance lost its partitions or couldn't join the group, so its batch in flight is processed again by another, and the partitions wait meanwhile. Repeated, it means the broker or the network pauses for over 2 s. Failures in the last 5 minutes: {{ printf `%.0f` $value }}."
 
-      # The lag counts only alerts the service hasn't committed, from where a
-      # new group starts (MeasureLagFromEnd), and failed commits are retried
-      # (#14). Alerts in
+      # The lag counts the alerts the service hasn't committed, and failed
+      # commits are retried (#14). Alerts in
       # flight under steady traffic keep it above 0, so it fires only while
       # nothing is consumed either. With several instances, one stuck while
       # another consumes isn't caught.
@@ -201,6 +200,19 @@ groups:
         annotations:
           summary: "The alert service failed to commit Kafka offsets"
           description: "Until a failed commit succeeds on retry, or for good if it can't (logged as given up), the consumer lag shows alerts already dispatched, and AlertsStalled may fire for them. Failed commits in the last 5 minutes: {{ printf `%.0f` $value }}."
+
+      # Alerts dropped as too old to push (#119). Expected once on a new
+      # group's first start, which drops the topic's retained alerts.
+      # Otherwise alerts waited over 6 min (an outage, or a slow FCM), or the
+      # alert service's clock is ahead of the workers', which drops every
+      # alert without AlertsStalled firing.
+      - alert: AlertsExpired
+        expr: sum(increase(alerts_expired_total[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "The alert service dropped alerts as too old to push"
+          description: "Alerts detected longer ago than the workers' renotify interval plus a minute weren't pushed. Expected once when a new consumer group first starts; otherwise caregivers missed these alerts. Dropped in the last 5 minutes: {{ printf `%.0f` $value }}."
 
   - name: security
     rules:

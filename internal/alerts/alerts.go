@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -136,16 +137,8 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("alerts: %w", err)
 	}
-	// A new group starts at the newest alert: pushing a backlog of old
-	// alerts to phones would only alarm people about the past. Once the
-	// group has committed offsets, it resumes from them, so no alert is
-	// skipped across restarts. The consumer lag is measured to match (see
-	// MeasureLagFromEnd), so the alerts skipped don't count (#14).
 	commits := &kafkagroup.Commits{}
-	kafka, err := kafkagroup.NewClient(cfg.KafkaBrokers, cfg.Group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute), m.groupErrors.Inc,
-		append(auth, kgo.RebalanceTimeout(rebalanceTimeout),
-			kgo.OnPartitionsRevoked(commits.Revoked),
-			kgo.OnPartitionsLost(commits.Revoked))...)
+	kafka, err := newKafkaClient(cfg.KafkaBrokers, cfg.Group, Topic, commits, m.groupErrors.Inc, auth...)
 	if err != nil {
 		return fmt.Errorf("alerts: %w", err)
 	}
@@ -186,7 +179,7 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	go kafkagroup.MeasureLagFromEnd(runCtx, kadm.NewClient(kafka), cfg.Group, backlogInterval, m.backlog.Set, m.backlogErrors.Inc)
+	go kafkagroup.MeasureLag(runCtx, kadm.NewClient(kafka), cfg.Group, backlogInterval, m.backlog.Set, m.backlogErrors.Inc)
 	registry := recipients.New(pool)
 	go purgeStaleTokens(runCtx, registry, purgeInterval, m, log)
 
@@ -211,6 +204,7 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 			sender:       snd,
 			fcmDown:      &fcmDown,
 			pushDeadline: pushDeadline,
+			maxAge:       cfg.MaxAlertAge(),
 			now:          time.Now,
 			m:            m,
 			log:          log,
@@ -233,6 +227,22 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 		err = errors.Join(err, serr)
 	}
 	return err
+}
+
+// newKafkaClient returns the alert service's client in group, consuming
+// topic. A partition the group has never committed starts at its oldest
+// alert, as every later owner of it does too, so an alert an instance took
+// but didn't commit before the partition moved is still pushed by the next
+// owner (#119). A new group therefore reads the topic's retained alerts;
+// pushing those would only alarm people about the past, so the dispatcher
+// drops alerts older than its maxAge. The consumer lag is then the plain
+// count of alerts not yet committed (kafkagroup.MeasureLag). opts are added
+// to the client's options, e.g. the Kafka user.
+func newKafkaClient(brokers []string, group, topic string, commits *kafkagroup.Commits, groupErrors func(), opts ...kgo.Opt) (*kgo.Client, error) {
+	return kafkagroup.NewClient(brokers, group, topic, kgo.NewOffset().AtStart(), kgo.RewindOffset(time.Minute), groupErrors,
+		append(slices.Clip(opts), kgo.RebalanceTimeout(rebalanceTimeout),
+			kgo.OnPartitionsRevoked(commits.Revoked),
+			kgo.OnPartitionsLost(commits.Revoked))...)
 }
 
 // newSender returns the FCM client for cfg's service account key, or a dry
@@ -345,18 +355,29 @@ type dispatcher struct {
 	fcmDown *atomic.Bool
 	// pushDeadline bounds pushing one alert (the pushDeadline constant).
 	pushDeadline time.Duration
-	now          func() time.Time
-	m            *metrics
-	log          *slog.Logger
+	// maxAge is how long after its detected_at an alert is still pushed
+	// (Config.MaxAlertAge).
+	maxAge time.Duration
+	now    func() time.Time
+	m      *metrics
+	log    *slog.Logger
 }
 
 // dispatch records a's hops and pushes a to everyone following its patient,
-// unless it was dispatched already, then removes the tokens FCM rejected and marks a
-// dispatched. Each step is retried until it succeeds, and each push until
+// unless it was dispatched already or detected more than maxAge ago, then
+// removes the tokens FCM rejected and marks a dispatched. Each step is retried until it succeeds, and each push until
 // FCM accepts it, refuses it for good, or pushDeadline passes. It returns
 // false only if ctx is cancelled first, leaving a undispatched, to be
 // delivered again.
 func (d *dispatcher) dispatch(ctx context.Context, a *pulsesyncv1.Alert) bool {
+	// Debug, not Warn: a new group's first start drops every retained
+	// alert, and alerts_expired_total (AlertsExpired) reports them.
+	if age := d.now().Sub(a.GetHops().GetDetectedAt().AsTime()); age > d.maxAge {
+		d.m.expired.Inc()
+		d.log.Debug("alert not pushed: detected too long ago", slog.String("alert_id", a.GetAlertId()),
+			slog.Duration("age", age.Truncate(time.Second)), slog.Duration("max_age", d.maxAge))
+		return true
+	}
 	var done bool
 	if !d.retry(ctx, "dedupe check", func(ctx context.Context) error {
 		var err error
@@ -740,7 +761,10 @@ func rewindTo(records []*kgo.Record) map[string]map[int32]kgo.EpochOffset {
 var alertIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // valid reports whether a looks like an alert the workers published: one
-// that can be dispatched, deduplicated by its ID and labelled by severity.
+// that can be dispatched, deduplicated by its ID, labelled by severity and
+// aged by its detected_at, which the workers always set (#119): without
+// one, an alert would never be too old to push, however often it's read
+// again.
 // Anything else on the topic is skipped, rather than pushed, kept in Redis
 // or added to the metrics as is.
 func valid(a *pulsesyncv1.Alert) bool {
@@ -749,7 +773,8 @@ func valid(a *pulsesyncv1.Alert) bool {
 	default:
 		return false
 	}
-	return alertIDPattern.MatchString(a.GetAlertId()) && a.GetPatientId() != "" && len(a.GetPatientId()) <= 128
+	return alertIDPattern.MatchString(a.GetAlertId()) && a.GetPatientId() != "" && len(a.GetPatientId()) <= 128 &&
+		a.GetHops().GetDetectedAt().IsValid()
 }
 
 func severityLabel(s pulsesyncv1.Severity) string {

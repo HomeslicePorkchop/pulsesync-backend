@@ -1,6 +1,7 @@
 package alerts
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -51,6 +53,13 @@ type stack struct {
 
 func integrationStack(t *testing.T) stack {
 	t.Helper()
+	return integrationStackOn(t, "")
+}
+
+// integrationStackOn is integrationStack on topic, which must exist, or on
+// a new topic if it's "".
+func integrationStackOn(t *testing.T, topic string) stack {
+	t.Helper()
 	brokers, redisAddr, envFile := os.Getenv("KAFKA_TEST_BROKERS"), os.Getenv("WORKERS_TEST_REDIS_ADDR"), os.Getenv("INGEST_TEST_ENV_FILE")
 	for name, v := range map[string]string{"KAFKA_TEST_BROKERS": brokers, "WORKERS_TEST_REDIS_ADDR": redisAddr, "INGEST_TEST_ENV_FILE": envFile} {
 		if v == "" {
@@ -88,7 +97,10 @@ func integrationStack(t *testing.T) stack {
 	// The tests use a topic of their own, so the alerts container (started
 	// by `make up`) and other packages' tests never see their alerts, and
 	// they never see anyone else's.
-	topic := fmt.Sprintf("it-alerts-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
+	create := topic == ""
+	if create {
+		topic = fmt.Sprintf("it-alerts-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
+	}
 	auth := kafkaauthtest.Tests(t, env)
 	kafka, err := kgo.NewClient(append(auth, kgo.SeedBrokers(strings.Split(brokers, ",")...), kgo.DefaultProduceTopic(topic))...)
 	if err != nil {
@@ -96,10 +108,12 @@ func integrationStack(t *testing.T) stack {
 	}
 	t.Cleanup(kafka.Close)
 	adm := kadm.NewClient(kafka)
-	if _, err := adm.CreateTopic(t.Context(), 1, 1, nil, topic); err != nil {
-		t.Fatalf("create topic %s: %v", topic, err)
+	if create {
+		if _, err := adm.CreateTopic(t.Context(), 1, 1, nil, topic); err != nil {
+			t.Fatalf("create topic %s: %v", topic, err)
+		}
+		t.Cleanup(func() { _, _ = adm.DeleteTopics(context.Background(), topic) })
 	}
-	t.Cleanup(func() { _, _ = adm.DeleteTopics(context.Background(), topic) })
 	return stack{brokers: strings.Split(brokers, ","), auth: auth, topic: topic, kafka: kafka, adm: adm, rdb: rdb, db: db}
 }
 
@@ -296,8 +310,7 @@ func TestIntegrationAlertsAreDispatchedOnce(t *testing.T) {
 func (s stack) runConsumer(t *testing.T, group string, dedupe redisDedupe, fcmURL string, budget time.Duration) *metrics {
 	t.Helper()
 	commits := &kafkagroup.Commits{}
-	kafka, err := kafkagroup.NewClient(s.brokers, group, s.topic, kgo.NewOffset().AtStart(), kgo.NewOffset().AtEnd(), func() {},
-		append(slices.Clip(s.auth), kgo.OnPartitionsRevoked(commits.Revoked), kgo.OnPartitionsLost(commits.Revoked))...)
+	kafka, err := newKafkaClient(s.brokers, group, s.topic, commits, func() {}, s.auth...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +323,8 @@ func (s stack) runConsumer(t *testing.T, group string, dedupe redisDedupe, fcmUR
 			hops:       pgHops{pool: s.db},
 			sender:     &fcmClient{http: http.DefaultClient, endpoint: fcmURL, project: "it-project"},
 			fcmDown:    &atomic.Bool{}, pushDeadline: pushDeadline,
-			now: time.Now, m: m, log: slog.New(slog.DiscardHandler),
+			maxAge: Config{AlertRenotify: 5 * time.Minute}.MaxAlertAge(),
+			now:    time.Now, m: m, log: slog.New(slog.DiscardHandler),
 		},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -325,6 +339,240 @@ func (s stack) runConsumer(t *testing.T, group string, dedupe redisDedupe, fcmUR
 		_, _ = s.adm.DeleteGroup(context.Background(), group)
 	})
 	return m
+}
+
+// killedOwnerEnv, "<topic> <group> <FCM URL> <dedupe prefix>", is set for
+// TestIntegrationKilledOwnerChild by TestIntegrationKilledOwnersAlertIsPushed.
+const killedOwnerEnv = "ALERTS_IT_KILLED_OWNER"
+
+// TestIntegrationKilledOwnersAlertIsPushed checks an alert an instance took
+// on a partition its group has never committed, then was killed (SIGKILL)
+// before committing, is pushed by the instance that takes the partition over
+// (#119); and that the consumer lag counts it until then. The first instance
+// runs in a child process, so it can be killed; its pushes hang, so it never
+// gets to its commit.
+func TestIntegrationKilledOwnersAlertIsPushed(t *testing.T) {
+	s := integrationStack(t)
+	n := rand.Uint32() //nolint:gosec // not security-sensitive
+	patient, staff, tok := fmt.Sprintf("it-alerts-pat-%08x", n), fmt.Sprintf("it-alerts-staff-%08x", n), fmt.Sprintf("it-alerts-tok-%08x", n)
+	s.exec(t, `INSERT INTO patients (id, display_name) VALUES ($1, 'Integration test')`, patient)
+	s.exec(t, `INSERT INTO staff (uid, email, role) VALUES ($1, 'it@example.com', 'viewer')`, staff)
+	s.exec(t, `INSERT INTO fcm_tokens (token, user_id, platform) VALUES ($1, $2, 'ANDROID')`, tok, staff)
+	s.exec(t, `INSERT INTO follows (user_id, patient_id) VALUES ($1, $2)`, staff, patient)
+	alertID := fmt.Sprintf("%032x", rand.Uint64()) //nolint:gosec // not security-sensitive
+	group, prefix := fmt.Sprintf("it-alerts-group-%08x", n), fmt.Sprintf("it-alerts-%08x-dispatched:", n)
+	dedupe := redisDedupe{rdb: s.rdb, prefix: prefix, ttl: time.Minute}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = s.db.Exec(ctx, `DELETE FROM staff WHERE uid = $1`, staff)
+		_, _ = s.db.Exec(ctx, `DELETE FROM patients WHERE id = $1`, patient)
+		_ = s.rdb.Del(ctx, dedupe.key(alertID)).Err()
+		_, _ = s.db.Exec(ctx, `DELETE FROM alert_hops WHERE alert_id = $1`, alertID)
+	})
+	// The first instance's FCM: a push hangs until the instance is gone.
+	taken := make(chan struct{}, 1)
+	hang := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		// Read first: the server notices the client gone, cancelling the
+		// request's context, only once the body has been read.
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case taken <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(hang.Close)
+	// It stops by itself after 2 minutes, or once its stdin closes, so it
+	// doesn't stay in the group if this process dies without killing it.
+	owner := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestIntegrationKilledOwnerChild$", "-test.count=1", "-test.timeout=2m") //nolint:gosec // the test binary itself
+	owner.Env = append(os.Environ(), fmt.Sprintf("%s=%s %s %s %s", killedOwnerEnv, s.topic, group, hang.URL, prefix))
+	if _, err := owner.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
+	owner.Stdout, owner.Stderr = os.Stderr, os.Stderr
+	if err := owner.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = owner.Process.Kill(); _ = owner.Wait() })
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(30 * time.Second)
+		for !ok() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	// The alert is produced once the first instance owns the partition, so
+	// it takes the alert wherever a never-committed partition starts, and
+	// only the next instance's start decides whether it's pushed.
+	waitFor("the first instance to own the partition", func() bool {
+		gs, err := s.adm.DescribeGroups(t.Context(), group)
+		if err != nil {
+			return false
+		}
+		g, ok := gs[group]
+		return ok && g.State == "Stable" && g.AssignedPartitions().Lookup(s.topic, 0)
+	})
+	time.Sleep(time.Second) // for it to look up where to start
+	b, err := proto.Marshal(&pulsesyncv1.Alert{
+		AlertId: alertID, PatientId: patient, Severity: pulsesyncv1.Severity_SEVERITY_CRITICAL,
+		Hops: &pulsesyncv1.HopTimestamps{DetectedAt: timestamppb.Now()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.kafka.ProduceSync(t.Context(), &kgo.Record{Key: []byte(patient), Value: b}).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-taken:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the first instance never pushed the alert")
+	}
+	// SIGKILL: no revoke, commit or leaving the group.
+	if err := owner.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = owner.Wait()
+	offsets, err := s.adm.FetchOffsets(t.Context(), group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o, ok := offsets.Lookup(s.topic, 0); ok && o.At >= 0 {
+		t.Fatalf("the killed instance committed offset %d; the test needs the partition never committed", o.At)
+	}
+
+	// The next instance's FCM: its first push waits until the lag shows the
+	// alert.
+	fcm := &fakeFCM{pushes: map[string][]map[string]string{}, gone: map[string]bool{}}
+	held, release := make(chan struct{}, 1), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Read first, as above, then hand fakeFCM the body read.
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		select {
+		case held <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done(): // the test failed before releasing it
+			return
+		}
+		fcm.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	var lag atomic.Int64
+	lag.Store(-1)
+	lagCtx, stopLag := context.WithCancel(t.Context())
+	t.Cleanup(stopLag)
+	go kafkagroup.MeasureLag(lagCtx, s.adm, group, time.Second, func(v float64) { lag.Store(int64(v)) }, func() {})
+	s.runConsumer(t, group, dedupe, srv.URL, batchBudget)
+	waitFor("the next instance to push the alert", func() bool {
+		select {
+		case <-held:
+			return true
+		default:
+			return false
+		}
+	})
+	waitFor("the consumer lag to count the alert", func() bool { return lag.Load() == 1 })
+	close(release)
+	waitFor("the push", func() bool { return fcm.count(tok) > 0 })
+	waitFor("the consumer lag to clear", func() bool { return lag.Load() == 0 })
+	fcm.mu.Lock()
+	defer fcm.mu.Unlock()
+	if got := pushedAlert(t, fcm.pushes[tok][0]).GetAlertId(); got != alertID {
+		t.Errorf("pushed alert %s, want %s", got, alertID)
+	}
+}
+
+// TestIntegrationKilledOwnerChild is the instance
+// TestIntegrationKilledOwnersAlertIsPushed kills: it runs only in the child
+// process that test starts, consuming until killed.
+func TestIntegrationKilledOwnerChild(t *testing.T) {
+	f := strings.Fields(os.Getenv(killedOwnerEnv))
+	if len(f) != 4 {
+		t.Skip("run by TestIntegrationKilledOwnersAlertIsPushed")
+	}
+	go func() {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(1) // the parent is gone
+	}()
+	s := integrationStackOn(t, f[0])
+	s.runConsumer(t, f[1], redisDedupe{rdb: s.rdb, prefix: f[3], ttl: time.Minute}, f[2], batchBudget)
+	<-t.Context().Done()
+}
+
+// TestIntegrationNewGroupDropsOldAlerts checks a new group, which starts at
+// the oldest alert retained (#119), pushes the recent alerts there but drops
+// those detected longer ago than the max age, and commits past them.
+func TestIntegrationNewGroupDropsOldAlerts(t *testing.T) {
+	s := integrationStack(t)
+	n := rand.Uint32() //nolint:gosec // not security-sensitive
+	patient, staff, tok := fmt.Sprintf("it-alerts-pat-%08x", n), fmt.Sprintf("it-alerts-staff-%08x", n), fmt.Sprintf("it-alerts-tok-%08x", n)
+	s.exec(t, `INSERT INTO patients (id, display_name) VALUES ($1, 'Integration test')`, patient)
+	s.exec(t, `INSERT INTO staff (uid, email, role) VALUES ($1, 'it@example.com', 'viewer')`, staff)
+	s.exec(t, `INSERT INTO fcm_tokens (token, user_id, platform) VALUES ($1, $2, 'ANDROID')`, tok, staff)
+	s.exec(t, `INSERT INTO follows (user_id, patient_id) VALUES ($1, $2)`, staff, patient)
+	oldID, newID := fmt.Sprintf("%032x", rand.Uint64()), fmt.Sprintf("%032x", rand.Uint64()) //nolint:gosec // not security-sensitive
+	dedupe := redisDedupe{rdb: s.rdb, prefix: fmt.Sprintf("it-alerts-%08x-dispatched:", n), ttl: time.Minute}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = s.db.Exec(ctx, `DELETE FROM staff WHERE uid = $1`, staff)
+		_, _ = s.db.Exec(ctx, `DELETE FROM patients WHERE id = $1`, patient)
+		_ = s.rdb.Del(ctx, dedupe.key(oldID), dedupe.key(newID)).Err()
+		_, _ = s.db.Exec(ctx, `DELETE FROM alert_hops WHERE alert_id = ANY($1)`, []string{oldID, newID})
+	})
+	var records []*kgo.Record
+	for id, detected := range map[string]time.Time{oldID: time.Now().Add(-10 * time.Minute), newID: time.Now()} {
+		b, err := proto.Marshal(&pulsesyncv1.Alert{
+			AlertId: id, PatientId: patient, Severity: pulsesyncv1.Severity_SEVERITY_CRITICAL,
+			Hops: &pulsesyncv1.HopTimestamps{DetectedAt: timestamppb.New(detected)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, &kgo.Record{Key: []byte(patient), Value: b})
+	}
+	if err := s.kafka.ProduceSync(t.Context(), records...).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	fcm := &fakeFCM{pushes: map[string][]map[string]string{}, gone: map[string]bool{}}
+	srv := httptest.NewServer(fcm)
+	t.Cleanup(srv.Close)
+	group := fmt.Sprintf("it-alerts-group-%08x", n)
+	m := s.runConsumer(t, group, dedupe, srv.URL, batchBudget)
+
+	ends, err := s.adm.ListEndOffsets(t.Context(), s.topic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	end, _ := ends.Lookup(s.topic, 0)
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		committed, err := s.adm.FetchOffsets(t.Context(), group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o, ok := committed.Lookup(s.topic, 0); ok && o.At == end.Offset {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the group never committed the end of the topic")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	fcm.mu.Lock()
+	defer fcm.mu.Unlock()
+	if len(fcm.pushes[tok]) != 1 || pushedAlert(t, fcm.pushes[tok][0]).GetAlertId() != newID {
+		t.Errorf("%d pushes, want only the recent alert's", len(fcm.pushes[tok]))
+	}
+	if got := testutil.ToFloat64(m.expired); got != 1 {
+		t.Errorf("alerts_expired_total = %v, want 1", got)
+	}
 }
 
 // TestIntegrationCutBatchesLoseNothing checks a batch cut short at its budget
@@ -344,7 +592,8 @@ func TestIntegrationCutBatchesLoseNothing(t *testing.T) {
 	records := make([]*kgo.Record, len(ids))
 	for i := range ids {
 		ids[i] = fmt.Sprintf("%032x", rand.Uint64()) //nolint:gosec // not security-sensitive
-		b, err := proto.Marshal(&pulsesyncv1.Alert{AlertId: ids[i], PatientId: patient, Severity: pulsesyncv1.Severity_SEVERITY_CRITICAL})
+		b, err := proto.Marshal(&pulsesyncv1.Alert{AlertId: ids[i], PatientId: patient, Severity: pulsesyncv1.Severity_SEVERITY_CRITICAL,
+			Hops: &pulsesyncv1.HopTimestamps{DetectedAt: timestamppb.Now()}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -453,7 +702,8 @@ func TestIntegrationRedeliveredAlertHops(t *testing.T) {
 		_, _ = s.db.Exec(ctx, `DELETE FROM alert_hops WHERE alert_id = $1`, id)
 		_ = s.rdb.Del(ctx, dedupe.key(id)).Err()
 	})
-	b, err := proto.Marshal(&pulsesyncv1.Alert{AlertId: id, PatientId: patient, Severity: pulsesyncv1.Severity_SEVERITY_CRITICAL})
+	b, err := proto.Marshal(&pulsesyncv1.Alert{AlertId: id, PatientId: patient, Severity: pulsesyncv1.Severity_SEVERITY_CRITICAL,
+		Hops: &pulsesyncv1.HopTimestamps{DetectedAt: timestamppb.Now()}})
 	if err != nil {
 		t.Fatal(err)
 	}

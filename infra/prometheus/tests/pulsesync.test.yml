@@ -463,6 +463,24 @@ tests:
               summary: "The alert service failed to commit Kafka offsets"
               description: "Until a failed commit succeeds on retry, or for good if it can't (logged as given up), the consumer lag shows alerts already dispatched, and AlertsStalled may fire for them. Failed commits in the last 5 minutes: 1."
 
+  # Alerts dropped as too old fire AlertsExpired (#119); none dropped
+  # doesn't.
+  - interval: 15s
+    input_series:
+      - series: 'alerts_expired_total{job="alerts", instance="alerts:9105"}'
+        values: '0x4 3x20'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: AlertsExpired
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: AlertsExpired
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "The alert service dropped alerts as too old to push"
+              description: "Alerts detected longer ago than the workers' renotify interval plus a minute weren't pushed. Expected once when a new consumer group first starts; otherwise caregivers missed these alerts. Dropped in the last 5 minutes: 3."
+
   # An idle alert service, nothing waiting and nothing consumed, isn't
   # stalled.
   - interval: 15s
