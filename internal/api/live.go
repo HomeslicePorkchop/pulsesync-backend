@@ -106,6 +106,9 @@ func (r closeReason) refusesRequest() bool {
 	return r.code == closeBadRequest || r.code == closeTooManyRequests || r.code == websocket.StatusMessageTooBig
 }
 
+// closeShutdown is the close at shutdown.
+var closeShutdown = closeReason{websocket.StatusGoingAway, "server shutting down", "shutdown"}
+
 // liveConn is one client's connection and subscriptions.
 type liveConn struct {
 	out  chan []byte
@@ -913,7 +916,7 @@ func (l *live) serve(ctx context.Context, ws *websocket.Conn) (reason closeReaso
 	for {
 		select {
 		case <-l.done:
-			return closeReason{websocket.StatusGoingAway, "server shutting down", "shutdown"}
+			return closeShutdown
 		case r := <-readErr:
 			return r
 		case r := <-c.kill:
@@ -1006,9 +1009,15 @@ func (l *live) refuse(ctx context.Context, ws *websocket.Conn, c *liveConn, r cl
 	case k := <-c.kill:
 		return k
 	case <-l.done:
-		return closeReason{websocket.StatusGoingAway, "server shutting down", "shutdown"}
+		return closeShutdown
 	default:
-		flush(ctx, ws, c, l.done)
+	}
+	flush(ctx, ws, c, l.done)
+	select {
+	case <-l.done:
+		// The flush was cut short and the connection with it.
+		return closeShutdown
+	default:
 		return r
 	}
 }

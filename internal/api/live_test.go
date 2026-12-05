@@ -364,17 +364,18 @@ func TestLiveRepliesBeforeRefusingARequest(t *testing.T) {
 
 // Events queued before a too-big message are written before the 1009 close.
 // The library's own read limit would close from the reader, unflushed, while
-// the writer waits for the client to read: the events are too many for the
-// socket buffers.
+// the writer waits for the client to read: the events (16 MB) are far more
+// than loopback socket buffers hold (a few MB each way by default).
 func TestLiveWritesQueuedEventsBeforeATooBigClose(t *testing.T) {
 	h, url, _ := liveServer(t)
 	ws := dial(t, url)
+	ws.SetReadLimit(-1)
 	sendReq(t, ws, authReq(mint(t, time.Now(), nil)))
 	readEvent(t, ws)
 	sendReq(t, ws, subscribeReq([]string{"pat-1"}, nil))
 	readEvent(t, ws)
-	const queued = sendQueue - 56
-	event := []byte(strings.Repeat(" ", 16<<10))
+	const queued = sendQueue - 6
+	event := []byte(strings.Repeat(" ", 64<<10))
 	for range queued {
 		h.publish(liveEvent{kind: "telemetry", patientID: "pat-1", data: event})
 	}
@@ -390,6 +391,29 @@ func TestLiveWritesQueuedEventsBeforeATooBigClose(t *testing.T) {
 			}
 			return
 		}
+	}
+}
+
+// A message of exactly maxLiveMessage bytes is read; one byte more is
+// refused with 1009.
+func TestLiveReadsMessagesUpToTheLimit(t *testing.T) {
+	_, url, _ := liveServer(t)
+	ws := dial(t, url)
+	sendReq(t, ws, authReq(mint(t, time.Now(), nil)))
+	readEvent(t, ws)
+	req := `{"subscribe": {"patientIds": ["pat-1"]}}`
+	req += strings.Repeat(" ", maxLiveMessage-len(req))
+	if err := ws.Write(t.Context(), websocket.MessageText, []byte(req)); err != nil {
+		t.Fatal(err)
+	}
+	if ev := readEvent(t, ws); !slices.Equal(ev.GetSubscribed().GetPatientIds(), []string{"pat-1"}) {
+		t.Fatalf("after a %d-byte subscribe got %v, want its reply", len(req), ev)
+	}
+	if err := ws.Write(t.Context(), websocket.MessageText, []byte(req+" ")); err != nil {
+		t.Fatal(err)
+	}
+	if got := closedWith(t, ws); got != websocket.StatusMessageTooBig {
+		t.Errorf("after a %d-byte message closed with %d, want 1009", len(req)+1, got)
 	}
 }
 
