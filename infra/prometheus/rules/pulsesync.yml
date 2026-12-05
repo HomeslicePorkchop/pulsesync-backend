@@ -172,7 +172,7 @@ groups:
           severity: critical
         annotations:
           summary: "Redis is refusing the workers' writes ({{ $labels.reply }})"
-          description: "Redis replied {{ $labels.reply }} to the workers in the last 5 minutes. Retrying won't get past that, so every partition stalls until Redis is fixed. Replies: {{ printf `%.0f` $value }}."
+          description: "Redis replied {{ $labels.reply }} to the workers in the last 5 minutes. Retrying won't get past that: until Redis is fixed, the workers' batches stall (windows and new alerts) or open alerts stop clearing (the closer). Replies: {{ printf `%.0f` $value }}."
 
   - name: security
     rules:

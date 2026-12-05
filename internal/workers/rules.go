@@ -144,7 +144,7 @@ type thresholds struct {
 // without them, so if the load fails they start from the copy that cached
 // returns (#84), and run replaces it once a reload succeeds. If there's no
 // usable copy either, the service stops.
-func newThresholds(ctx context.Context, load func(context.Context) (*ruleSet, error), cached func(context.Context) (*ruleSet, time.Time, error), m *metrics, log *slog.Logger) (*thresholds, error) {
+func newThresholds(ctx context.Context, load func(context.Context) (*ruleSet, error), cached func(context.Context) (*ruleSet, time.Time, time.Duration, error), m *metrics, log *slog.Logger) (*thresholds, error) {
 	t := &thresholds{load: load, changed: make(chan struct{}, 1), m: m, log: log}
 	err := t.refresh(ctx)
 	if err == nil {
@@ -152,14 +152,14 @@ func newThresholds(ctx context.Context, load func(context.Context) (*ruleSet, er
 	}
 	cacheCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	rs, loadedAt, cacheErr := cached(cacheCtx)
+	rs, loadedAt, age, cacheErr := cached(cacheCtx)
 	if cacheErr != nil {
 		return nil, fmt.Errorf("workers: load thresholds: %w; and the cached copy: %w", err, cacheErr)
 	}
 	t.set(rs)
 	m.thresholdErrors.Inc()
 	log.Warn("loading the thresholds failed; starting from the copy cached in Redis until a reload succeeds",
-		slog.Any("error", err), slog.Time("loaded_at", loadedAt), slog.Duration("age", time.Since(loadedAt).Round(time.Second)), slog.Int("rules", rs.len()))
+		slog.Any("error", err), slog.Time("loaded_at", loadedAt), slog.Duration("age", age.Round(time.Second)), slog.Int("rules", rs.len()))
 	return t, nil
 }
 
@@ -408,10 +408,12 @@ func buildRules(table []thresholdRow, patientWards map[string]string, maxWindow 
 }
 
 // tableAllows checks a row against the thresholds table's constraints
-// (migrations 000001 and 000006), which rows read from the database always
-// meet but a copy cached in Redis need not (#84): finite bounds, min below
-// max, a window of 0 or more, and not both a patient and a ward, which is 1
-// to 128 characters.
+// (migrations 000001 and 000006), which a copy cached in Redis need not meet
+// (#84): min below max, a window of 0 or more, and not both a patient and a
+// ward, which is 1 to 128 characters. It also wants finite bounds, which the
+// table doesn't enforce (Postgres takes NaN and infinity) but the API does:
+// a NaN bound never alerts, so such a row, from either source, is skipped,
+// and a default with one fails the load.
 func tableAllows(row thresholdRow) bool {
 	finite := func(v *float64) bool { return v == nil || (!math.IsNaN(*v) && !math.IsInf(*v, 0)) }
 	switch {

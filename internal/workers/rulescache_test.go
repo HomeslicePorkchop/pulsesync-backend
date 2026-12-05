@@ -138,6 +138,24 @@ func TestNoUsableCachedThresholds(t *testing.T) {
 		t.Error("newThresholds() with a cached copy older than the maximum age: error = nil, want error")
 	}
 
+	// A copy dated more than a minute in the future never ages out. A
+	// minute's clock difference between workers is allowed.
+	future := cacheTestRows()
+	future.LoadedAt = cacheTestNow().Add(2 * time.Minute)
+	if err := cache.save(t.Context(), future); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newThresholds(t.Context(), loadRules(down, noSave, time.Minute, log), cachedRules(cache.load, 24*time.Hour, cacheTestNow, time.Minute, log), newMetrics(), log); err == nil {
+		t.Error("newThresholds() with a cached copy dated 2 minutes in the future: error = nil, want error")
+	}
+	future.LoadedAt = cacheTestNow().Add(30 * time.Second)
+	if err := cache.save(t.Context(), future); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newThresholds(t.Context(), loadRules(down, noSave, time.Minute, log), cachedRules(cache.load, 24*time.Hour, cacheTestNow, time.Minute, log), newMetrics(), log); err != nil {
+		t.Errorf("newThresholds() with a cached copy dated 30s in the future: %v, want it used", err)
+	}
+
 	// A corrupt copy.
 	cache.rdb.Set(t.Context(), rulesCacheKey, []byte("{"), 0)
 	if _, err := newThresholds(t.Context(), loadRules(down, noSave, time.Minute, log), cachedRules(cache.load, 24*time.Hour, cacheTestNow, time.Minute, log), newMetrics(), log); err == nil {
@@ -227,5 +245,23 @@ func TestBuildRulesSkipsRowsTheTableWouldRefuse(t *testing.T) {
 	}
 	if !tableAllows(thresholdRow{Ward: &okWard, Metric: "SPO2", Severity: "CRITICAL", Min: f(10)}) {
 		t.Error("a ward of 128 multi-byte characters was refused; the table allows it")
+	}
+}
+
+// TestInfiniteDefaultFailsTheLoad checks a default with a bound the API
+// refuses but Postgres takes, written to the table directly, fails the load
+// loudly rather than leaving the vital without a critical rule (#84).
+func TestInfiniteDefaultFailsTheLoad(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	s := cacheTestRows()
+	s.Rows[0].Min = proto.Float64(math.Inf(-1)) // the SpO2 default
+	saved := false
+	save := func(context.Context, thresholdSnapshot) error { saved = true; return nil }
+	_, err := loadRules(func(context.Context) (thresholdSnapshot, error) { return s, nil }, save, time.Minute, log)(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "SPO2") {
+		t.Errorf("loadRules() with an infinite SpO2 default: error = %v, want it naming SPO2", err)
+	}
+	if saved {
+		t.Error("a table that doesn't build was cached")
 	}
 }

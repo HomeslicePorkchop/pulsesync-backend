@@ -471,8 +471,8 @@ func TestThresholdsReloadOnRequestOneAtATime(t *testing.T) {
 		}
 		return &ruleSet{}, nil
 	}
-	th, err := newThresholds(t.Context(), load, func(context.Context) (*ruleSet, time.Time, error) {
-		return nil, time.Time{}, errors.New("no cached copy")
+	th, err := newThresholds(t.Context(), load, func(context.Context) (*ruleSet, time.Time, time.Duration, error) {
+		return nil, time.Time{}, 0, errors.New("no cached copy")
 	}, newMetrics(), slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)

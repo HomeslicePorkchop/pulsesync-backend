@@ -58,23 +58,34 @@ func (c rulesCache) load(ctx context.Context) (thresholdSnapshot, error) {
 	return s, nil
 }
 
+// maxCacheClockSkew is how far in the future a cached copy may say it was
+// loaded: the workers' clocks differ a little, but a copy dated later than
+// that would never age out.
+const maxCacheClockSkew = time.Minute
+
 // cachedRules returns a function that builds the rules from the copy load
-// returns, and says when that copy was loaded from the database. A copy
-// loaded more than maxAge before now is refused: thresholds edited since
-// would be silently ignored.
-func cachedRules(load func(context.Context) (thresholdSnapshot, error), maxAge time.Duration, now func() time.Time, maxWindow time.Duration, log *slog.Logger) func(context.Context) (*ruleSet, time.Time, error) {
-	return func(ctx context.Context) (*ruleSet, time.Time, error) {
+// returns, and says when that copy was loaded from the database and how long
+// ago, by now. A copy loaded more than maxAge before now is refused:
+// thresholds edited since would be silently ignored. So is one dated more
+// than maxCacheClockSkew after now, by a worker whose clock is ahead or by
+// someone writing to Redis, which the age check would never refuse.
+func cachedRules(load func(context.Context) (thresholdSnapshot, error), maxAge time.Duration, now func() time.Time, maxWindow time.Duration, log *slog.Logger) func(context.Context) (*ruleSet, time.Time, time.Duration, error) {
+	return func(ctx context.Context) (*ruleSet, time.Time, time.Duration, error) {
 		s, err := load(ctx)
 		if err != nil {
-			return nil, time.Time{}, err
+			return nil, time.Time{}, 0, err
 		}
-		if age := now().Sub(s.LoadedAt); age > maxAge {
-			return nil, time.Time{}, fmt.Errorf("thresholds cached in Redis were loaded %s ago, longer than WORKERS_THRESHOLDS_CACHE_MAX_AGE (%s)", age.Round(time.Second), maxAge)
+		age := now().Sub(s.LoadedAt)
+		if age > maxAge {
+			return nil, time.Time{}, 0, fmt.Errorf("thresholds cached in Redis were loaded %s ago, longer than WORKERS_THRESHOLDS_CACHE_MAX_AGE (%s)", age.Round(time.Second), maxAge)
+		}
+		if age < -maxCacheClockSkew {
+			return nil, time.Time{}, 0, fmt.Errorf("thresholds cached in Redis say they were loaded at %s, %s in the future", s.LoadedAt.Format(time.RFC3339), (-age).Round(time.Second))
 		}
 		rs, err := buildRules(s.Rows, s.PatientWards, maxWindow, log)
 		if err != nil {
-			return nil, time.Time{}, fmt.Errorf("thresholds cached in Redis: %w", err)
+			return nil, time.Time{}, 0, fmt.Errorf("thresholds cached in Redis: %w", err)
 		}
-		return rs, s.LoadedAt, nil
+		return rs, s.LoadedAt, age, nil
 	}
 }
