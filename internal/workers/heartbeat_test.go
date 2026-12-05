@@ -176,7 +176,7 @@ func TestSweeperWaitsForAPendingPublish(t *testing.T) {
 }
 
 func TestSweeperRunsUntilCancelled(t *testing.T) {
-	s, marked := newTestSweeper([]silent{testSilent("sim-dev-00001", false, 0)}, publishTo(func(context.Context, ...*kgo.Record) kgo.ProduceResults {
+	s, marked := newTestSweeper([]silent{testSilent("sim-dev-00001", false, 0)}, publishTo(nil, func(context.Context, ...*kgo.Record) kgo.ProduceResults {
 		return kgo.ProduceResults{{}}
 	}))
 	ctx, cancel := context.WithCancel(t.Context())
@@ -196,7 +196,7 @@ func TestSweeperRunsUntilCancelled(t *testing.T) {
 // A full batch of due devices that were all dropped or expired (nothing
 // taken) still means more may be due: the sweep carries on in the same tick.
 func TestSweeperCarriesOnPastAFullBatchOfNothing(t *testing.T) {
-	s, marked := newTestSweeper(nil, publishTo(func(context.Context, ...*kgo.Record) kgo.ProduceResults {
+	s, marked := newTestSweeper(nil, publishTo(nil, func(context.Context, ...*kgo.Record) kgo.ProduceResults {
 		return kgo.ProduceResults{{}}
 	}))
 	s.batch = 2
@@ -218,7 +218,7 @@ func TestSweeperCarriesOnPastAFullBatchOfNothing(t *testing.T) {
 
 func TestPublishToSendsStatusesToTheirTopic(t *testing.T) {
 	var got []*kgo.Record
-	publish := publishTo(func(_ context.Context, rs ...*kgo.Record) kgo.ProduceResults {
+	publish := publishTo(nil, func(_ context.Context, rs ...*kgo.Record) kgo.ProduceResults {
 		got = rs
 		return kgo.ProduceResults{{}}
 	})

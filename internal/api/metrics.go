@@ -32,6 +32,8 @@ type metrics struct {
 	// (#73, #107).
 	liveLateAlerts   prometheus.Counter
 	liveFutureAlerts prometheus.Counter
+	// liveSignatures is 1 if alerts' signatures are checked (#39).
+	liveSignatures prometheus.Gauge
 }
 
 // alertLatencyBuckets cover a push from well under a second to a phone in
@@ -100,6 +102,10 @@ func newMetrics() *metrics {
 			Name: "api_live_records_invalid_total",
 			Help: "Kafka records the live feed skipped, by topic and reason.",
 		}, []string{"topic", "reason"}),
+		liveSignatures: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "api_live_alert_signatures_checked",
+			Help: "1 if the live feed sends only alerts the workers signed, 0 if there's no LOG_HASH_KEY to check them with.",
+		}),
 		liveDuplicates: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "api_live_alerts_duplicate_total",
 			Help: "Alerts not sent again because their alert_id was already sent.",
@@ -118,6 +124,9 @@ func newMetrics() *metrics {
 			Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5},
 		}),
 	}
+	// Alerted on (infra/prometheus/rules), so the first after a restart shows
+	// as an increase.
+	m.liveInvalid.WithLabelValues(alertsTopic, "bad_signature")
 	// Both hops from the start, so a dashboard shows 0 rather than no data.
 	m.alertHopNegative.WithLabelValues("receive")
 	m.alertHopNegative.WithLabelValues("end_to_end")
@@ -132,6 +141,7 @@ func newMetrics() *metrics {
 		m.requests, m.requestDuration, m.authFailures, m.thresholdEdits, m.registryChanges, m.alertReceipts,
 		m.alertReceiveDelay, m.alertEndToEnd, m.alertHopNegative, m.cacheErrors,
 		m.liveConnections, m.liveEvents, m.liveClosed, m.liveInvalid, m.liveDuplicates, m.liveDelay, m.liveLateAlerts, m.liveFutureAlerts,
+		m.liveSignatures,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)

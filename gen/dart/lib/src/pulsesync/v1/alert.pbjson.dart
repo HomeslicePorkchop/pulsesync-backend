@@ -88,6 +88,7 @@ const Alert$json = {
       '6': '.pulsesync.v1.HopTimestamps',
       '10': 'hops'
     },
+    {'1': 'mac', '3': 9, '4': 1, '5': 12, '10': 'mac'},
   ],
 };
 
@@ -98,7 +99,7 @@ final $typed_data.Uint8List alertDescriptor = $convert.base64Decode(
     'EhQKBXZhbHVlGAQgASgBUgV2YWx1ZRIcCgl0aHJlc2hvbGQYBSABKAFSCXRocmVzaG9sZBIyCg'
     'hzZXZlcml0eRgGIAEoDjIWLnB1bHNlc3luYy52MS5TZXZlcml0eVIIc2V2ZXJpdHkSMQoGd2lu'
     'ZG93GAcgASgLMhkuZ29vZ2xlLnByb3RvYnVmLkR1cmF0aW9uUgZ3aW5kb3cSLwoEaG9wcxgIIA'
-    'EoCzIbLnB1bHNlc3luYy52MS5Ib3BUaW1lc3RhbXBzUgRob3Bz');
+    'EoCzIbLnB1bHNlc3luYy52MS5Ib3BUaW1lc3RhbXBzUgRob3BzEhAKA21hYxgJIAEoDFIDbWFj');
 
 @$core.Deprecated('Use alertClearedDescriptor instead')
 const AlertCleared$json = {

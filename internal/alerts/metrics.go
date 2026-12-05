@@ -28,6 +28,10 @@ type metrics struct {
 	backlogErrors  prometheus.Counter
 	dryRun         prometheus.Gauge
 	batchesCut     prometheus.Counter
+	// badSignature counts alerts skipped for lacking the workers' signature,
+	// and signatures is 1 if signatures are checked (#39).
+	badSignature prometheus.Counter
+	signatures   prometheus.Gauge
 }
 
 func newMetrics() *metrics {
@@ -94,6 +98,14 @@ func newMetrics() *metrics {
 			Name: "alerts_batches_cut_total",
 			Help: "Batches cut short at the batch budget (15 s), their remaining alerts fetched again by the next poll.",
 		}),
+		badSignature: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "alerts_bad_signature_total",
+			Help: "Records skipped because they don't carry the workers' signature (#39), so aren't pushed.",
+		}),
+		signatures: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "alerts_signatures_checked",
+			Help: "1 if only alerts the workers signed are pushed, 0 if there's no LOG_HASH_KEY to check them with.",
+		}),
 		dryRun: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "alerts_dry_run",
 			Help: "1 if the service has no Firebase service account key and only logs pushes, else 0.",
@@ -104,7 +116,7 @@ func newMetrics() *metrics {
 	m.pushes.WithLabelValues("service_error")
 	m.reg.MustRegister(
 		m.consumed, m.invalid, m.duplicates, m.dispatched, m.noRecipients, m.pushes, m.fcmErrors,
-		m.tokensRemoved, m.tokensPurged, m.stepErrors, m.hopsUnrecorded, m.dispatchDelay, m.backlog, m.backlogErrors, m.dryRun, m.batchesCut,
+		m.tokensRemoved, m.tokensPurged, m.stepErrors, m.hopsUnrecorded, m.dispatchDelay, m.backlog, m.backlogErrors, m.dryRun, m.batchesCut, m.badSignature, m.signatures,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)

@@ -22,6 +22,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/alertsig"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/telemetry"
 )
 
@@ -562,9 +563,12 @@ func (h *hub) patientsFor(s *pulsesyncv1.LiveSubscribe) []string {
 type feed struct {
 	hub     *hub
 	maxSkew time.Duration
-	now     func() time.Time
-	m       *metrics
-	log     *slog.Logger
+	// key, if set, checks alerts' signatures: only alerts the workers
+	// signed are sent (#39).
+	key alertsig.Key
+	now func() time.Time
+	m   *metrics
+	log *slog.Logger
 
 	// alerts already sent, by alert_id, and when; only the goroutine
 	// consuming the alerts topic uses it, as it does replay.
@@ -675,6 +679,13 @@ func (f *feed) handle(r *kgo.Record) {
 			f.m.liveInvalid.WithLabelValues(r.Topic, "malformed").Inc()
 			return
 		}
+		if f.key != nil && !f.key.Verify(&a) {
+			f.m.liveInvalid.WithLabelValues(r.Topic, "bad_signature").Inc()
+			return
+		}
+		// The signature is between the workers and their consumers, not
+		// for clients.
+		a.Mac = nil
 		if f.seen(a.GetAlertId(), now) {
 			f.m.liveDuplicates.Inc()
 			return

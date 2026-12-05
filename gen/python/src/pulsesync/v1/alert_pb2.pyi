@@ -33,7 +33,7 @@ SEVERITY_WARNING: Severity
 SEVERITY_CRITICAL: Severity
 
 class Alert(_message.Message):
-    __slots__ = ("alert_id", "patient_id", "metric", "value", "threshold", "severity", "window", "hops")
+    __slots__ = ("alert_id", "patient_id", "metric", "value", "threshold", "severity", "window", "hops", "mac")
     ALERT_ID_FIELD_NUMBER: _ClassVar[int]
     PATIENT_ID_FIELD_NUMBER: _ClassVar[int]
     METRIC_FIELD_NUMBER: _ClassVar[int]
@@ -42,6 +42,7 @@ class Alert(_message.Message):
     SEVERITY_FIELD_NUMBER: _ClassVar[int]
     WINDOW_FIELD_NUMBER: _ClassVar[int]
     HOPS_FIELD_NUMBER: _ClassVar[int]
+    MAC_FIELD_NUMBER: _ClassVar[int]
     alert_id: str
     patient_id: str
     metric: Metric
@@ -50,7 +51,8 @@ class Alert(_message.Message):
     severity: Severity
     window: _duration_pb2.Duration
     hops: HopTimestamps
-    def __init__(self, alert_id: _Optional[str] = ..., patient_id: _Optional[str] = ..., metric: _Optional[_Union[Metric, str]] = ..., value: _Optional[float] = ..., threshold: _Optional[float] = ..., severity: _Optional[_Union[Severity, str]] = ..., window: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., hops: _Optional[_Union[HopTimestamps, _Mapping]] = ...) -> None: ...
+    mac: bytes
+    def __init__(self, alert_id: _Optional[str] = ..., patient_id: _Optional[str] = ..., metric: _Optional[_Union[Metric, str]] = ..., value: _Optional[float] = ..., threshold: _Optional[float] = ..., severity: _Optional[_Union[Severity, str]] = ..., window: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., hops: _Optional[_Union[HopTimestamps, _Mapping]] = ..., mac: _Optional[bytes] = ...) -> None: ...
 
 class AlertCleared(_message.Message):
     __slots__ = ("alert_id", "patient_id", "metric", "severity", "window", "cleared_at")
