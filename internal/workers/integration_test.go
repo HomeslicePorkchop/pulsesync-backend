@@ -1028,9 +1028,10 @@ func TestIntegrationSilentDevicesAreFlagged(t *testing.T) {
 						statuses[st.GetDeviceId()] = append(statuses[st.GetDeviceId()], seenStatus{&st, now})
 					}
 				case AlertsTopic:
+					// Persist's tests, run in parallel, produce "not an alert".
 					var a pulsesyncv1.Alert
-					if err := proto.Unmarshal(r.Value, &a); err != nil {
-						t.Fatal(err)
+					if proto.Unmarshal(r.Value, &a) != nil {
+						return
 					}
 					if isOurs(a.GetPatientId(), patients) {
 						alerts[a.GetPatientId()] = append(alerts[a.GetPatientId()], &a)
