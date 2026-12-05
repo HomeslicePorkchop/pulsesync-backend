@@ -240,8 +240,10 @@ services:
     stop_grace_period: 15s
     restart: on-failure
 
-  # Stores every frame from the telemetry topic in TimescaleDB (#8), in its
-  # own consumer group so it never slows the stream workers. Scale with
+  # Stores every frame from the telemetry topic in TimescaleDB (#8), and every
+  # alert from the alerts topic for the alert history (#39), each in its own
+  # consumer group (persist, persist-alerts) so it never slows the stream
+  # workers or the alert service. Scale with
   # `docker compose --profile app up -d --scale persist=N`; instances share
   # the 12 partitions. No port is published, so instances don't clash;
   # Prometheus scrapes each one as job `persist`.

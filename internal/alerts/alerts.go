@@ -31,6 +31,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/alertsig"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/health"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
@@ -85,7 +86,7 @@ func Healthcheck() error {
 }
 
 // Run is the alert service's service.RunFunc.
-func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
+func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 	cfg, err := LoadConfig()
 	if err != nil {
 		return err
@@ -189,6 +190,12 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 	registry := recipients.New(pool)
 	go purgeStaleTokens(runCtx, registry, purgeInterval, m, log)
 
+	key := alertsig.NewKey(common.LogHashKey)
+	if key == nil {
+		log.Warn("LOG_HASH_KEY is not set; pushing alerts without checking the workers signed them")
+	} else {
+		m.signatures.Set(1)
+	}
 	log.Info("consuming", slog.String("topic", Topic), slog.String("group", cfg.Group),
 		slog.Bool("dry_run", isDryRun(snd)), slog.String("metrics_addr", cfg.MetricsAddr))
 	c := &consumer{
@@ -196,6 +203,7 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 		commits:     commits,
 		batchSize:   cfg.BatchSize,
 		batchBudget: batchBudget,
+		key:         key,
 		d: &dispatcher{
 			dedupe:       redisDedupe{rdb: rdb, prefix: dedupePrefix, ttl: cfg.DedupeFor},
 			recipients:   registry,
@@ -588,9 +596,12 @@ type consumer struct {
 	// batchBudget is how long into a batch a new alert may still be started
 	// (the batchBudget constant).
 	batchBudget time.Duration
-	d           *dispatcher
-	m           *metrics
-	log         *slog.Logger
+	// key, if set, checks alerts' signatures: only alerts the workers signed
+	// are pushed (#39).
+	key alertsig.Key
+	d   *dispatcher
+	m   *metrics
+	log *slog.Logger
 }
 
 // run consumes until ctx is cancelled. A batch is committed only once every
@@ -686,7 +697,15 @@ func (c *consumer) handle(ctx context.Context, records []*kgo.Record) (handled i
 		}
 		c.m.consumed.Inc()
 		var a pulsesyncv1.Alert
-		if err := proto.Unmarshal(r.Value, &a); err != nil || !valid(&a) {
+		if err := proto.Unmarshal(r.Value, &a); err != nil {
+			c.m.invalid.Inc()
+			continue
+		}
+		if c.key != nil && !c.key.Verify(&a) {
+			c.m.badSignature.Inc()
+			continue
+		}
+		if !valid(&a) {
 			c.m.invalid.Inc()
 			continue
 		}

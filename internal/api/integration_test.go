@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,6 +21,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -28,6 +30,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/alertsig"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
@@ -55,6 +59,12 @@ type stack struct {
 	redisAddr, redisPassword string
 	// env is infra/.env.
 	env map[string]string
+}
+
+// alertKey is the workers' alert signing key, from infra/.env's LOG_HASH_KEY
+// as the stack's services have it.
+func (s stack) alertKey() alertsig.Key {
+	return alertsig.NewKey(config.Secret(s.env["LOG_HASH_KEY"]))
 }
 
 func integrationStack(t *testing.T) stack {
@@ -162,7 +172,7 @@ func (s stack) apiServerFor(t *testing.T, staff fixedStaff) *httptest.Server {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	closeFeed, err := startFeed(ctx, s.brokers, s.apiAuth, h, testLookback, 5*time.Minute, m, log)
+	closeFeed, err := startFeed(ctx, s.brokers, s.apiAuth, h, testLookback, 5*time.Minute, s.alertKey(), m, log)
 	if err != nil {
 		cancel()
 		t.Fatal(err)
@@ -262,11 +272,7 @@ func assertPatientFilters(t *testing.T, s stack, srv *httptest.Server, patient, 
 
 	list := func(path string) []Patient {
 		t.Helper()
-		var patients struct{ Patients []Patient }
-		if code := call(t, srv, "uid-v", "GET", path, "", &patients); code != 200 {
-			t.Fatalf("GET %s = %d", path, code)
-		}
-		return patients.Patients
+		return listPatients(t, srv, path)
 	}
 	ids := func(path string) []string {
 		t.Helper()
@@ -338,6 +344,188 @@ func assertPatientFilters(t *testing.T, s stack, srv *httptest.Server, patient, 
 		if code := call(t, srv, "uid-v", "GET", path, "", nil); code != 400 {
 			t.Errorf("GET %s = %d, want 400", path, code)
 		}
+	}
+}
+
+// patientsPage is a GET /v1/patients reply.
+type patientsPage struct {
+	Patients []Patient
+	Next     *string
+}
+
+// listPatients returns every patient GET path lists, following next.
+func listPatients(t *testing.T, srv *httptest.Server, path string) []Patient {
+	t.Helper()
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	var all []Patient
+	after := ""
+	for pages := 0; ; pages++ {
+		p := path
+		if after != "" {
+			p += sep + "after=" + url.QueryEscape(after)
+		}
+		if pages > 1000 {
+			t.Fatalf("GET %s: more than 1000 pages", path)
+		}
+		var page patientsPage
+		if code := call(t, srv, "uid-v", "GET", p, "", &page); code != 200 {
+			t.Fatalf("GET %s = %d (page %d)", p, code, pages)
+		}
+		all = append(all, page.Patients...)
+		if page.Next == nil {
+			return all
+		}
+		after = *page.Next
+	}
+}
+
+// TestIntegrationPatientsPaging checks GET /v1/patients pages through a ward
+// and through the patients in no ward in ID order, each patient once, and
+// returns at most 1000 by default (#64).
+func TestIntegrationPatientsPaging(t *testing.T) {
+	s := integrationStack(t)
+	srv := s.apiServer(t)
+	n := rand.Uint32() //nolint:gosec // not security-sensitive
+	ward := fmt.Sprintf("it-page-ward-%08x", n)
+	prefix := fmt.Sprintf("it-page-pat-%08x-", n)
+	t.Cleanup(func() { _, _ = s.db.Exec(context.Background(), `DELETE FROM patients WHERE id LIKE $1`, prefix+"%") })
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := s.db.Exec(t.Context(), sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Five in the ward, three in none.
+	exec(`INSERT INTO patients (id, display_name, ward)
+		SELECT $1 || 'w' || i, 'Integration test', $2 FROM generate_series(1, 5) i`, prefix, ward)
+	exec(`INSERT INTO patients (id, display_name) SELECT $1 || 'u' || i, 'Integration test' FROM generate_series(1, 3) i`, prefix)
+
+	// Two at a time, with a patient added to the ward between pages, before
+	// the cursor: every patient once, in order, and the new one in none.
+	var got []string
+	after := ""
+	for pages := 0; ; pages++ {
+		p := "/v1/patients?limit=2&ward=" + url.QueryEscape(ward)
+		if after != "" {
+			p += "&after=" + url.QueryEscape(after)
+		}
+		var page patientsPage
+		if code := call(t, srv, "uid-v", "GET", p, "", &page); code != 200 || len(page.Patients) > 2 || pages > 3 {
+			t.Fatalf("page %d = %d with %d patients", pages, code, len(page.Patients))
+		}
+		for _, pt := range page.Patients {
+			got = append(got, pt.ID)
+		}
+		if pages == 0 {
+			exec(`INSERT INTO patients (id, display_name, ward) VALUES ($1, 'Integration test', $2)`, prefix+"w0", ward)
+		}
+		if page.Next == nil {
+			break
+		}
+		after = *page.Next
+	}
+	if want := []string{prefix + "w1", prefix + "w2", prefix + "w3", prefix + "w4", prefix + "w5"}; !slices.Equal(got, want) {
+		t.Errorf("paged through %v, want %v", got, want)
+	}
+
+	// The patients in no ward, a few at a time among other tests'.
+	var unassigned []string
+	for _, pt := range listPatients(t, srv, "/v1/patients?unassigned=true&limit=2") {
+		if strings.HasPrefix(pt.ID, prefix) {
+			unassigned = append(unassigned, pt.ID)
+		}
+	}
+	if want := []string{prefix + "u1", prefix + "u2", prefix + "u3"}; !slices.Equal(unassigned, want) {
+		t.Errorf("paged through %v in no ward, want %v", unassigned, want)
+	}
+
+	// Without a limit, 1000 and a next, then the rest.
+	big := fmt.Sprintf("it-page-big-%08x", n)
+	exec(`INSERT INTO patients (id, display_name, ward)
+		SELECT $1 || 'b' || lpad(i::text, 4, '0'), 'Integration test', $2 FROM generate_series(1, 1001) i`, prefix, big)
+	var first patientsPage
+	if code := call(t, srv, "uid-v", "GET", "/v1/patients?ward="+url.QueryEscape(big), "", &first); code != 200 ||
+		len(first.Patients) != 1000 || first.Next == nil {
+		t.Fatalf("GET a ward of 1001 = %d with %d patients and next %v, want 1000 and a next", code, len(first.Patients), first.Next)
+	}
+	var rest patientsPage
+	if code := call(t, srv, "uid-v", "GET", "/v1/patients?ward="+url.QueryEscape(big)+"&after="+url.QueryEscape(*first.Next), "", &rest); code != 200 ||
+		len(rest.Patients) != 1 || rest.Patients[0].ID != prefix+"b1001" || rest.Next != nil {
+		t.Errorf("its second page = %d with %v and next %v, want only %sb1001", code, rest.Patients, rest.Next, prefix)
+	}
+
+	// Text Postgres can't hold is refused before it reaches the database,
+	// rather than failing there (500).
+	for p, want := range map[string]int{
+		"/v1/patients?limit=0":    400,
+		"/v1/patients?limit=1001": 400,
+		"/v1/patients?after=%21":  400,
+		"/v1/patients?after=AA":   400,
+		"/v1/patients?after=" + url.QueryEscape(patientCursor("pat\x00")): 400,
+		"/v1/patients?limit=1000":        200,
+		"/v1/patients?ward=%FF":          400,
+		"/v1/patients?ward=%00":          400,
+		"/v1/devices?patient=%FF":        400,
+		"/v1/patients/%FF":               404,
+		"/v1/patients/pat%00/thresholds": 404,
+		"/v1/patients/%C3/alerts":        404,
+	} {
+		if code := call(t, srv, "uid-v", "GET", p, "", nil); code != want {
+			t.Errorf("GET %s = %d, want %d", p, code, want)
+		}
+	}
+}
+
+// TestIntegrationPatientWardsAreNamed checks a patient's ward is a name of 1
+// to 128 bytes or NULL, as the API takes ward names, and that migration
+// 000010 moves empty wards to none (#64).
+func TestIntegrationPatientWardsAreNamed(t *testing.T) {
+	s := integrationStack(t)
+	id := fmt.Sprintf("it-ward-pat-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
+	t.Cleanup(func() { _, _ = s.db.Exec(context.Background(), `DELETE FROM patients WHERE id = $1`, id) })
+	for _, ward := range []string{"", strings.Repeat("w", 129), strings.Repeat("ä", 65)} {
+		_, err := s.db.Exec(t.Context(), `INSERT INTO patients (id, display_name, ward) VALUES ($1, 'Integration test', $2)`, id, ward)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.ConstraintName != "patients_ward_length" {
+			t.Errorf("inserting a patient in ward %q: %v, want patients_ward_length violated", ward, err)
+		}
+	}
+	if _, err := s.db.Exec(t.Context(), `INSERT INTO patients (id, display_name, ward) VALUES ($1, 'Integration test', $2)`, id, strings.Repeat("ä", 64)); err != nil {
+		t.Errorf("inserting a patient in a ward of 128 bytes: %v", err)
+	}
+	if _, err := s.db.Exec(t.Context(), `DELETE FROM patients WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+
+	// The down and up migrations, in a transaction that's rolled back.
+	migration := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile("../../migrations/000010_patients_ward_check." + name + ".sql") //nolint:gosec // a migration in this repo
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	tx, err := s.db.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	for _, sql := range []string{
+		migration("down"),
+		`INSERT INTO patients (id, display_name, ward) VALUES ('` + id + `', 'Integration test', '')`,
+		migration("up"),
+	} {
+		if _, err := tx.Exec(t.Context(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ward *string
+	if err := tx.QueryRow(t.Context(), `SELECT ward FROM patients WHERE id = $1`, id).Scan(&ward); err != nil || ward != nil {
+		t.Errorf("after migrating, a '' ward = %v (%v), want NULL", ward, err)
 	}
 }
 
@@ -777,6 +965,7 @@ func TestIntegrationLiveFeed(t *testing.T) {
 	}
 	alert := &pulsesyncv1.Alert{AlertId: fmt.Sprintf("it%08x", rand.Uint32()), PatientId: patient, //nolint:gosec // not security-sensitive
 		Metric: pulsesyncv1.Metric_METRIC_SPO2, Severity: pulsesyncv1.Severity_SEVERITY_CRITICAL, Value: 84, Threshold: 90}
+	s.alertKey().Sign(alert)
 	produce(alertsTopic, alert)
 	produce(alertsTopic, alert)
 	produce(deviceStatusTopic, &pulsesyncv1.DeviceStatus{DeviceId: device, State: pulsesyncv1.DeviceState_DEVICE_STATE_DISCONNECTED})

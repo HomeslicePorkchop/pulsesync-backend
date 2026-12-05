@@ -144,11 +144,19 @@ func scanPatient(r pgx.CollectableRow) (Patient, error) {
 	return p, r.Scan(&p.ID, &p.DisplayName, &p.Ward, &p.DeviceIDs)
 }
 
-// patients lists patients: those in no ward if unassigned, else those in
-// ward if it isn't empty.
-func (s *store) patients(ctx context.Context, ward string, unassigned bool) ([]Patient, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+patientColumns+` FROM patients p
-		WHERE CASE WHEN $2 THEN p.ward IS NULL ELSE $1 = '' OR p.ward = $1 END ORDER BY p.id`, ward, unassigned)
+// patients lists up to limit patients in ID order, after the ID after if
+// it's set: those in no ward if unassigned, else those in ward if it isn't
+// empty. The query reads the primary key in order, from after: a separate
+// statement for later pages, so a cached generic plan can still start there.
+func (s *store) patients(ctx context.Context, ward string, unassigned bool, after *string, limit int) ([]Patient, error) {
+	query := `SELECT ` + patientColumns + ` FROM patients p
+		WHERE CASE WHEN $2 THEN p.ward IS NULL ELSE $1 = '' OR p.ward = $1 END`
+	args := []any{ward, unassigned, limit}
+	if after != nil {
+		query += ` AND p.id > $4`
+		args = append(args, *after)
+	}
+	rows, err := s.pool.Query(ctx, query+` ORDER BY p.id LIMIT $3`, args...)
 	if err != nil {
 		return nil, err
 	}

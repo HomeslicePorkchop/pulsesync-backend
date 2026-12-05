@@ -68,6 +68,18 @@ export declare type Alert = Message<"pulsesync.v1.Alert"> & {
    * @generated from field: pulsesync.v1.HopTimestamps hops = 8;
    */
   hops?: HopTimestamps | undefined;
+
+  /**
+   * The workers' HMAC-SHA256 of the fields above that the persist service
+   * stores (all but hops' ingested_at, consumed_at, dispatched_at and
+   * received_at), under a key derived from LOG_HASH_KEY, so persist, the
+   * API's live feed and the alert service take only alerts the workers
+   * raised (internal/alertsig). Unset if the workers have no LOG_HASH_KEY,
+   * and on alerts the live feed sends to clients.
+   *
+   * @generated from field: bytes mac = 9;
+   */
+  mac: Uint8Array;
 };
 
 /**
