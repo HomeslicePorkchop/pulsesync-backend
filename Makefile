@@ -132,7 +132,7 @@ monitoring-check:
 	$(AMTOOL) config routes test --config.file=/etc/alertmanager/pulsesync/alertmanager.yml \
 		--verify.receivers=discord alertname=TargetDown severity=warning
 
-## up: start local infrastructure, create topics, migrate, register the simulated devices, then build and start the services
+## up: start local infrastructure, create topics, migrate, register the simulated devices, build and start the services, then recreate Kong
 up:
 	@sh infra/init-env.sh
 	$(COMPOSE) up -d --wait --wait-timeout 180
@@ -140,6 +140,13 @@ up:
 	$(COMPOSE) run --rm migrate
 	$(MAKE) seed-sim
 	$(COMPOSE) --profile app up -d --build --wait --wait-timeout 120
+# Kong came up above before ingest and api were up (or while they were
+# being replaced). After its lookups for them had failed for minutes, as
+# when the images are built from cold, Kong proxied to them but never
+# reported them healthy (#75; the cause isn't confirmed). Recreated, it
+# starts with every target up. A reload probably isn't enough (untested):
+# nginx keeps the health checker's shared memory across one.
+	$(COMPOSE) up -d --force-recreate --no-deps --wait --wait-timeout 120 kong
 
 ## seed-sim: register SIM_DEVICES simulated devices and patients (default 100) in SIM_WARDS wards (default 4); ingest sees new ones within 30 s
 # As in seed-staff, the values reach psql through the environment, so shell

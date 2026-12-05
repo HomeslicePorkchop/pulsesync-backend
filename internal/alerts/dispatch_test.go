@@ -17,8 +17,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/alertsig"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/logging"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/recipients"
 )
@@ -119,7 +122,7 @@ func newTestDispatcher(to []recipients.Recipient, script map[string][]error) (*d
 		s.script = map[string][]error{}
 	}
 	d := &dispatcher{
-		dedupe: dd, recipients: rs, hops: &fakeHops{}, sender: s, fcmDown: &atomic.Bool{}, pushDeadline: pushDeadline,
+		dedupe: dd, recipients: rs, hops: &fakeHops{}, sender: s, fcmDown: &atomic.Bool{}, pushDeadline: pushDeadline, maxAge: 6 * time.Minute,
 		now: func() time.Time { return t0.Add(time.Second) }, m: newMetrics(), log: slog.New(slog.DiscardHandler),
 	}
 	return d, dd, rs, s
@@ -302,6 +305,45 @@ func TestDispatchStopsAtShutdownWithoutMarking(t *testing.T) {
 	}
 }
 
+// TestDispatchDropsExpiredAlerts checks an alert detected more than maxAge
+// ago is dropped, not pushed or marked, as a new group's first start or a
+// backlog after an outage delivers (#119), while one detected at maxAge is
+// still pushed.
+func TestDispatchDropsExpiredAlerts(t *testing.T) {
+	to := []recipients.Recipient{{Token: "a", Platform: "ANDROID"}}
+	for name, tc := range map[string]struct {
+		detected *timestamppb.Timestamp
+		pushed   bool
+	}{
+		"past the max age": {timestamppb.New(t0.Add(time.Second - 6*time.Minute - time.Millisecond)), false},
+		"at the max age":   {timestamppb.New(t0.Add(time.Second - 6*time.Minute)), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, dd, _, s := newTestDispatcher(to, nil)
+			hops := &fakeHops{}
+			d.hops = hops
+			a := testAlert("alert-1", pulsesyncv1.Severity_SEVERITY_CRITICAL)
+			a.Hops.DetectedAt = tc.detected
+			if !d.dispatch(t.Context(), a) {
+				t.Fatal("dispatch returned false")
+			}
+			if pushed := len(s.sent["a"]) == 1; pushed != tc.pushed {
+				t.Fatalf("%d pushes, want pushed %v", len(s.sent["a"]), tc.pushed)
+			}
+			expired := 0.0
+			if !tc.pushed {
+				expired = 1
+			}
+			if got := testutil.ToFloat64(d.m.expired); got != expired {
+				t.Errorf("alerts_expired_total = %v, want %v", got, expired)
+			}
+			if dd.done["alert-1"] != tc.pushed || (hops.calls > 0) != tc.pushed {
+				t.Errorf("marked dispatched %v, hops recorded %d times; want both only if pushed", dd.done["alert-1"], hops.calls)
+			}
+		})
+	}
+}
+
 func TestDispatchWithNoRecipients(t *testing.T) {
 	d, dd, _, _ := newTestDispatcher(nil, nil)
 	if !d.dispatch(t.Context(), testAlert("alert-4", pulsesyncv1.Severity_SEVERITY_CRITICAL)) || !dd.done["alert-4"] {
@@ -367,6 +409,8 @@ func TestValidAlerts(t *testing.T) {
 		"no patient":       func(a *pulsesyncv1.Alert) { a.PatientId = "" },
 		"unknown severity": func(a *pulsesyncv1.Alert) { a.Severity = 12345 },
 		"no severity":      func(a *pulsesyncv1.Alert) { a.Severity = pulsesyncv1.Severity_SEVERITY_UNSPECIFIED },
+		"no detected_at":   func(a *pulsesyncv1.Alert) { a.Hops.DetectedAt = nil },
+		"no hops":          func(a *pulsesyncv1.Alert) { a.Hops = nil },
 	} {
 		a := proto.CloneOf(ok)
 		mutate(a)
@@ -410,6 +454,35 @@ func TestRewindTo(t *testing.T) {
 		if len(got[topic]) != len(ps) {
 			t.Errorf("%s: %v, want %v", topic, got[topic], ps)
 		}
+	}
+}
+
+func TestHandlePushesOnlySignedAlerts(t *testing.T) {
+	to := []recipients.Recipient{{Token: "a", Platform: "ANDROID"}}
+	d, _, _, s := newTestDispatcher(to, nil)
+	key := alertsig.NewKey(config.Secret(strings.Repeat("k", 32)))
+	var records []*kgo.Record
+	for _, sign := range []func(*pulsesyncv1.Alert){
+		func(*pulsesyncv1.Alert) {},
+		alertsig.NewKey(config.Secret(strings.Repeat("o", 32))).Sign,
+		func(a *pulsesyncv1.Alert) { key.Sign(a); a.Severity = pulsesyncv1.Severity_SEVERITY_WARNING },
+		key.Sign,
+	} {
+		a := testAlert(fmt.Sprintf("%032x", len(records)+1), pulsesyncv1.Severity_SEVERITY_CRITICAL)
+		sign(a)
+		b, err := proto.Marshal(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, &kgo.Record{Value: b})
+	}
+	c := &consumer{key: key, batchBudget: time.Hour, d: d, m: d.m, log: d.log}
+	if n, ok := c.handle(t.Context(), records); !ok || n != len(records) {
+		t.Fatalf("handled %d, %v; want %d, true", n, ok, len(records))
+	}
+	if len(s.sent["a"]) != 1 || testutil.ToFloat64(d.m.badSignature) != 3 || testutil.ToFloat64(d.m.invalid) != 0 {
+		t.Errorf("%d pushes, %v bad signatures, %v invalid; want only the signed alert pushed and the other 3 counted",
+			len(s.sent["a"]), testutil.ToFloat64(d.m.badSignature), testutil.ToFloat64(d.m.invalid))
 	}
 }
 

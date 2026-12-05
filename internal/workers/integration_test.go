@@ -336,7 +336,7 @@ func TestIntegrationCommitsOnlyWrittenBatches(t *testing.T) {
 
 	consume := func(add addFunc, until func() bool) {
 		t.Helper()
-		cl, err := kafkagroup.NewClient(s.brokers, group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute), s.auth...)
+		cl, err := kafkagroup.NewClient(s.brokers, group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute), func() {}, s.auth...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -599,9 +599,11 @@ func TestIntegrationCriticalFrameRaisesOneAlert(t *testing.T) {
 			fetches := cl.PollFetches(ctx)
 			cancel()
 			fetches.EachRecord(func(r *kgo.Record) {
+				// Other packages' tests, run in parallel, produce records
+				// that aren't alerts (persist's "not an alert").
 				var a pulsesyncv1.Alert
-				if err := proto.Unmarshal(r.Value, &a); err != nil {
-					t.Fatal(err)
+				if proto.Unmarshal(r.Value, &a) != nil {
+					return
 				}
 				// The test device's disconnect alert, once it falls silent,
 				// isn't the one under test.
@@ -655,7 +657,7 @@ func TestIntegrationCriticalFrameRaisesOneAlert(t *testing.T) {
 func TestIntegrationShutdownLeavesTheGroup(t *testing.T) {
 	s := integrationStack(t)
 	group := fmt.Sprintf("it-workers-shutdown-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
-	cl, err := kafkagroup.NewClient(s.brokers, group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute), s.auth...)
+	cl, err := kafkagroup.NewClient(s.brokers, group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute), func() {}, s.auth...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1002,9 +1004,10 @@ func TestIntegrationSilentDevicesAreFlagged(t *testing.T) {
 						statuses[st.GetDeviceId()] = append(statuses[st.GetDeviceId()], seenStatus{&st, now})
 					}
 				case AlertsTopic:
+					// Persist's tests, run in parallel, produce "not an alert".
 					var a pulsesyncv1.Alert
-					if err := proto.Unmarshal(r.Value, &a); err != nil {
-						t.Fatal(err)
+					if proto.Unmarshal(r.Value, &a) != nil {
+						return
 					}
 					if isOurs(a.GetPatientId(), patients) {
 						alerts[a.GetPatientId()] = append(alerts[a.GetPatientId()], &a)

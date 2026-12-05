@@ -18,6 +18,8 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/alertsig"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 )
 
 func testHub() *hub {
@@ -43,7 +45,7 @@ func TestHubRoutesBySubscription(t *testing.T) {
 	byPatient.subscribe(&pulsesyncv1.LiveSubscribe{PatientIds: []string{"pat-1"}})
 	byWard.subscribe(&pulsesyncv1.LiveSubscribe{Wards: []string{"ICU"}})
 	for _, c := range []*liveConn{byPatient, byWard, none} {
-		h.add(c)
+		h.add(c, "uid-1")
 	}
 	for _, p := range []string{"pat-1", "pat-2", "pat-3", "pat-unknown"} {
 		h.publish(liveEvent{kind: "telemetry", patientID: p, data: []byte(p)})
@@ -72,7 +74,7 @@ func TestSlowConnectionIsClosed(t *testing.T) {
 	h := testHub()
 	slow := newLiveConn()
 	slow.subscribe(&pulsesyncv1.LiveSubscribe{PatientIds: []string{"pat-1"}})
-	h.add(slow)
+	h.add(slow, "uid-1")
 	for range sendQueue + 1 {
 		h.publish(liveEvent{kind: "telemetry", patientID: "pat-1", data: []byte("x")})
 	}
@@ -90,7 +92,7 @@ func TestFeedForwardsRecords(t *testing.T) {
 	h := testHub()
 	c := newLiveConn()
 	c.subscribe(&pulsesyncv1.LiveSubscribe{PatientIds: []string{"pat-1"}})
-	h.add(c)
+	h.add(c, "uid-1")
 	f := newFeed(h, 5*time.Minute, h.m, slog.New(slog.DiscardHandler))
 	enc := func(m proto.Message) []byte {
 		b, err := proto.Marshal(m)
@@ -138,6 +140,53 @@ func TestFeedForwardsRecords(t *testing.T) {
 	f.handle(&kgo.Record{Topic: alertsTopic, Value: enc(alert)})
 	if len(c.out) != 1 || len(f.alerts) != 1 {
 		t.Errorf("an alert_id was remembered past alertMemory (%d queued, %d remembered)", len(c.out), len(f.alerts))
+	}
+}
+
+func TestFeedSendsOnlySignedAlertsWithoutTheirSignature(t *testing.T) {
+	h := testHub()
+	c := newLiveConn()
+	c.subscribe(&pulsesyncv1.LiveSubscribe{PatientIds: []string{"pat-1"}})
+	h.add(c, "uid-1")
+	key := alertsig.NewKey(config.Secret(strings.Repeat("k", 32)))
+	f := newFeed(h, 5*time.Minute, h.m, slog.New(slog.DiscardHandler))
+	f.key = key
+	enc := func(id string, sign func(*pulsesyncv1.Alert)) []byte {
+		a := &pulsesyncv1.Alert{AlertId: id, PatientId: "pat-1", Metric: pulsesyncv1.Metric_METRIC_SPO2}
+		sign(a)
+		b, err := proto.Marshal(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	for _, v := range [][]byte{
+		enc("unsigned", func(*pulsesyncv1.Alert) {}),
+		enc("forged", alertsig.NewKey(config.Secret(strings.Repeat("o", 32))).Sign),
+		enc("changed", func(a *pulsesyncv1.Alert) { key.Sign(a); a.Value = 1 }),
+		enc("signed", key.Sign),
+	} {
+		f.handle(&kgo.Record{Topic: alertsTopic, Value: v})
+	}
+	if len(c.out) != 1 {
+		t.Fatalf("%d events queued, want only the signed alert's", len(c.out))
+	}
+	b := <-c.out
+	var ev pulsesyncv1.LiveEvent
+	if err := protojson.Unmarshal(b, &ev); err != nil || ev.GetAlert().GetAlertId() != "signed" {
+		t.Fatalf("event = %v (%v), want the signed alert", &ev, err)
+	}
+	if strings.Contains(string(b), `"mac"`) {
+		t.Errorf("the event sent to clients carries the signature: %s", b)
+	}
+	if n := testutil.ToFloat64(h.m.liveInvalid.WithLabelValues(alertsTopic, "bad_signature")); n != 3 {
+		t.Errorf("bad_signature = %v, want the 3 unsigned or tampered alerts", n)
+	}
+	// What the hub keeps for open-alert snapshots has no signature either.
+	for _, a := range h.openAlerts([]string{"pat-1"}) {
+		if a.GetMac() != nil {
+			t.Error("an open alert keeps its signature")
+		}
 	}
 }
 
@@ -241,6 +290,23 @@ func TestLiveRefusesBadClients(t *testing.T) {
 				t.Errorf("closed with %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestLiveLimitsAuthsAndSubscribes(t *testing.T) {
+	h, url, _ := liveServer(t)
+	ws := dial(t, url)
+	sendReq(t, ws, authReq(mint(t, time.Now(), nil)))
+	// Well past the burst, so a slow runner refilling a token or two can't
+	// hide the limit.
+	for range 2 * ackBurst {
+		sendReq(t, ws, subscribeReq([]string{"pat-1"}, nil))
+	}
+	if got := closedWith(t, ws); got != closeTooManyRequests {
+		t.Errorf("closed with %d, want 4429 after %d requests at once", got, 2*ackBurst+1)
+	}
+	if n := testutil.ToFloat64(h.m.liveClosed.WithLabelValues("rate_limited")); n != 1 {
+		t.Errorf("api_live_closed_total{reason=\"rate_limited\"} = %v, want 1", n)
 	}
 }
 

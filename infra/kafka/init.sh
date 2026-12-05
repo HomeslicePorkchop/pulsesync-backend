@@ -130,8 +130,8 @@ user ingest KAFKA_INGEST_PASSWORD
 allow ingest topic telemetry Write
 
 user persist KAFKA_PERSIST_PASSWORD
-allow persist topic telemetry Read
-allow persist group persist Read
+allow persist topic telemetry,alerts Read
+allow persist group persist,persist-alerts Read
 
 user workers KAFKA_WORKERS_PASSWORD
 allow workers topic telemetry Read
@@ -151,7 +151,7 @@ allow api topic telemetry,alerts,alert-clears,device-status Read
 # later.
 user kafka-ui KAFKA_UI_PASSWORD
 allow kafka-ui topic telemetry,alerts,alert-clears,device-status Read,DescribeConfigs
-allow kafka-ui group persist,workers,alerts Describe
+allow kafka-ui group persist,persist-alerts,workers,alerts Describe
 allow kafka-ui cluster kafka-cluster Describe,DescribeConfigs
 
 # The integration tests (`make test-integration`) read and write the

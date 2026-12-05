@@ -19,6 +19,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/alertsig"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/health"
 )
@@ -39,7 +40,7 @@ func Healthcheck() error {
 }
 
 // Run is the API's service.RunFunc.
-func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
+func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 	cfg, err := LoadConfig()
 	if err != nil {
 		return err
@@ -73,7 +74,7 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("api: %w", err)
 	}
-	closeFeed, err := startFeed(runCtx, cfg.KafkaBrokers, kafkaAuth, h, cfg.OpenAlertsLookback(), cfg.MaxSkew, m, log)
+	closeFeed, err := startFeed(runCtx, cfg.KafkaBrokers, kafkaAuth, h, cfg.OpenAlertsLookback(), cfg.MaxSkew, alertsig.NewKey(common.LogHashKey), m, log)
 	if err != nil {
 		return err
 	}
@@ -155,7 +156,7 @@ const replayTimeout = 30 * time.Second
 // every event to its own clients. Telemetry and device status start from the
 // newest, since the feed is about what happens next. auth are the kafkaauth
 // options. The returned func closes the clients.
-func startFeed(ctx context.Context, brokers []string, auth []kgo.Opt, h *hub, lookback, maxSkew time.Duration, m *metrics, log *slog.Logger) (func(), error) {
+func startFeed(ctx context.Context, brokers []string, auth []kgo.Opt, h *hub, lookback, maxSkew time.Duration, key alertsig.Key, m *metrics, log *slog.Logger) (func(), error) {
 	start := time.Now()
 	from := start.Add(-lookback).UnixMilli()
 	var clients []*kgo.Client
@@ -206,7 +207,13 @@ func startFeed(ctx context.Context, brokers []string, auth []kgo.Opt, h *hub, lo
 		closeAll()
 		return nil, fmt.Errorf("api: kafka: list the alerts topics' offsets: %w", err)
 	}
+	if key == nil {
+		log.Warn("LOG_HASH_KEY is not set; the live feed sends alerts without checking the workers signed them")
+	} else {
+		m.liveSignatures.Set(1)
+	}
 	f := newFeed(h, maxSkew, m, log)
+	f.key = key
 	f.replay = newReplay(starts, ends)
 	for _, cl := range clients {
 		go f.run(ctx, cl)

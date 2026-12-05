@@ -92,6 +92,9 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # The consumers' 2 s session timeout (internal/kafkagroup, #14) is
+      # below the default minimum of 6 s, which the broker would refuse.
+      KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS: 2000
     ports:
       - "127.0.0.1:${KAFKA_HOST_PORT:-9094}:9094"
     volumes:
@@ -237,8 +240,10 @@ services:
     stop_grace_period: 15s
     restart: on-failure
 
-  # Stores every frame from the telemetry topic in TimescaleDB (#8), in its
-  # own consumer group so it never slows the stream workers. Scale with
+  # Stores every frame from the telemetry topic in TimescaleDB (#8), and every
+  # alert from the alerts topic for the alert history (#39), each in its own
+  # consumer group (persist, persist-alerts) so it never slows the stream
+  # workers or the alert service. Scale with
   # `docker compose --profile app up -d --scale persist=N`; instances share
   # the 12 partitions. No port is published, so instances don't clash;
   # Prometheus scrapes each one as job `persist`.
@@ -363,6 +368,12 @@ services:
       # The key mounted below; an empty file (no key set) means dry run.
       FCM_CREDENTIALS_FILE: /run/secrets/fcm-service-account.json
       FCM_ENDPOINT: ${FCM_ENDPOINT:-https://fcm.googleapis.com}
+      # Must match the workers': alerts detected longer ago than it plus a
+      # minute aren't pushed (#119).
+      ALERTS_ALERT_RENOTIFY: ${WORKERS_ALERT_RENOTIFY:-5m}
+      # At least WORKERS_ALERT_RENOTIFY plus two minutes, or the service won't
+      # start.
+      ALERTS_DEDUPE_FOR: ${ALERTS_DEDUPE_FOR:-24h}
     volumes:
       - *kafka-ca
       # FCM_CREDENTIALS_FILE in infra/.env: the absolute path of the Firebase

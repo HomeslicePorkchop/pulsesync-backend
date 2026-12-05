@@ -32,34 +32,58 @@ info:
        latest alert of each of their open alert conditions:
        `{"subscribed": {"patientIds": [...], "openAlerts": [Alert, ...]}}`.
        Every event after the reply is newer than it, so start from its
-       `openAlerts` (they replace any you held) and apply events in order.
+       `openAlerts` (they replace any you held) and apply events in order. A
+       reply over 16 KiB comes as consecutive `subscribed` parts of at most
+       16 KiB each, with some of the `patientIds` and `openAlerts`. Every
+       part but the last has `"more": true`: collect parts until one without
+       it, and treat them together as the reply. No `alert` or
+       `alertCleared` comes between parts, but `telemetry` and
+       `deviceStatus` may. Send at most one `auth` or `subscribe` a second
+       on average, in bursts of up to 5, and across all of a user's
+       connections to a server at most 5 a second, in bursts of up to 40. A
+       user may hold at most 10 live connections to a server.
     3. Receive `{"telemetry": TelemetryFrame}`, `{"alert": Alert}` (once per
        alert_id), `{"alertCleared": AlertCleared}` and
-       `{"deviceStatus": DeviceStatus}` for those patients. An alert condition
-       is a patient, metric, severity and window: an `alert` opens one, or
-       replaces its latest alert (an ongoing condition alerts again every
-       5 minutes, under a new alert_id), and an `alertCleared` closes it,
+       `{"deviceStatus": DeviceStatus}` for those patients. An alert
+       condition is a patient, metric, severity and window: an `alert` opens
+       one, or replaces its latest alert (an ongoing condition alerts again
+       every 5 minutes, under a new alert_id) unless its `hops.detectedAt`
+       is earlier than the latest's: an alert held up on the way can arrive
+       after a newer one, so keep the one detected latest. `detectedAt` is
+       the clock of the worker that raised it. This doesn't apply to
+       `METRIC_DEVICE_CONNECTION`: that condition covers all of a patient's
+       devices, each alerting and clearing on its own, so there the latest
+       `alert` to arrive replaces the last. An `alertCleared` closes it,
        naming the latest alert. The workers close a condition 60 s after its
        last breaching reading, and `alertCleared` arrives within about a
        second of that. Ignore an `alertCleared` whose alert_id isn't the
-       condition's latest. Alerts and clears travel apart, so an `alert`
-       may come after its own `alertCleared`; the server then sends the
-       `alertCleared` again after it. A device that sends nothing for 5 s
-       is flagged: a `deviceStatus` with state `DEVICE_STATE_DISCONNECTED`,
-       and an `alert` with metric `METRIC_DEVICE_CONNECTION` that clears
-       when the device sends again (`DEVICE_STATE_ONLINE`). Device statuses
-       can arrive out of order or more than once: keep the one with the
-       latest `lastSeenAt`, and on a tie the disconnected one.
+       condition's latest. Alerts and clears travel apart, so an `alert` may
+       come after its own `alertCleared`; the server then sends the
+       `alertCleared` again after it. Likewise, an `alert` detected before
+       the alert its condition's last `alertCleared` named (held up on the
+       way past that newer alert and its clear) is followed by an
+       `alertCleared` naming it. A device that sends nothing for 5 s is
+       flagged: a `deviceStatus` with state `DEVICE_STATE_DISCONNECTED`, and
+       an `alert` with metric `METRIC_DEVICE_CONNECTION` that clears when
+       the device sends again (`DEVICE_STATE_ONLINE`). Device statuses can
+       arrive out of order or more than once: keep the one with the latest
+       `lastSeenAt`, and on a tie the disconnected one.
     4. Before the token expires (an hour), send a fresh `auth` for the same
-       user, or the server closes the connection.
+       user, or the server closes the connection. The reply is a
+       `subscribed` for the current subscriptions, as in step 2 (possibly
+       in parts).
 
     Messages may be at most 8 KiB. The server pings every 30 s. Close codes:
     4400 bad request (not a LiveRequest, too many subscriptions, or a
     different user's token), 4401 invalid or expired token or no auth before
     subscribing, 4403 not on staff (also when removed from it), 4408 no auth
-    within 5 s, 1001 server shutting down, 1009 message too big, 1013 the
-    client fell too far behind or tokens can't be checked right now:
-    reconnect.
+    within 5 s, 4409 superseded: this connection had stopped answering
+    pings, and the same user opened an eleventh to this server (reconnect as
+    usual), 4429 over the `auth` and `subscribe` limits in step 2, or an
+    eleventh live connection while the other ten answer pings (back off at
+    least a minute before reconnecting), 1001 server shutting down, 1009
+    message too big, 1013 the client fell too far behind or tokens can't be
+    checked right now: reconnect.
 
     Browsers may connect only from the origins in `API_LIVE_ORIGINS`.
 servers:
@@ -452,24 +476,45 @@ paths:
       parameters:
         - name: ward
           in: query
-          description: Only patients in this ward; empty or left out for all patients
+          description: Only patients in this ward; empty or left out for all patients (`invalid_filter` if it isn't UTF-8 text without NUL)
           schema: { type: string }
         - name: unassigned
           in: query
           description: If `true`, only patients in no ward; `false`, empty or left out for no such filter. `true` can't be combined with `ward`, even an empty one (400).
           schema: { type: boolean, default: false }
+        - name: limit
+          in: query
+          description: |
+            The most patients to return. Left out, a page is the maximum,
+            1000: a client that doesn't page gets up to 1000 patients, and
+            `next` set when there are more (`invalid_limit` outside 1 to 1000).
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 1000 }
+        - name: after
+          in: query
+          description: |
+            The `next` of an earlier page, with the same `ward` and
+            `unassigned`: the patients after that page, in the same order
+            (`invalid_cursor` if it isn't one). Patients added meanwhile with
+            IDs before it aren't listed.
+          schema: { type: string }
       responses:
         "200":
-          description: Patients, by ID
+          description: |
+            Patients in the server's ID order (the database's collation, not
+            necessarily byte order; page with `after` rather than sorting
+            locally), a page at a time
           content:
             application/json:
               schema:
                 type: object
-                required: [patients]
+                required: [patients, next]
                 properties:
                   patients:
                     type: array
                     items: { $ref: "#/components/schemas/Patient" }
+                  next:
+                    type: [string, "null"]
+                    description: Pass as `after` for the next page; null on the last
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
@@ -503,7 +548,7 @@ paths:
       parameters:
         - name: patient
           in: query
-          description: Only this patient's devices
+          description: Only this patient's devices (`invalid_filter` if it isn't UTF-8 text without NUL)
           schema: { type: string }
       responses:
         "200":
@@ -517,6 +562,7 @@ paths:
                   devices:
                     type: array
                     items: { $ref: "#/components/schemas/Device" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
@@ -762,6 +808,66 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /v1/patients/{id}/alerts:
+    parameters:
+      - $ref: "#/components/parameters/PatientID"
+    get:
+      summary: A patient's past alerts
+      description: |
+        The alerts raised for the patient, newest first, by when the workers
+        detected them (`detected_at`), from `from` (inclusive) to `to`
+        (exclusive). Each alert is listed once, however often it was
+        delivered or pushed. Alerts are kept for 30 days by their frame's
+        `sent_at`, like telemetry.
+
+        At most `limit` alerts come back. If there are more, `next` is set:
+        pass it as `before`, with the same `from` and `to` (the reply's, when
+        they were left out), for the next page. Alerts stored meanwhile don't
+        shift the pages. The persist service stores an alert within about a
+        second of the workers raising it, so the newest may not be listed
+        yet: the live feed has them first.
+      operationId: listPatientAlerts
+      parameters:
+        - name: from
+          in: query
+          description: Start (RFC 3339); default an hour before `to`
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          description: End (RFC 3339); default now. At most 31 days after `from`.
+          schema: { type: string, format: date-time }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+        - name: before
+          in: query
+          description: The `next` of the previous page
+          schema: { type: string }
+      responses:
+        "200":
+          description: Alerts, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [from, to, alerts, next]
+                properties:
+                  from: { type: string, format: date-time }
+                  to: { type: string, format: date-time }
+                  alerts:
+                    type: array
+                    items: { $ref: "#/components/schemas/AlertRecord" }
+                  next:
+                    type: [string, "null"]
+                    description: The next page's `before`; null on the last page
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
   /v1/live:
     get:
       summary: Live feed (WebSocket)
@@ -795,7 +901,7 @@ components:
       in: path
       required: true
       description: A ward name, as `GET /v1/wards` lists them (URL-encoded); at most 128 bytes
-      schema: { type: string, minLength: 1, maxLength: 128 }
+      schema: { type: string, minLength: 1 }
     Metric:
       name: metric
       in: path
@@ -892,7 +998,7 @@ components:
       properties:
         error:
           type: string
-          description: A stable code, e.g. unauthenticated, forbidden, not_found, invalid_threshold, stale_threshold, no_default, invalid_range, invalid_token_registration, invalid_follows, unknown_follows, invalid_receipts, internal, unavailable, busy
+          description: A stable code, e.g. unauthenticated, forbidden, not_found, invalid_threshold, stale_threshold, no_default, invalid_range, invalid_filter, invalid_limit, invalid_cursor, invalid_token_registration, invalid_follows, unknown_follows, invalid_receipts, internal, unavailable, busy
         message: { type: string, description: For people; may change }
     Role:
       type: string
@@ -915,7 +1021,10 @@ components:
       properties:
         id: { type: string }
         display_name: { type: string }
-        ward: { type: [string, "null"] }
+        ward:
+          type: [string, "null"]
+          minLength: 1
+          description: The patient's ward (1 to 128 bytes of UTF-8), or null for none
         device_ids:
           type: array
           items: { type: string }
@@ -991,6 +1100,31 @@ components:
       description: |
         At most 128 bytes of UTF-8 (so 128 characters only if they're all
         ASCII), with no control or formatting characters
+    AlertRecord:
+      type: object
+      required: [alert_id, metric, severity, value, threshold, window_seconds, sent_at, detected_at]
+      properties:
+        alert_id: { type: string, pattern: "^[0-9a-f]{32}$", description: "The live feed's and the push's alert_id" }
+        metric:
+          type: string
+          enum: [heart_rate, spo2, temperature, device_connection]
+          description: device_connection is the device going silent
+        severity: { $ref: "#/components/schemas/Severity" }
+        value:
+          type: number
+          description: |
+            The reading that crossed the threshold, in the metric's unit (the
+            average over the window for a windowed rule). For
+            device_connection, how long the device had been silent, in seconds.
+        threshold:
+          type: number
+          description: The threshold crossed, in the same unit; for device_connection, the heartbeat timeout in seconds
+        window_seconds: { type: integer, description: The rule's window; 0 for an instant rule }
+        sent_at:
+          type: string
+          format: date-time
+          description: When the triggering frame was sent (device clock); for device_connection, the device's last frame before it went silent
+        detected_at: { type: string, format: date-time, description: When the workers raised the alert }
     Aggregate:
       type: object
       required: [avg, min, max]

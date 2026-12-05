@@ -46,9 +46,11 @@ class LiveEvent(_message.Message):
     def __init__(self, telemetry: _Optional[_Union[_telemetry_pb2.TelemetryFrame, _Mapping]] = ..., alert: _Optional[_Union[_alert_pb2.Alert, _Mapping]] = ..., device_status: _Optional[_Union[_device_status_pb2.DeviceStatus, _Mapping]] = ..., subscribed: _Optional[_Union[LiveSubscribed, _Mapping]] = ..., alert_cleared: _Optional[_Union[_alert_pb2.AlertCleared, _Mapping]] = ...) -> None: ...
 
 class LiveSubscribed(_message.Message):
-    __slots__ = ("patient_ids", "open_alerts")
+    __slots__ = ("patient_ids", "open_alerts", "more")
     PATIENT_IDS_FIELD_NUMBER: _ClassVar[int]
     OPEN_ALERTS_FIELD_NUMBER: _ClassVar[int]
+    MORE_FIELD_NUMBER: _ClassVar[int]
     patient_ids: _containers.RepeatedScalarFieldContainer[str]
     open_alerts: _containers.RepeatedCompositeFieldContainer[_alert_pb2.Alert]
-    def __init__(self, patient_ids: _Optional[_Iterable[str]] = ..., open_alerts: _Optional[_Iterable[_Union[_alert_pb2.Alert, _Mapping]]] = ...) -> None: ...
+    more: bool
+    def __init__(self, patient_ids: _Optional[_Iterable[str]] = ..., open_alerts: _Optional[_Iterable[_Union[_alert_pb2.Alert, _Mapping]]] = ..., more: _Optional[bool] = ...) -> None: ...

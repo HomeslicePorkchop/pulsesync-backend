@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -118,6 +119,8 @@ func TestPatientsFilter(t *testing.T) {
 		"unassigned=yes":            {err: "true or false"},
 		"unassigned=1":              {err: "true or false"},
 		"unassigned=TRUE&ward=ICU":  {err: "true or false"},
+		"ward=%FF":                  {err: "UTF-8"},
+		"ward=ICU%00":               {err: "UTF-8"},
 	} {
 		q, err := url.ParseQuery(query)
 		if err != nil {
@@ -165,5 +168,86 @@ func TestHistoryQueriesAreBounded(t *testing.T) {
 	(&handlers{}).fail(w, httptest.NewRequestWithContext(t.Context(), "GET", "/", nil), errBusy, "patient")
 	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
 		t.Errorf("errBusy = %d (Retry-After %q), want 503 with Retry-After", w.Code, w.Header().Get("Retry-After"))
+	}
+}
+
+func TestPatientsLimit(t *testing.T) {
+	for query, want := range map[string]int{
+		"":           maxPatientsPage,
+		"limit=1":    1,
+		"limit=1000": 1000,
+		"limit=0":    0,
+		"limit=1001": 0,
+		"limit=-5":   0,
+		"limit=ten":  0,
+		"limit=":     maxPatientsPage,
+	} {
+		q, err := url.ParseQuery(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		n, ok := patientsLimit(w, q)
+		if ok != (want != 0) || n != want {
+			t.Errorf("%q: limit %d, %v; want %d", query, n, ok, want)
+		}
+		if !ok && (w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "invalid_limit")) {
+			t.Errorf("%q: reply %d %s, want 400 invalid_limit", query, w.Code, w.Body)
+		}
+	}
+}
+
+func TestPatientCursorRoundTrips(t *testing.T) {
+	// Even an empty ID gives a cursor, which isn't the first page's.
+	for _, id := range []string{"sim-pat-00001", "it-api-pat-0000abcd", "pätient/1+2=3", ""} {
+		c := patientCursor(id)
+		if got, ok := parsePatientCursor(c); c == "" || !ok || got == nil || *got != id {
+			t.Errorf("parsePatientCursor(patientCursor(%q) = %q) = %v, %v", id, c, got, ok)
+		}
+	}
+	if id, ok := parsePatientCursor(""); !ok || id != nil {
+		t.Errorf("an empty after = %v, %v; want the first page", id, ok)
+	}
+	unprefixed := base64.RawURLEncoding.EncodeToString([]byte("sim-pat-00001"))
+	for _, v := range []string{"!!", unprefixed, unprefixed + "==", patientCursor("\xff"), patientCursor("pat\x00"), "c2lt LXBhdA"} {
+		if _, ok := parsePatientCursor(v); ok {
+			t.Errorf("parsePatientCursor(%q) accepted it", v)
+		}
+	}
+}
+
+func TestUnstorableTextIsRefusedBeforeTheDatabase(t *testing.T) {
+	// Through the routes, with no store: a request that got as far as the
+	// database would panic. A viewer's edit is refused for the role first,
+	// as with any patient.
+	mux, _ := routes(&handlers{now: time.Now}, testAuth(fixedStaff{"uid-1": viewer}), &live{}, newMetrics())
+	tok := mint(t, time.Now(), nil)
+	for _, c := range []struct {
+		method, path string
+		want         int
+	}{
+		{"GET", "/v1/patients/%FF", 404},
+		{"GET", "/v1/patients/pat%00/thresholds", 404},
+		{"GET", "/v1/patients/%C3/thresholds/changes", 404},
+		{"GET", "/v1/patients/%FF/telemetry", 404},
+		{"GET", "/v1/patients/%00/alerts", 404},
+		{"PUT", "/v1/patients/%FF/thresholds/heart_rate/warning", 403},
+		{"DELETE", "/v1/patients/%FF/thresholds/heart_rate/warning", 403},
+	} {
+		r := httptest.NewRequestWithContext(t.Context(), c.method, c.path, nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != c.want {
+			t.Errorf("%s %s = %d %s, want %d", c.method, c.path, w.Code, w.Body, c.want)
+		}
+	}
+	// The devices filter: refused before the store, which is nil here.
+	for _, q := range []string{"patient=%FF", "patient=pat%00"} {
+		w := httptest.NewRecorder()
+		(&handlers{}).devices(w, httptest.NewRequestWithContext(t.Context(), "GET", "/v1/devices?"+q, nil))
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "invalid_filter") {
+			t.Errorf("GET /v1/devices?%s = %d %s, want 400 invalid_filter", q, w.Code, w.Body)
+		}
 	}
 }

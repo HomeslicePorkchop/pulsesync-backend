@@ -228,11 +228,11 @@ func TestIntegrationFramesReachKafka(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		fetches := cl.PollFetches(ctx)
 		cancel()
-		// Other packages' tests produce to the topic concurrently, some of
-		// them records that aren't frames on purpose (#57): only ours count.
 		for _, r := range fetches.Records() {
+			// Other packages' tests, run in parallel, produce records
+			// that aren't frames (persist's "not a frame").
 			var got pulsesyncv1.TelemetryFrame
-			if err := proto.Unmarshal(r.Value, &got); err != nil {
+			if proto.Unmarshal(r.Value, &got) != nil {
 				continue
 			}
 			want, ours := sent[got.GetSeq()]

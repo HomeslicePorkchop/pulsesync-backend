@@ -49,8 +49,8 @@ func with(modify func(*pulsesyncv1.TelemetryFrame)) *pulsesyncv1.TelemetryFrame 
 }
 
 func TestBatchAddKeepsEveryColumn(t *testing.T) {
-	var b batch
-	if reason := b.add(marshal(t, frame()), testTime, testSkew); reason != "" {
+	b := batch{maxSkew: testSkew}
+	if reason := b.add(marshal(t, frame()), testTime); reason != "" {
 		t.Fatalf("a valid frame was rejected: %s", reason)
 	}
 	if b.len() != 1 || b.deviceID[0] != "sim-dev-00001" || b.patientID[0] != "sim-pat-00001" ||
@@ -65,8 +65,8 @@ func TestBatchAddKeepsEveryColumn(t *testing.T) {
 
 func TestBatchAddAcceptsABacklog(t *testing.T) {
 	// Stored a week after it arrived: sent_at is judged against ingested_at.
-	var b batch
-	if reason := b.add(marshal(t, frame()), testTime.Add(7*24*time.Hour), testSkew); reason != "" {
+	b := batch{maxSkew: testSkew}
+	if reason := b.add(marshal(t, frame()), testTime.Add(7*24*time.Hour)); reason != "" {
 		t.Errorf("a week-old frame was rejected: %s", reason)
 	}
 }
@@ -97,8 +97,8 @@ func TestBatchAddRejectsUnstorableRecords(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			var b batch
-			if got := b.add(tt.value, testTime, testSkew); got != tt.want || b.len() != 0 {
+			b := batch{maxSkew: testSkew}
+			if got := b.add(tt.value, testTime); got != tt.want || b.len() != 0 {
 				t.Errorf("add() = %q with %d rows, want %q and none", got, b.len(), tt.want)
 			}
 		})
@@ -125,15 +125,15 @@ func TestIsDataError(t *testing.T) {
 }
 
 // newTestConsumer returns a consumer whose inserts go to insert.
-func newTestConsumer(insert insertFunc) *consumer {
-	return &consumer{insert: insert, maxSkew: testSkew, now: func() time.Time { return testTime }, m: newMetrics(), log: slog.New(slog.DiscardHandler)}
+func newTestConsumer(insert insertFunc[*batch]) *consumer[*batch] {
+	return &consumer[*batch]{insert: insert, now: func() time.Time { return testTime }, m: newMetrics().telemetry, log: slog.New(slog.DiscardHandler)}
 }
 
 func threeFrames(t *testing.T) *batch {
 	t.Helper()
-	var b batch
+	b := batch{maxSkew: testSkew}
 	for _, d := range []string{"dev-a", "dev-bad", "dev-c"} {
-		if reason := b.add(marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) { f.DeviceId = d })), testTime, testSkew); reason != "" {
+		if reason := b.add(marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) { f.DeviceId = d })), testTime); reason != "" {
 			t.Fatal(reason)
 		}
 	}

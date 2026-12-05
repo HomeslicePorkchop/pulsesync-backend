@@ -43,6 +43,13 @@ message Alert {
   google.protobuf.Duration window = 7;
   // Timeline of the frame that triggered the alert, for per-hop latency.
   HopTimestamps hops = 8;
+  // The workers' HMAC-SHA256 of the fields above that the persist service
+  // stores (all but hops' ingested_at, consumed_at, dispatched_at and
+  // received_at), under a key derived from LOG_HASH_KEY, so persist, the
+  // API's live feed and the alert service take only alerts the workers
+  // raised (internal/alertsig). Unset if the workers have no LOG_HASH_KEY,
+  // and on alerts the live feed sends to clients.
+  bytes mac = 9;
 }
 
 // AlertCleared says a patient's alert condition has closed: no reading has

@@ -14,9 +14,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/alertsig"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/promtest"
@@ -212,15 +215,15 @@ func TestIntegrationInvalidRecordsDontBlockTheTopic(t *testing.T) {
 func TestIntegrationShutdownLeavesTheGroup(t *testing.T) {
 	s := integrationStack(t)
 	group := fmt.Sprintf("it-persist-shutdown-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
-	cl, err := kafkagroup.NewClient(s.brokers, group, Topic, kgo.NewOffset().AtEnd(), kgo.NewOffset().AtStart(), s.auth...)
+	cl, err := kafkagroup.NewClient(s.brokers, group, Topic, kgo.NewOffset().AtEnd(), kgo.NewOffset().AtStart(), func() {}, s.auth...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		_, _ = kadm.NewClient(s.kafka).DeleteGroup(context.Background(), group)
 	})
-	c := &consumer{kafka: cl, insert: insertWith(s.db), batchSize: 100, maxSkew: 5 * time.Minute,
-		now: time.Now, m: newMetrics(), log: slog.New(slog.DiscardHandler)}
+	c := &consumer[*batch]{kafka: cl, newBatch: func() *batch { return &batch{maxSkew: 5 * time.Minute} }, insert: insertWith(s.db),
+		batchSize: 100, now: time.Now, m: newMetrics().telemetry, log: slog.New(slog.DiscardHandler)}
 
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
@@ -245,4 +248,114 @@ func TestIntegrationShutdownLeavesTheGroup(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("closing the client (leaving the group) hung after run returned")
 	}
+}
+
+// testAlert returns an alert detected now, for a patient no other test or
+// simulator uses, and deletes its rows afterwards: persist's, and the hops
+// the running alert service records when it dispatches it to no one.
+func (s stack) testAlert(t *testing.T) *pulsesyncv1.Alert {
+	t.Helper()
+	a := alert()
+	a.AlertId = fmt.Sprintf("%016x%016x", rand.Uint64(), rand.Uint64()) //nolint:gosec // not security-sensitive
+	a.PatientId = fmt.Sprintf("it-persist-pat-%08x", rand.Uint32())     //nolint:gosec // not security-sensitive
+	a.Hops.SentAt, a.Hops.DetectedAt = timestamppb.New(time.Now().Add(-time.Second)), timestamppb.Now()
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = s.db.Exec(ctx, "DELETE FROM alerts WHERE patient_id = $1", a.GetPatientId())
+		_, _ = s.db.Exec(ctx, "DELETE FROM alert_hops WHERE alert_id = $1", a.GetAlertId())
+	})
+	return a
+}
+
+func (s stack) produceAlerts(t *testing.T, values ...[]byte) {
+	t.Helper()
+	for _, v := range values {
+		if err := s.kafka.ProduceSync(t.Context(), &kgo.Record{Topic: AlertsTopic, Key: []byte("it"), Value: v}).FirstErr(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// alertRows waits until patient has at least want alerts (or 20 s pass) and
+// returns how many it has, and the first one's detected_at.
+func (s stack) alertRows(t *testing.T, patient string, want int) (int, time.Time) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		var n int
+		var detected *time.Time
+		if err := s.db.QueryRow(t.Context(), "SELECT count(*), min(detected_at) FROM alerts WHERE patient_id = $1", patient).Scan(&n, &detected); err != nil {
+			t.Fatal(err)
+		}
+		if n >= want || time.Now().After(deadline) {
+			if detected == nil {
+				return n, time.Time{}
+			}
+			return n, *detected
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func TestIntegrationAlertsAreStoredOnce(t *testing.T) {
+	s := integrationStack(t)
+	a := s.testAlert(t)
+	if s.env["LOG_HASH_KEY"] == "" {
+		t.Skip("infra/.env has no LOG_HASH_KEY, so persist doesn't check alerts' signatures; run infra/init-env.sh")
+	}
+	const invalid = `persist_alert_records_invalid_total{reason="malformed"}`
+	const unsigned = `persist_alert_records_invalid_total{reason="bad_signature"}`
+	beforeDup, beforeInvalid, beforeUnsigned := s.metric(t, "persist_alert_rows_duplicate_total"), s.metric(t, invalid), s.metric(t, unsigned)
+
+	// An invalid record and an unsigned alert first, then the alert,
+	// redelivered, then republished by a retried detection, which stamps a
+	// later detected_at.
+	forged := proto.CloneOf(a)
+	forged.AlertId = fmt.Sprintf("%016x%016x", rand.Uint64(), rand.Uint64()) //nolint:gosec // not security-sensitive
+	t.Cleanup(func() {
+		_, _ = s.db.Exec(context.Background(), "DELETE FROM alert_hops WHERE alert_id = $1", forged.GetAlertId())
+	})
+	first := proto.CloneOf(a)
+	retried := proto.CloneOf(a)
+	retried.Hops.DetectedAt = timestamppb.New(time.Now().Add(time.Second))
+	forgedValue, err := proto.Marshal(forged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.produceAlerts(t, []byte("not an alert"), forgedValue, s.marshalAlert(t, first), s.marshalAlert(t, first), s.marshalAlert(t, retried))
+	n, detected := s.alertRows(t, a.GetPatientId(), 1)
+	if n != 1 {
+		t.Fatalf("%d rows for the alert, want 1", n)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for s.metric(t, "persist_alert_rows_duplicate_total") < beforeDup+2 && time.Now().Before(deadline) {
+		time.Sleep(200 * time.Millisecond)
+	}
+	if after := s.metric(t, "persist_alert_rows_duplicate_total"); after < beforeDup+2 {
+		t.Errorf("persist_alert_rows_duplicate_total went from %v to %v, want both repeats counted", beforeDup, after)
+	}
+	// The repeats have been processed (counted above), so count at once.
+	if n, detected2 := s.alertRows(t, a.GetPatientId(), 0); n != 1 || !detected2.Equal(detected) ||
+		!detected.Equal(first.GetHops().GetDetectedAt().AsTime().Truncate(time.Microsecond)) {
+		t.Errorf("%d rows detected at %v after the repeats, want 1 detected at the first delivery's %v", n, detected2, first.GetHops().GetDetectedAt().AsTime())
+	}
+	if after := s.metric(t, invalid); after < beforeInvalid+1 {
+		t.Errorf("%s went from %v to %v, want the invalid record counted", invalid, beforeInvalid, after)
+	}
+	if after := s.metric(t, unsigned); after < beforeUnsigned+1 {
+		t.Errorf("%s went from %v to %v, want the unsigned alert counted", unsigned, beforeUnsigned, after)
+	}
+}
+
+// marshalAlert signs a as the workers do, with infra/.env's LOG_HASH_KEY,
+// and marshals it.
+func (s stack) marshalAlert(t *testing.T, a *pulsesyncv1.Alert) []byte {
+	t.Helper()
+	a = proto.CloneOf(a)
+	alertsig.NewKey(config.Secret(s.env["LOG_HASH_KEY"])).Sign(a)
+	b, err := proto.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

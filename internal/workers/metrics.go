@@ -19,6 +19,7 @@ type metrics struct {
 	batchSize     prometheus.Histogram
 	backlog       prometheus.Gauge
 	backlogErrors prometheus.Counter
+	groupErrors   prometheus.Counter
 
 	alerts             *prometheus.CounterVec
 	cleared            *prometheus.CounterVec
@@ -86,6 +87,10 @@ func newMetrics() *metrics {
 		backlogErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "workers_backlog_errors_total",
 			Help: "Failed backlog measurements; the gauge keeps its last value.",
+		}),
+		groupErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "workers_kafka_group_errors_total",
+			Help: "Times the Kafka consumer group session failed: the instance lost its partitions (e.g. it missed heartbeats for the 2 s session timeout) or couldn't join the group.",
 		}),
 		alerts: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "workers_alerts_total",
@@ -163,7 +168,7 @@ func newMetrics() *metrics {
 		}),
 	}
 	m.reg.MustRegister(m.windowed, m.duplicates, m.invalid, m.redisErrors, m.capTrimmed, m.consumeDelay, m.batchDuration,
-		m.batchSize, m.backlog, m.backlogErrors,
+		m.batchSize, m.backlog, m.backlogErrors, m.groupErrors,
 		m.alerts, m.cleared, m.closeErrors, m.suppressed, m.late, m.produceErrors, m.detectDelay, m.rules, m.thresholdErrors, m.thresholdsNotified,
 		m.disconnects, m.reconnects, m.disconnectDelay, m.heartbeatErrors, m.caughtUpLag, m.caughtUpErrors, m.caughtUpFallbacks, m.commitErrors,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
