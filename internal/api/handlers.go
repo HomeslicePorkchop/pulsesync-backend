@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -298,20 +300,104 @@ func (h *handlers) patients(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_filter", msg)
 		return
 	}
+	limit, ok := patientsLimit(w, q)
+	if !ok {
+		return
+	}
+	after, ok := parsePatientCursor(q.Get("after"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_cursor", "after must be a next value from an earlier page")
+		return
+	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
-	patients, err := h.store.patients(ctx, q.Get("ward"), unassigned)
+	// One more than the page, to tell whether there's another.
+	patients, err := h.store.patients(ctx, q.Get("ward"), unassigned, after, limit+1)
 	if err != nil {
 		h.fail(w, r, err, "")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"patients": nonNil(patients)})
+	var next *string
+	if len(patients) > limit {
+		patients = patients[:limit]
+		c := patientCursor(patients[limit-1].ID)
+		next = &c
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"patients": nonNil(patients), "next": next})
+}
+
+// maxPatientsPage is the most patients one GET /v1/patients returns, and
+// the default (#64): clients that don't page get whole wards of up to that
+// many, and next says when there are more.
+const maxPatientsPage = 1000
+
+// patientsLimit reads the limit of a patients request: by default and at
+// most maxPatientsPage.
+func patientsLimit(w http.ResponseWriter, q url.Values) (int, bool) {
+	v := q.Get("limit")
+	if v == "" {
+		return maxPatientsPage, true
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > maxPatientsPage {
+		writeError(w, http.StatusBadRequest, "invalid_limit", fmt.Sprintf("limit must be a whole number from 1 to %d", maxPatientsPage))
+		return 0, false
+	}
+	return n, true
+}
+
+// patientCursor encodes the last patient ID of a page for a reply's next,
+// base64url-encoded so clients treat it as opaque. The ID follows a prefix,
+// so even an empty ID gives a cursor, never the empty after of a first page.
+func patientCursor(id string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(patientCursorPrefix + id))
+}
+
+const patientCursorPrefix = "p:"
+
+// parsePatientCursor decodes a request's after, which must be a
+// patientCursor from an earlier reply, holding an ID Postgres can store. It
+// returns nil if v is empty.
+func parsePatientCursor(v string) (id *string, ok bool) {
+	if v == "" {
+		return nil, true
+	}
+	b, err := base64.RawURLEncoding.DecodeString(v)
+	if err != nil {
+		return nil, false
+	}
+	s, found := strings.CutPrefix(string(b), patientCursorPrefix)
+	if !found || !storable(s) {
+		return nil, false
+	}
+	return &s, true
+}
+
+// storable reports whether s is text Postgres can hold: valid UTF-8, without
+// NUL. Postgres refuses anything else as a query parameter, which would be a
+// 500; no row can hold it, so it matches nothing.
+func storable(s string) bool {
+	return utf8.ValidString(s) && strings.IndexByte(s, 0) < 0
+}
+
+// patientParam reads the patient ID in the path. One no patient can have is
+// 404, like an unknown patient, before it reaches the database.
+func patientParam(w http.ResponseWriter, r *http.Request) (string, bool) {
+	id := r.PathValue("id")
+	if !storable(id) {
+		writeError(w, http.StatusNotFound, "not_found", "patient not found")
+		return "", false
+	}
+	return id, true
 }
 
 // patientsFilter reads unassigned (true or false; by default false) from a
 // patients request, which can't be true alongside ward. It returns a message
 // for the client if they're invalid.
 func patientsFilter(q url.Values) (unassigned bool, msg string) {
+	if !storable(q.Get("ward")) {
+		return false, "ward must be UTF-8 text without NUL"
+	}
 	switch q.Get("unassigned") {
 	case "", "false":
 		return false, ""
@@ -326,9 +412,13 @@ func patientsFilter(q url.Values) (unassigned bool, msg string) {
 }
 
 func (h *handlers) patient(w http.ResponseWriter, r *http.Request) {
+	id, ok := patientParam(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
-	p, err := h.store.patient(ctx, r.PathValue("id"))
+	p, err := h.store.patient(ctx, id)
 	if err != nil {
 		h.fail(w, r, err, "patient")
 		return
@@ -337,9 +427,14 @@ func (h *handlers) patient(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) devices(w http.ResponseWriter, r *http.Request) {
+	patient := r.URL.Query().Get("patient")
+	if !storable(patient) {
+		writeError(w, http.StatusBadRequest, "invalid_filter", "patient must be UTF-8 text without NUL")
+		return
+	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
-	devices, err := h.store.devices(ctx, r.URL.Query().Get("patient"))
+	devices, err := h.store.devices(ctx, patient)
 	if err != nil {
 		h.fail(w, r, err, "")
 		return
@@ -359,9 +454,13 @@ func (h *handlers) defaultThresholds(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) thresholds(w http.ResponseWriter, r *http.Request) {
+	id, ok := patientParam(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
-	ts, err := h.store.effectiveThresholds(ctx, r.PathValue("id"))
+	ts, err := h.store.effectiveThresholds(ctx, id)
 	if err != nil {
 		h.fail(w, r, err, "patient")
 		return
@@ -392,9 +491,13 @@ func (h *handlers) setThreshold(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_threshold", err.Error())
 		return
 	}
+	id, ok := patientParam(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
-	t, err := h.store.setOverride(ctx, r.PathValue("id"), metric, severity, e.MinValue, e.MaxValue, e.expect, principalFrom(r.Context()))
+	t, err := h.store.setOverride(ctx, id, metric, severity, e.MinValue, e.MaxValue, e.expect, principalFrom(r.Context()))
 	h.countEdit("set", err)
 	if err != nil {
 		h.fail(w, r, err, "patient")
@@ -414,9 +517,13 @@ func (h *handlers) resetThreshold(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_threshold", err.Error())
 		return
 	}
+	id, ok := patientParam(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
-	t, err := h.store.resetOverride(ctx, r.PathValue("id"), metric, severity, expect, principalFrom(r.Context()))
+	t, err := h.store.resetOverride(ctx, id, metric, severity, expect, principalFrom(r.Context()))
 	h.countEdit("reset", err)
 	if err != nil {
 		h.fail(w, r, err, "patient or override")
@@ -445,9 +552,13 @@ func (h *handlers) thresholdChanges(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	id, ok := patientParam(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
-	changes, err := h.store.thresholdChanges(ctx, r.PathValue("id"), limit)
+	changes, err := h.store.thresholdChanges(ctx, id, limit)
 	if err != nil {
 		h.fail(w, r, err, "patient")
 		return
@@ -558,10 +669,14 @@ func (h *handlers) history(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_range", msg)
 		return
 	}
+	id, ok := patientParam(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
 	// Up to now, the reply is what the server had received by then; see historyQuery.
-	points, err := h.store.history(ctx, r.PathValue("id"), from, to, bucket, upToNow, h.maxSkew)
+	points, err := h.store.history(ctx, id, from, to, bucket, upToNow, h.maxSkew)
 	if err != nil {
 		h.fail(w, r, err, "patient")
 		return
@@ -662,10 +777,14 @@ func (h *handlers) alerts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_cursor", "before must be a next value from an earlier page with the same from and to")
 		return
 	}
+	id, ok := patientParam(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel := queryCtx(r)
 	defer cancel()
 	// One more than the page, to tell whether there's another.
-	alerts, err := h.store.alerts(ctx, r.PathValue("id"), from, to, before, limit+1)
+	alerts, err := h.store.alerts(ctx, id, from, to, before, limit+1)
 	if err != nil {
 		h.fail(w, r, err, "patient")
 		return

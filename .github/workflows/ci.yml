@@ -107,8 +107,7 @@ jobs:
 
       # Starts every service, waits for all health checks, creates the Kafka
       # topics, applies the migrations, registers the simulated devices, then
-      # builds and starts the PulseSync services, then recreates Kong (#75);
-      # fails if any step fails.
+      # builds and starts the PulseSync services; fails if any step fails.
       - name: make up
         run: make up
 
