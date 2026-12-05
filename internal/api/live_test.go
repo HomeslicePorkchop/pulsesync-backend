@@ -1,9 +1,17 @@
 package api
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -196,7 +204,7 @@ func liveServer(t *testing.T) (*hub, string, chan struct{}) {
 	t.Helper()
 	h := testHub()
 	done := make(chan struct{})
-	l := &live{hub: h, auth: testAuth(fixedStaff{"uid-1": viewer, "uid-3": viewer}), authTimeout: 300 * time.Millisecond, done: done, m: h.m, log: slog.New(slog.DiscardHandler)}
+	l := &live{hub: h, auth: testAuth(fixedStaff{"uid-1": viewer, "uid-3": viewer}), authTimeout: 300 * time.Millisecond, closeTimeout: time.Second, done: done, m: h.m, log: slog.New(slog.DiscardHandler)}
 	srv := httptest.NewServer(l)
 	t.Cleanup(srv.Close)
 	return h, "ws" + strings.TrimPrefix(srv.URL, "http"), done
@@ -514,10 +522,64 @@ func TestLiveClosesWhenTheTokenExpires(t *testing.T) {
 	}
 }
 
+// A client trickling in the rest of a huge frame can't hold a connection open
+// after the server closes it: the close handshake gets closeTimeout (#129).
+func TestLiveCloseIsBounded(t *testing.T) {
+	_, url, _ := liveServer(t)
+	host := strings.TrimPrefix(url, "ws://")
+	var d net.Dialer
+	conn, err := d.DialContext(t.Context(), "tcp", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", host); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade got %s", resp.Status)
+	}
+	// A text frame that says it's 1 GiB long, masked (with zeros) as a
+	// client's must be, and more than a message's worth of it: the server
+	// closes with 1009 and then reads off the rest.
+	header := []byte{0x81, 0x80 | 127, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0}
+	if _, err := conn.Write(append(header, make([]byte, maxLiveMessage+1)...)); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			time.Sleep(20 * time.Millisecond)
+			if _, err := conn.Write([]byte{0}); err != nil {
+				return
+			}
+		}
+	}()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	// The server's close comes first: an unmasked close frame whose payload
+	// starts with the code.
+	frame := make([]byte, 4)
+	if _, err := io.ReadFull(br, frame); err != nil {
+		t.Fatalf("reading the close: %v", err)
+	}
+	if frame[0] != 0x88 || websocket.StatusCode(binary.BigEndian.Uint16(frame[2:])) != websocket.StatusMessageTooBig {
+		t.Fatalf("got frame %x, want a 1009 close", frame)
+	}
+	if _, err := io.Copy(io.Discard, br); errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Error("the server still hadn't dropped the connection after 5 s")
+	}
+}
+
 func TestLiveShutdownWaitsForConnections(t *testing.T) {
 	h := testHub()
 	done := make(chan struct{})
-	l := &live{hub: h, auth: testAuth(fixedStaff{"uid-1": viewer}), authTimeout: time.Second, done: done, m: h.m, log: slog.New(slog.DiscardHandler)}
+	l := &live{hub: h, auth: testAuth(fixedStaff{"uid-1": viewer}), authTimeout: time.Second, closeTimeout: time.Second, done: done, m: h.m, log: slog.New(slog.DiscardHandler)}
 	srv := httptest.NewServer(l)
 	t.Cleanup(srv.Close)
 	ws := dial(t, "ws"+strings.TrimPrefix(srv.URL, "http"))

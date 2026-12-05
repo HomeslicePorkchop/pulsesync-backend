@@ -128,7 +128,7 @@ services:
               allowed_payload_size: 8
               size_unit: kilobytes
           # Bounds upgrades that never authenticate: each holds a connection
-          # for the API's 5 s auth timeout.
+          # for the API's 5 s auth timeout, plus up to 5 s to close it.
           - name: rate-limiting
             config:
               minute: ${API_LIVE_RATE_LIMIT}

@@ -93,7 +93,7 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 		m:        m,
 	}
 	shuttingDown := make(chan struct{})
-	lv := &live{hub: h, auth: auth, origins: cfg.LiveOrigins, authTimeout: liveAuthTimeout, done: shuttingDown, m: m, log: log}
+	lv := &live{hub: h, auth: auth, origins: cfg.LiveOrigins, authTimeout: liveAuthTimeout, closeTimeout: liveCloseTimeout, done: shuttingDown, m: m, log: log}
 	handler, _ := routes(&handlers{store: st, now: time.Now, maxSkew: cfg.MaxSkew, m: m, log: log}, auth, lv, m)
 	// Kong's health checks probe this port, as they can't use another one.
 	// Kong doesn't route /healthz, and it's left out of the request metrics.
