@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"mime"
 	"net/http"
 	"strconv"
@@ -46,12 +47,16 @@ type handler struct {
 	gatewayKey []byte
 	devices    interface {
 		patientFor(deviceID string) (string, bool)
+		fresh() bool
 	}
-	maxSkew  time.Duration
-	now      func() time.Time
-	m        *metrics
-	log      *slog.Logger
-	failures *failureLog
+	maxSkew time.Duration
+	// staleRetryAfter is the Retry-After sent with registry_stale: nothing
+	// changes before the next reload, so devices needn't retry sooner.
+	staleRetryAfter time.Duration
+	now             func() time.Time
+	m               *metrics
+	log             *slog.Logger
+	failures        *failureLog
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -66,8 +71,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", http.MethodPost)
 	case http.StatusServiceUnavailable:
 		// A full buffer fails requests at once; ask clients to back off
-		// rather than retry in a tight loop.
-		w.Header().Set("Retry-After", "1")
+		// rather than retry in a tight loop. A stale registry has set its own.
+		if w.Header().Get("Retry-After") == "" {
+			w.Header().Set("Retry-After", "1")
+		}
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -106,6 +113,12 @@ func (h *handler) handle(w http.ResponseWriter, r *http.Request) (int, string) {
 	now := h.now()
 	if reason := validate(frame, now, h.maxSkew); reason != "" {
 		return h.reject(http.StatusBadRequest, reason, frame)
+	}
+	if !h.devices.fresh() {
+		// Fail closed (#84): the registry can't say whether the device is
+		// still assigned to this patient. 503, so devices retry later.
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(h.staleRetryAfter.Seconds())))))
+		return h.reject(http.StatusServiceUnavailable, reasonRegistryStale, frame)
 	}
 	patient, known := h.devices.patientFor(frame.GetDeviceId())
 	switch {
@@ -160,8 +173,11 @@ func (h *handler) reject(code int, reason string, frame *pulsesyncv1.TelemetryFr
 		}
 		h.log.Debug("frame rejected", attrs...)
 	}
-	if code == http.StatusForbidden {
+	switch code {
+	case http.StatusForbidden:
 		return code, "forbidden"
+	case http.StatusServiceUnavailable:
+		return code, "unavailable"
 	}
 	return code, reason
 }

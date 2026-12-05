@@ -8,11 +8,13 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -139,12 +141,25 @@ type thresholds struct {
 }
 
 // newThresholds loads the rules once. The workers can't judge any frame
-// without them, so a failure here stops the service.
-func newThresholds(ctx context.Context, load func(context.Context) (*ruleSet, error), m *metrics, log *slog.Logger) (*thresholds, error) {
+// without them, so if the load fails they start from the copy that cached
+// returns (#84), and run replaces it once a reload succeeds. If there's no
+// usable copy either, the service stops.
+func newThresholds(ctx context.Context, load func(context.Context) (*ruleSet, error), cached func(context.Context) (*ruleSet, time.Time, error), m *metrics, log *slog.Logger) (*thresholds, error) {
 	t := &thresholds{load: load, changed: make(chan struct{}, 1), m: m, log: log}
-	if err := t.refresh(ctx); err != nil {
-		return nil, fmt.Errorf("workers: load thresholds: %w", err)
+	err := t.refresh(ctx)
+	if err == nil {
+		return t, nil
 	}
+	cacheCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	rs, loadedAt, cacheErr := cached(cacheCtx)
+	if cacheErr != nil {
+		return nil, fmt.Errorf("workers: load thresholds: %w; and the cached copy: %w", err, cacheErr)
+	}
+	t.set(rs)
+	m.thresholdErrors.Inc()
+	log.Warn("loading the thresholds failed; starting from the copy cached in Redis until a reload succeeds",
+		slog.Any("error", err), slog.Time("loaded_at", loadedAt), slog.Duration("age", time.Since(loadedAt).Round(time.Second)), slog.Int("rules", rs.len()))
 	return t, nil
 }
 
@@ -245,9 +260,13 @@ func (t *thresholds) refresh(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	t.set(rs)
+	return nil
+}
+
+func (t *thresholds) set(rs *ruleSet) {
 	t.rules.Store(rs)
 	t.m.rules.Set(float64(rs.len()))
-	return nil
 }
 
 func (t *thresholds) forPatient(patientID string) []Rule {
@@ -257,21 +276,44 @@ func (t *thresholds) forPatient(patientID string) []Rule {
 // metricNames maps the thresholds table's metric column to window metrics.
 var metricNames = map[string]Metric{"HEART_RATE": HeartRate, "SPO2": SpO2, "TEMPERATURE": Temperature}
 
-// thresholdRow is one row of the thresholds table. At most one of patientID
-// and ward is set; neither is a global default.
+// thresholdRow is one row of the thresholds table. At most one of PatientID
+// and Ward is set; neither is a global default.
+// Its fields are exported for the cached copy in Redis (see rulesCache).
 type thresholdRow struct {
-	patientID, ward  *string
-	metric, severity string
-	min, max         *float64
-	windowSeconds    int32
+	PatientID     *string  `json:"patient_id,omitempty"`
+	Ward          *string  `json:"ward,omitempty"`
+	Metric        string   `json:"metric"`
+	Severity      string   `json:"severity"`
+	Min           *float64 `json:"min,omitempty"`
+	Max           *float64 `json:"max,omitempty"`
+	WindowSeconds int32    `json:"window_seconds"`
 }
 
-// loadRules reads the thresholds table, and the wards of the patients on
-// wards with rules of their own, into rules (see buildRules). Both come from
-// one snapshot, so a patient moving ward and a ward's rules changing are seen
-// together or not at all.
-func loadRules(pool *pgxpool.Pool, maxWindow time.Duration, log *slog.Logger) func(context.Context) (*ruleSet, error) {
+// loadRules builds the rules from what read returns (see buildRules), and
+// passes each snapshot that builds to save, for rulesCache. A failed save is
+// only logged: the rules are good.
+func loadRules(read func(context.Context) (thresholdSnapshot, error), save func(context.Context, thresholdSnapshot) error, maxWindow time.Duration, log *slog.Logger) func(context.Context) (*ruleSet, error) {
 	return func(ctx context.Context) (*ruleSet, error) {
+		snap, err := read(ctx)
+		if err != nil {
+			return nil, err
+		}
+		rs, err := buildRules(snap.Rows, snap.PatientWards, maxWindow, log)
+		if err != nil {
+			return nil, err
+		}
+		if err := save(ctx, snap); err != nil {
+			log.Warn("caching the thresholds in Redis failed", slog.Any("error", err))
+		}
+		return rs, nil
+	}
+}
+
+// readThresholds reads the thresholds table, and the wards of the patients
+// on wards with rules of their own. Both come from one snapshot, so a patient
+// moving ward and a ward's rules changing are seen together or not at all.
+func readThresholds(pool *pgxpool.Pool) func(context.Context) (thresholdSnapshot, error) {
+	return func(ctx context.Context) (thresholdSnapshot, error) {
 		var table []thresholdRow
 		patientWards := map[string]string{}
 		err := pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
@@ -281,7 +323,7 @@ func loadRules(pool *pgxpool.Pool, maxWindow time.Duration, log *slog.Logger) fu
 			}
 			table, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (thresholdRow, error) {
 				var r thresholdRow
-				return r, row.Scan(&r.patientID, &r.ward, &r.metric, &r.severity, &r.min, &r.max, &r.windowSeconds)
+				return r, row.Scan(&r.PatientID, &r.Ward, &r.Metric, &r.Severity, &r.Min, &r.Max, &r.WindowSeconds)
 			})
 			if err != nil {
 				return err
@@ -302,15 +344,16 @@ func loadRules(pool *pgxpool.Pool, maxWindow time.Duration, log *slog.Logger) fu
 			return rows.Err()
 		})
 		if err != nil {
-			return nil, err
+			return thresholdSnapshot{}, err
 		}
-		return buildRules(table, patientWards, maxWindow, log)
+		return thresholdSnapshot{LoadedAt: time.Now(), Rows: table, PatientWards: patientWards}, nil
 	}
 }
 
 // buildRules turns threshold rows into rules. A row that can't be evaluated
 // is skipped and logged on every load until it's fixed: an unknown metric or
-// severity, or a windowed rule longer than the windows the workers keep
+// severity, a row the thresholds table's constraints wouldn't allow (see
+// tableAllows), or a windowed rule longer than the windows the workers keep
 // (maxWindow). A skipped ward or patient row leaves the rule it would replace
 // in force. Every vital must keep a global default CRITICAL rule, or the load
 // fails: an empty or broken table would otherwise mean no alerts at all,
@@ -320,33 +363,36 @@ func buildRules(table []thresholdRow, patientWards map[string]string, maxWindow 
 	wards := map[string][]Rule{}
 	overrides := map[string][]Rule{}
 	for _, row := range table {
-		metric, okMetric := metricNames[row.metric]
-		severity, okSeverity := pulsesyncv1.Severity_value["SEVERITY_"+row.severity]
+		metric, okMetric := metricNames[row.Metric]
+		severity, okSeverity := pulsesyncv1.Severity_value["SEVERITY_"+row.Severity]
 		r := Rule{
 			Metric: metric, Severity: pulsesyncv1.Severity(severity),
-			Min: row.min, Max: row.max,
-			Window: time.Duration(row.windowSeconds) * time.Second,
+			Min: row.Min, Max: row.Max,
+			Window: time.Duration(row.WindowSeconds) * time.Second,
 		}
-		attrs := []any{slog.String("metric", row.metric), slog.String("severity", row.severity), slog.Int("window_seconds", int(row.windowSeconds))}
+		attrs := []any{slog.String("metric", row.Metric), slog.String("severity", row.Severity), slog.Int("window_seconds", int(row.WindowSeconds))}
 		switch {
-		case row.patientID != nil:
-			attrs = append(attrs, slog.String("patient_id", *row.patientID), slog.String("instead", "the ward's or the default rule applies"))
-		case row.ward != nil:
-			attrs = append(attrs, slog.String("ward", *row.ward), slog.String("instead", "the default applies"))
+		case row.PatientID != nil:
+			attrs = append(attrs, slog.String("patient_id", *row.PatientID), slog.String("instead", "the ward's or the default rule applies"))
+		case row.Ward != nil:
+			attrs = append(attrs, slog.String("ward", *row.Ward), slog.String("instead", "the default applies"))
 		}
 		switch {
 		case !okMetric || !okSeverity || r.Severity == pulsesyncv1.Severity_SEVERITY_UNSPECIFIED || (r.Min == nil && r.Max == nil):
 			log.Error("threshold skipped: unknown metric or severity, or no bounds", attrs...)
+			continue
+		case !tableAllows(row):
+			log.Error("threshold skipped: its bounds, window or scope break the thresholds table's constraints", attrs...)
 			continue
 		case r.Window > maxWindow:
 			log.Error("threshold skipped: its window is longer than WORKERS_WINDOW", append(attrs, slog.Duration("max_window", maxWindow))...)
 			continue
 		}
 		switch {
-		case row.patientID != nil:
-			overrides[*row.patientID] = append(overrides[*row.patientID], r)
-		case row.ward != nil:
-			wards[*row.ward] = append(wards[*row.ward], r)
+		case row.PatientID != nil:
+			overrides[*row.PatientID] = append(overrides[*row.PatientID], r)
+		case row.Ward != nil:
+			wards[*row.Ward] = append(wards[*row.Ward], r)
 		default:
 			defaults = append(defaults, r)
 		}
@@ -359,6 +405,28 @@ func buildRules(table []thresholdRow, patientWards map[string]string, maxWindow 
 		}
 	}
 	return newRuleSet(defaults, wards, patientWards, overrides), nil
+}
+
+// tableAllows checks a row against the thresholds table's constraints
+// (migrations 000001 and 000006), which rows read from the database always
+// meet but a copy cached in Redis need not (#84): finite bounds, min below
+// max, a window of 0 or more, and not both a patient and a ward, which is 1
+// to 128 characters.
+func tableAllows(row thresholdRow) bool {
+	finite := func(v *float64) bool { return v == nil || (!math.IsNaN(*v) && !math.IsInf(*v, 0)) }
+	switch {
+	case !finite(row.Min) || !finite(row.Max):
+		return false
+	case row.Min != nil && row.Max != nil && *row.Min >= *row.Max:
+		return false
+	case row.WindowSeconds < 0:
+		return false
+	case row.PatientID != nil && row.Ward != nil:
+		return false
+	case row.Ward != nil && (*row.Ward == "" || utf8.RuneCountInString(*row.Ward) > 128):
+		return false
+	}
+	return true
 }
 
 // breach is a rule a frame broke.

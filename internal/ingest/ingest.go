@@ -55,7 +55,7 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 		return fmt.Errorf("ingest: database: %w", err)
 	}
 	defer pool.Close()
-	devices, err := newRegistry(ctx, loadDevices(pool), m, log)
+	devices, err := newRegistry(ctx, loadDevices(pool), cfg.RegistryMaxAge, time.Now, m, log)
 	if err != nil {
 		return err
 	}
@@ -82,10 +82,12 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 		gatewayKey: cfg.GatewayKey,
 		devices:    devices,
 		maxSkew:    cfg.MaxSkew,
-		now:        time.Now,
-		m:          m,
-		log:        log,
-		failures:   &failureLog{log: log, every: 10 * time.Second},
+		// The next reload is at most this far off.
+		staleRetryAfter: cfg.RegistryRefresh,
+		now:             time.Now,
+		m:               m,
+		log:             log,
+		failures:        &failureLog{log: log, every: 10 * time.Second},
 	}
 	api := http.NewServeMux()
 	api.Handle("/v1/telemetry", h)

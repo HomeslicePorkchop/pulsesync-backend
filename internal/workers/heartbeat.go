@@ -521,6 +521,7 @@ func (s *sweeper) sweepDue(ctx context.Context) {
 		if err != nil {
 			if ctx.Err() == nil {
 				s.m.heartbeatErrors.Inc()
+				s.m.countRejected(err)
 				s.log.Warn("heartbeat sweep failed; retrying", slog.Any("error", err))
 			}
 			return

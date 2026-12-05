@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
@@ -126,13 +125,10 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 		return fmt.Errorf("workers: database: %w", err)
 	}
 	defer pool.Close()
-	pingCtx, cancel = context.WithTimeout(ctx, 30*time.Second)
-	err = pool.Ping(pingCtx)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("workers: database: %w", err)
-	}
-	th, err := newThresholds(ctx, loadRules(pool, cfg.Window, log), m, log)
+	// The database isn't pinged: while it's down, the workers start from the
+	// thresholds cached in Redis (#84).
+	cache := rulesCache{rdb: rdb}
+	th, err := newThresholds(ctx, loadRules(readThresholds(pool), cache.save, cfg.Window, log), cachedRules(cache.load, cfg.ThresholdsCacheMaxAge, time.Now, cfg.Window, log), m, log)
 	if err != nil {
 		return err
 	}
@@ -384,7 +380,7 @@ func (c *consumer) decode(records []*kgo.Record, now time.Time) []*pulsesyncv1.T
 // false only if ctx is cancelled first; while Redis or Kafka is down, nothing
 // is committed and the backlog grows.
 func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryFrame, now time.Time) bool {
-	ok := c.retry(ctx, "window write", c.m.redisErrors, len(frames), c.stepTimeout, func(ctx context.Context) error {
+	ok := c.retry(ctx, "window write", c.m.redisFailed, len(frames), c.stepTimeout, func(ctx context.Context) error {
 		isNew, capTrimmed, err := c.add(ctx, frames, now)
 		if err != nil {
 			return err
@@ -403,7 +399,7 @@ func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryF
 		return false
 	}
 	var back []reconnect
-	if c.heartbeats != nil && !c.retry(ctx, "heartbeat write", c.m.redisErrors, len(frames), c.stepTimeout, func(ctx context.Context) error {
+	if c.heartbeats != nil && !c.retry(ctx, "heartbeat write", c.m.redisFailed, len(frames), c.stepTimeout, func(ctx context.Context) error {
 		var err error
 		back, err = c.heartbeats.seen(ctx, frames, now)
 		return err
@@ -412,7 +408,7 @@ func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryF
 	}
 	var out []outgoing
 	var cleared []*pulsesyncv1.AlertCleared
-	if c.rules != nil && !c.retry(ctx, "rule evaluation", c.m.redisErrors, len(frames), c.stepTimeout, func(ctx context.Context) error {
+	if c.rules != nil && !c.retry(ctx, "rule evaluation", c.m.redisFailed, len(frames), c.stepTimeout, func(ctx context.Context) error {
 		var err error
 		out, cleared, err = c.rules.evaluate(ctx, frames, now)
 		return err
@@ -439,7 +435,7 @@ func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryF
 	// produce already sent can't be cancelled. The next attempt waits for it
 	// rather than starting another, so a Kafka outage holds one per batch.
 	var done <-chan error
-	if !c.retry(ctx, "alert publish", c.m.produceErrors, len(frames), c.stepTimeout, func(ctx context.Context) error {
+	if !c.retry(ctx, "alert publish", func(error) { c.m.produceErrors.Inc() }, len(frames), c.stepTimeout, func(ctx context.Context) error {
 		if done == nil {
 			done = c.publish(alerts, backCleared, statuses)
 		}
@@ -455,13 +451,13 @@ func (c *consumer) process(ctx context.Context, frames []*pulsesyncv1.TelemetryF
 	}
 	// Until this succeeds a later breach may take a condition over after
 	// takeOver and publish a second alert, which beats publishing none.
-	if len(claims) > 0 && !c.retry(ctx, "alert mark sent", c.m.redisErrors, len(frames), markSentTimeout, func(ctx context.Context) error {
+	if len(claims) > 0 && !c.retry(ctx, "alert mark sent", c.m.redisFailed, len(frames), markSentTimeout, func(ctx context.Context) error {
 		return c.markSent(ctx, claims)
 	}) {
 		return false
 	}
 	// Until this succeeds the devices' next frames announce them again.
-	if len(back) > 0 && !c.retry(ctx, "reconnect mark done", c.m.redisErrors, len(frames), markSentTimeout, func(ctx context.Context) error {
+	if len(back) > 0 && !c.retry(ctx, "reconnect mark done", c.m.redisFailed, len(frames), markSentTimeout, func(ctx context.Context) error {
 		return c.heartbeats.done(ctx, back)
 	}) {
 		return false
@@ -505,10 +501,10 @@ func (c *consumer) publishCleared(cleared []*pulsesyncv1.AlertCleared) {
 	}()
 }
 
-// retry runs fn until it succeeds, with backoff, counting failures in errs.
+// retry runs fn until it succeeds, with backoff, counting failures with count.
 // Each attempt runs without ctx, bounded by timeout, so shutdown never
 // abandons a step half way. It returns false only if ctx is cancelled first.
-func (c *consumer) retry(ctx context.Context, step string, errs prometheus.Counter, frames int, timeout time.Duration, fn func(context.Context) error) bool {
+func (c *consumer) retry(ctx context.Context, step string, count func(error), frames int, timeout time.Duration, fn func(context.Context) error) bool {
 	backoff := 100 * time.Millisecond
 	for attempt := 1; ; attempt++ {
 		stepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
@@ -517,7 +513,7 @@ func (c *consumer) retry(ctx context.Context, step string, errs prometheus.Count
 		if err == nil {
 			return true
 		}
-		errs.Inc()
+		count(err)
 		c.log.Warn(step+" failed; retrying", slog.Any("error", err), slog.Int("attempt", attempt), slog.Int("frames", frames))
 		select {
 		case <-ctx.Done():

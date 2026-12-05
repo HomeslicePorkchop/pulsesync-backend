@@ -3,8 +3,11 @@ package persist
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -201,5 +204,76 @@ func TestStoreFallbackStopsAtShutdown(t *testing.T) {
 	})
 	if c.store(ctx, threeFrames(t)) || rows != 1 {
 		t.Errorf("stored %d rows after shutdown began, want store() = false after the first", rows)
+	}
+}
+
+// TestHealthzFailsWhileInsertsKeepFailing checks /healthz turns unhealthy
+// once inserts have failed for the configured time (#84), and healthy again
+// after one succeeds.
+func TestHealthzFailsWhileInsertsKeepFailing(t *testing.T) {
+	const after = 2 * time.Minute
+	now := testTime
+	var c *consumer
+	health := func() int {
+		rec := httptest.NewRecorder()
+		healthz(c, after).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/healthz", nil))
+		return rec.Code
+	}
+	var got []int
+	calls := 0
+	c = newTestConsumer(func(_ context.Context, b *batch) (int64, error) {
+		calls++
+		switch calls {
+		case 1:
+			got = append(got, health())           // before any failure
+			return 0, errors.New("database down") // failing from testTime
+		case 2:
+			now = testTime.Add(after - time.Nanosecond)
+			got = append(got, health())
+			return 0, errors.New("database down")
+		case 3:
+			now = testTime.Add(after)
+			got = append(got, health())
+			return 0, errors.New("database down")
+		}
+		return int64(b.len()), nil
+	})
+	c.now = func() time.Time { return now }
+	if !c.store(t.Context(), threeFrames(t)) {
+		t.Fatal("store() = false, want the batch stored on the fourth attempt")
+	}
+	got = append(got, health())
+	want := []int{http.StatusOK, http.StatusOK, http.StatusServiceUnavailable, http.StatusOK}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("healthz before each attempt and after = %v, want %v", got, want)
+	}
+}
+
+// TestDataErrorEndsAnOutage checks a data error, after inserts had been
+// failing, counts as the database being back: it answered.
+func TestDataErrorEndsAnOutage(t *testing.T) {
+	now := testTime
+	calls := 0
+	var c *consumer
+	c = newTestConsumer(func(context.Context, *batch) (int64, error) {
+		calls++
+		switch calls {
+		case 1:
+			return 0, errors.New("database down")
+		case 2:
+			now = testTime.Add(time.Hour)
+			if d := c.failingFor(); d != time.Hour {
+				t.Errorf("failingFor() = %v while inserts failed, want 1h", d)
+			}
+		}
+		// The batch, then each of its rows, rejected.
+		return 0, &pgconn.PgError{Code: "54000"}
+	})
+	c.now = func() time.Time { return now }
+	if !c.store(t.Context(), threeFrames(t)) {
+		t.Fatal("store() = false")
+	}
+	if d := c.failingFor(); d != 0 {
+		t.Errorf("failingFor() = %v after the database rejected rows, want 0: it answered", d)
 	}
 }

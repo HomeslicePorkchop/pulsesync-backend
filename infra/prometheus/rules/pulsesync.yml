@@ -112,6 +112,68 @@ groups:
           summary: "The workers are {{ $value | humanize }} frames behind on telemetry"
           description: "The workers' consumer group has lagged by more than 5000 frames for 2 minutes, which delays threshold alerts and disconnect detection."
 
+  # Database and Redis outages (#84): the services retry until they recover,
+  # so these show a stall before the backlogs or a stale cache do harm.
+  - name: outages
+    rules:
+      - alert: IngestRegistryRefreshFailing
+        expr: sum(increase(ingest_registry_refresh_errors_total[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ingest can't reload the device registry"
+          description: "Reloading the device registry from the database failed in the last 5 minutes. Ingest keeps its last copy for up to INGEST_REGISTRY_MAX_AGE, then rejects every frame. Failures: {{ printf `%.0f` $value }}."
+
+      - alert: IngestRegistryStale
+        expr: sum(increase(ingest_frames_rejected_total{reason="registry_stale"}[5m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Ingest is rejecting telemetry: its device registry is stale"
+          description: "Ingest's device registry is older than INGEST_REGISTRY_MAX_AGE, so it rejects every frame with 503 until a reload succeeds, and devices will be flagged as disconnected. Rejected in the last 5 minutes: {{ printf `%.0f` $value }}."
+
+      - alert: PersistInsertErrors
+        expr: sum(increase(persist_insert_errors_total[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Persist can't write telemetry to the database"
+          description: "Inserts failed in the last 5 minutes and are being retried; telemetry waits on Kafka meanwhile, and persist's /healthz fails after PERSIST_UNHEALTHY_AFTER. Failures: {{ printf `%.0f` $value }}."
+
+      # Each instance reports the whole group's lag.
+      - alert: PersistBacklogHigh
+        expr: max(persist_backlog_records) > 30000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Persist is {{ $value | humanize }} frames behind on telemetry"
+          description: "Persist's consumer group has lagged by more than 30000 frames for 5 minutes: stored telemetry and the API's history are behind, and frames older than the topic's retention are lost."
+
+      - alert: WorkersThresholdsRefreshFailing
+        expr: sum(increase(workers_thresholds_refresh_errors_total[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "The workers can't reload the alert thresholds"
+          description: "Reloading the thresholds, or listening for changes to them, failed in the last 5 minutes. The workers keep their last rules (a worker started meanwhile uses the copy cached in Redis), so threshold edits since aren't applied. Failures: {{ printf `%.0f` $value }}."
+
+      - alert: WorkersRedisErrors
+        expr: sum(increase(workers_redis_errors_total[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "The workers' Redis steps are failing"
+          description: "Redis steps of the workers' batches failed in the last 5 minutes. Batches are retried until they succeed, so while they fail no window is updated and no threshold alert is raised. Failures: {{ printf `%.0f` $value }}."
+
+      - alert: WorkersRedisRejecting
+        expr: sum by (reply) (increase(workers_redis_rejected_total[5m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis is refusing the workers' writes ({{ $labels.reply }})"
+          description: "Redis replied {{ $labels.reply }} to the workers in the last 5 minutes. Retrying won't get past that, so every partition stalls until Redis is fixed. Replies: {{ printf `%.0f` $value }}."
+
   - name: security
     rules:
       - alert: UnconditionalThresholdEdits

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -92,9 +93,10 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 		return fmt.Errorf("persist: kafka: %w", err)
 	}
 
+	c := &consumer{kafka: kafka, insert: insertWith(pool), batchSize: cfg.BatchSize, maxSkew: cfg.MaxSkew, now: time.Now, m: m, log: log}
 	ops := http.NewServeMux()
 	ops.Handle("GET /metrics", promhttp.HandlerFor(m.reg, promhttp.HandlerOpts{}))
-	ops.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	ops.Handle("GET /healthz", healthz(c, cfg.UnhealthyAfter))
 	srv := &http.Server{Addr: cfg.MetricsAddr, Handler: ops, ReadHeaderTimeout: 5 * time.Second}
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.MetricsAddr)
 	if err != nil {
@@ -113,7 +115,6 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 
 	log.Info("consuming", slog.String("topic", Topic), slog.String("group", cfg.Group),
 		slog.Int("batch_size", cfg.BatchSize), slog.String("metrics_addr", cfg.MetricsAddr))
-	c := &consumer{kafka: kafka, insert: insertWith(pool), batchSize: cfg.BatchSize, maxSkew: cfg.MaxSkew, now: time.Now, m: m, log: log}
 	consumeErr := make(chan error, 1)
 	go func() { consumeErr <- c.run(runCtx) }()
 
@@ -141,6 +142,32 @@ type consumer struct {
 	now       func() time.Time
 	m         *metrics
 	log       *slog.Logger
+	// failingSince is when inserts started failing, by now, or nil while the
+	// last one succeeded (#84). A time.Time, so it keeps the monotonic
+	// reading and a wall clock step doesn't change how long they've failed.
+	failingSince atomic.Pointer[time.Time]
+}
+
+// healthz serves /healthz: unhealthy (503) once inserts have kept failing for
+// after, so the container healthcheck or an orchestrator notices a consumer
+// stuck retrying while the backlog grows.
+func healthz(c *consumer, after time.Duration) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if c.failingFor() >= after {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+// failingFor returns how long inserts have kept failing, or 0.
+func (c *consumer) failingFor() time.Duration {
+	since := c.failingSince.Load()
+	if since == nil {
+		return 0
+	}
+	return c.now().Sub(*since)
 }
 
 // run consumes until ctx is cancelled. Frames polled but not yet stored are
@@ -238,10 +265,15 @@ func (c *consumer) insertRetrying(ctx context.Context, b *batch) (inserted int64
 		cancel()
 		switch {
 		case err == nil:
+			c.failingSince.Store(nil)
 			return n, true, nil
 		case isDataError(err):
+			// The database answered: it isn't down.
+			c.failingSince.Store(nil)
 			return 0, true, err
 		}
+		failedAt := c.now()
+		c.failingSince.CompareAndSwap(nil, &failedAt)
 		c.m.insertErrors.Inc()
 		c.log.Warn("insert failed; retrying", slog.Any("error", err), slog.Int("attempt", attempt), slog.Int("frames", b.len()))
 		select {

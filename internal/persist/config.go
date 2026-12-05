@@ -35,6 +35,9 @@ type Config struct {
 	// (PERSIST_MAX_SKEW, at most 1h). It must match ingest's INGEST_MAX_SKEW;
 	// compose sets both from TELEMETRY_MAX_SKEW.
 	MaxSkew time.Duration
+	// UnhealthyAfter is how long inserts may keep failing before /healthz
+	// reports the service unhealthy (PERSIST_UNHEALTHY_AFTER, 10s to 1h; #84).
+	UnhealthyAfter time.Duration
 }
 
 // LoadConfig reads the persist settings.
@@ -63,6 +66,10 @@ func LoadConfig() (Config, error) {
 	// batch's frames can be.
 	if cfg.MaxSkew, err = time.ParseDuration(v); err != nil || cfg.MaxSkew <= 0 || cfg.MaxSkew > time.Hour {
 		return Config{}, fmt.Errorf("persist: PERSIST_MAX_SKEW must be a duration from 1s to 1h such as 5m, got %q", v)
+	}
+	v = env("PERSIST_UNHEALTHY_AFTER", "2m")
+	if cfg.UnhealthyAfter, err = time.ParseDuration(v); err != nil || cfg.UnhealthyAfter < 10*time.Second || cfg.UnhealthyAfter > time.Hour {
+		return Config{}, fmt.Errorf("persist: PERSIST_UNHEALTHY_AFTER must be a duration from 10s to 1h such as 2m, got %q", v)
 	}
 	return cfg, nil
 }

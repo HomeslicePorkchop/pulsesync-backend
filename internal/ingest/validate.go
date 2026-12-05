@@ -26,6 +26,7 @@ const (
 	reasonTemperature     = telemetry.ReasonTemperature
 	reasonUnknownDevice   = "unknown_device"
 	reasonPatientMismatch = "patient_mismatch"
+	reasonRegistryStale   = "registry_stale"
 )
 
 // validate checks a frame against ingest's clock now.

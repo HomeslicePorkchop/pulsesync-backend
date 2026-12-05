@@ -208,7 +208,7 @@ func TestLoadConfig(t *testing.T) {
 	t.Setenv("KAFKA_SASL_PASSWORD", "SECRETPW")
 	t.Setenv("KAFKA_TLS_CA_FILE", "/etc/kafka/tls/ca.pem")
 	for _, k := range []string{"WORKERS_METRICS_ADDR", "KAFKA_BROKERS", "WORKERS_GROUP", "REDIS_ADDR", "WORKERS_BATCH_SIZE", "WORKERS_WINDOW",
-		"WORKERS_MAX_SKEW", "WORKERS_THRESHOLDS_REFRESH", "WORKERS_ALERT_MAX_AGE", "WORKERS_ALERT_CLEAR_AFTER", "WORKERS_HEARTBEAT_TIMEOUT", "WORKERS_HEARTBEAT_INTERVAL", "WORKERS_HEARTBEAT_MAX_LAG"} {
+		"WORKERS_MAX_SKEW", "WORKERS_THRESHOLDS_REFRESH", "WORKERS_ALERT_MAX_AGE", "WORKERS_ALERT_CLEAR_AFTER", "WORKERS_HEARTBEAT_TIMEOUT", "WORKERS_HEARTBEAT_INTERVAL", "WORKERS_HEARTBEAT_MAX_LAG", "WORKERS_THRESHOLDS_CACHE_MAX_AGE"} {
 		t.Setenv(k, "")
 	}
 	cfg, err := LoadConfig()
@@ -219,6 +219,7 @@ func TestLoadConfig(t *testing.T) {
 		cfg.BatchSize != 1000 || cfg.Window != time.Minute || cfg.MaxSkew != 5*time.Minute ||
 		cfg.ThresholdsRefresh != 30*time.Second || cfg.AlertMaxAge != 30*time.Second || cfg.AlertClearAfter != time.Minute ||
 		cfg.HeartbeatTimeout != 5*time.Second || cfg.HeartbeatInterval != time.Second || cfg.HeartbeatMaxLag != 30*time.Second ||
+		cfg.ThresholdsCacheMaxAge != 24*time.Hour ||
 		strings.Join(cfg.KafkaBrokers, ",") != "kafka:9092" {
 		t.Errorf("defaults = %+v", cfg)
 	}
@@ -243,6 +244,8 @@ func TestLoadConfigRejectsBadValues(t *testing.T) {
 		"max lag too long":  {"WORKERS_HEARTBEAT_MAX_LAG", "2h"},
 		"max lag too short": {"WORKERS_HEARTBEAT_MAX_LAG", "5s"},
 		"max lag garbage":   {"WORKERS_HEARTBEAT_MAX_LAG", "a while"},
+		"cache age short":   {"WORKERS_THRESHOLDS_CACHE_MAX_AGE", "30s"},
+		"cache age long":    {"WORKERS_THRESHOLDS_CACHE_MAX_AGE", "721h"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("REDIS_PASSWORD", "secret")

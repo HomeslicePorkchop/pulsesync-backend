@@ -317,16 +317,16 @@ func TestBuildRules(t *testing.T) {
 	f := proto.Float64
 	pat := "pat-a"
 	defaults := []thresholdRow{
-		{metric: "SPO2", severity: "CRITICAL", min: f(90)},
-		{metric: "HEART_RATE", severity: "CRITICAL", min: f(40), max: f(150)},
-		{metric: "TEMPERATURE", severity: "CRITICAL", min: f(35), max: f(39.5)},
+		{Metric: "SPO2", Severity: "CRITICAL", Min: f(90)},
+		{Metric: "HEART_RATE", Severity: "CRITICAL", Min: f(40), Max: f(150)},
+		{Metric: "TEMPERATURE", Severity: "CRITICAL", Min: f(35), Max: f(39.5)},
 	}
 	rows := append(slices.Clone(defaults),
-		thresholdRow{metric: "TEMPERATURE", severity: "WARNING", min: f(36), windowSeconds: 120}, // longer than the window
-		thresholdRow{metric: "BLOOD_SUGAR", severity: "CRITICAL", min: f(4)},                     // unknown metric
-		thresholdRow{metric: "SPO2", severity: "SEVERE", min: f(80)},                             // unknown severity
-		thresholdRow{patientID: &pat, metric: "SPO2", severity: "CRITICAL", min: f(92)},
-		thresholdRow{patientID: &pat, metric: "HEART_RATE", severity: "CRITICAL", max: f(130), windowSeconds: 120}, // skipped: the default applies
+		thresholdRow{Metric: "TEMPERATURE", Severity: "WARNING", Min: f(36), WindowSeconds: 120}, // longer than the window
+		thresholdRow{Metric: "BLOOD_SUGAR", Severity: "CRITICAL", Min: f(4)},                     // unknown metric
+		thresholdRow{Metric: "SPO2", Severity: "SEVERE", Min: f(80)},                             // unknown severity
+		thresholdRow{PatientID: &pat, Metric: "SPO2", Severity: "CRITICAL", Min: f(92)},
+		thresholdRow{PatientID: &pat, Metric: "HEART_RATE", Severity: "CRITICAL", Max: f(130), WindowSeconds: 120}, // skipped: the default applies
 	)
 	rs, err := buildRules(rows, nil, time.Minute, slog.New(slog.DiscardHandler))
 	if err != nil {
@@ -351,8 +351,8 @@ func TestBuildRules(t *testing.T) {
 	// missing default, and a skipped one leaves the default in force.
 	ward, wardPat := "icu", "pat-icu"
 	wardRows := append(slices.Clone(defaults),
-		thresholdRow{ward: &ward, metric: "SPO2", severity: "CRITICAL", min: f(93)},
-		thresholdRow{ward: &ward, metric: "HEART_RATE", severity: "CRITICAL", max: f(120), windowSeconds: 120}, // skipped: too long
+		thresholdRow{Ward: &ward, Metric: "SPO2", Severity: "CRITICAL", Min: f(93)},
+		thresholdRow{Ward: &ward, Metric: "HEART_RATE", Severity: "CRITICAL", Max: f(120), WindowSeconds: 120}, // skipped: too long
 	)
 	rs, err = buildRules(wardRows, map[string]string{wardPat: ward}, time.Minute, slog.New(slog.DiscardHandler))
 	if err != nil {
@@ -373,7 +373,7 @@ func TestBuildRules(t *testing.T) {
 			t.Errorf("%s's skipped ward heart-rate rule should leave the default in force", wardPat)
 		}
 	}
-	icuOnly := []thresholdRow{defaults[0], defaults[1], {ward: &ward, metric: "TEMPERATURE", severity: "CRITICAL", min: f(35)}}
+	icuOnly := []thresholdRow{defaults[0], defaults[1], {Ward: &ward, Metric: "TEMPERATURE", Severity: "CRITICAL", Min: f(35)}}
 	if _, err := buildRules(icuOnly, nil, time.Minute, slog.New(slog.DiscardHandler)); err == nil {
 		t.Error("a ward's CRITICAL temperature rule was accepted in place of the global default")
 	}
@@ -471,7 +471,9 @@ func TestThresholdsReloadOnRequestOneAtATime(t *testing.T) {
 		}
 		return &ruleSet{}, nil
 	}
-	th, err := newThresholds(t.Context(), load, newMetrics(), slog.New(slog.DiscardHandler))
+	th, err := newThresholds(t.Context(), load, func(context.Context) (*ruleSet, time.Time, error) {
+		return nil, time.Time{}, errors.New("no cached copy")
+	}, newMetrics(), slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
