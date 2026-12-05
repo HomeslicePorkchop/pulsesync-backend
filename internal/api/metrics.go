@@ -27,6 +27,11 @@ type metrics struct {
 	liveInvalid     *prometheus.CounterVec
 	liveDuplicates  prometheus.Counter
 	liveDelay       prometheus.Histogram
+	// Alerts that landed after their condition's last clear closed a newer
+	// one, and alerts detected in the future: a worker's clock running fast
+	// (#73, #107).
+	liveLateAlerts   prometheus.Counter
+	liveFutureAlerts prometheus.Counter
 	// liveSignatures is 1 if alerts' signatures are checked (#39).
 	liveSignatures prometheus.Gauge
 }
@@ -105,6 +110,14 @@ func newMetrics() *metrics {
 			Name: "api_live_alerts_duplicate_total",
 			Help: "Alerts not sent again because their alert_id was already sent.",
 		}),
+		liveLateAlerts: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "api_live_alerts_late_total",
+			Help: "Alerts detected before the alert their condition's last clear closed, which didn't reopen it; clients are sent a clear for each.",
+		}),
+		liveFutureAlerts: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "api_live_alerts_future_total",
+			Help: "Alerts detected more than API_MAX_SKEW after the API read them: a worker's clock running fast.",
+		}),
 		liveDelay: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "api_live_delay_seconds",
 			Help:    "Time from ingest accepting a frame to the live feed queueing it to clients.",
@@ -127,7 +140,8 @@ func newMetrics() *metrics {
 	m.reg.MustRegister(
 		m.requests, m.requestDuration, m.authFailures, m.thresholdEdits, m.registryChanges, m.alertReceipts,
 		m.alertReceiveDelay, m.alertEndToEnd, m.alertHopNegative, m.cacheErrors,
-		m.liveConnections, m.liveEvents, m.liveClosed, m.liveInvalid, m.liveDuplicates, m.liveDelay, m.liveSignatures,
+		m.liveConnections, m.liveEvents, m.liveClosed, m.liveInvalid, m.liveDuplicates, m.liveDelay, m.liveLateAlerts, m.liveFutureAlerts,
+		m.liveSignatures,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)

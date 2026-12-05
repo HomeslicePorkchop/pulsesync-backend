@@ -125,8 +125,10 @@ func LoadConfig() (Config, error) {
 			return Config{}, fmt.Errorf("workers: %s must be a duration from 1s to %s such as %s, got %q", d.key, d.max, d.def, v)
 		}
 	}
-	// At least the Kafka session timeout, after which a crashed worker's
-	// partitions are taken over: any less, and every crash falls back.
+	// Well over the time a crashed worker's partitions take to be taken over
+	// (the 2 s Kafka session timeout and the rebalance, kafkagroup), with room
+	// for a rebalance waiting on the other workers' batches: any less, and
+	// every crash falls back.
 	v = env("WORKERS_HEARTBEAT_MAX_LAG", "30s")
 	if cfg.HeartbeatMaxLag, err = time.ParseDuration(v); err != nil || cfg.HeartbeatMaxLag < 10*time.Second || cfg.HeartbeatMaxLag > time.Hour {
 		return Config{}, fmt.Errorf("workers: WORKERS_HEARTBEAT_MAX_LAG must be a duration from 10s to 1h such as 30s, got %q", v)

@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
-	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -26,6 +24,7 @@ import (
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/promtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
 
@@ -61,12 +60,12 @@ func integrationStack(t *testing.T) stack {
 	t.Helper()
 	s := stack{
 		url:     os.Getenv("INGEST_TEST_URL"),
-		promURL: os.Getenv("INGEST_TEST_PROMETHEUS_URL"),
+		promURL: os.Getenv("TEST_PROMETHEUS_URL"),
 		brokers: strings.Split(os.Getenv("KAFKA_TEST_BROKERS"), ","),
 	}
 	envFile := os.Getenv("INGEST_TEST_ENV_FILE")
 	for name, v := range map[string]string{
-		"INGEST_TEST_URL": s.url, "INGEST_TEST_PROMETHEUS_URL": s.promURL,
+		"INGEST_TEST_URL": s.url, "TEST_PROMETHEUS_URL": s.promURL,
 		"KAFKA_TEST_BROKERS": s.brokers[0], "INGEST_TEST_ENV_FILE": envFile,
 	} {
 		if v == "" {
@@ -97,31 +96,7 @@ func integrationStack(t *testing.T) stack {
 // query runs an instant PromQL query that returns at most one series, and
 // returns its value; ok is false if it returned none.
 func (s stack) query(q string) (v float64, ok bool, err error) {
-	resp, err := http.Get(s.promURL + "/api/v1/query?query=" + url.QueryEscape(q)) //nolint:gosec,noctx // test URL from the environment
-	if err != nil {
-		return 0, false, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	var body struct {
-		Data struct {
-			Result []struct {
-				Value [2]any `json:"value"`
-			} `json:"result"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return 0, false, err
-	}
-	switch len(body.Data.Result) {
-	case 0:
-		return 0, false, nil
-	case 1:
-	default:
-		return 0, false, fmt.Errorf("%s returned %d series, want one", q, len(body.Data.Result))
-	}
-	str, _ := body.Data.Result[0].Value[1].(string)
-	v, err = strconv.ParseFloat(str, 64)
-	return v, err == nil, err
+	return promtest.Query(context.Background(), s.promURL, q)
 }
 
 // readEnvFile parses KEY=value lines, ignoring comments and blank lines.
@@ -177,37 +152,11 @@ func (s stack) postTo(t *testing.T, path, key, contentType string, body []byte) 
 }
 
 // metric returns sample, a PromQL selector, summed over the ingest instances
-// Prometheus scrapes (0 if absent), as of a scrape of each that started after
-// the call: so it counts every request they answered before it. The instances
-// must stay the same for the length of a test: one Prometheus hasn't found yet
-// isn't counted, and one removed takes its counts with it.
+// Prometheus scrapes, as of a scrape of each that started after the call (see
+// promtest.Metric).
 func (s stack) metric(t *testing.T, sample string) float64 {
 	t.Helper()
-	// Prometheus's clock, which its scrape times are on, not this machine's
-	// (Docker may run in a VM whose clock drifts).
-	since, ok, err := s.query("vector(time())")
-	if err != nil || !ok {
-		t.Fatalf("no time from Prometheus (error: %v)", err)
-	}
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		// The oldest of the instances' last scrapes.
-		scraped, ok, err := s.query(`min(timestamp(up{job="ingest"}))`)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ok && scraped > since {
-			v, _, err := s.query("sum(" + sample + ")")
-			if err != nil {
-				t.Fatal(err)
-			}
-			return v
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("Prometheus hasn't scraped every ingest instance in 30 s")
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
+	return promtest.Metric(t, s.promURL, "ingest", sample)
 }
 
 // lastSimDevice returns the simulated device `make seed-sim` registered
@@ -280,9 +229,11 @@ func TestIntegrationFramesReachKafka(t *testing.T) {
 		fetches := cl.PollFetches(ctx)
 		cancel()
 		for _, r := range fetches.Records() {
+			// Other packages' tests, run in parallel, produce records
+			// that aren't frames (persist's "not a frame").
 			var got pulsesyncv1.TelemetryFrame
-			if err := proto.Unmarshal(r.Value, &got); err != nil {
-				t.Fatalf("record on %s isn't a TelemetryFrame: %v", Topic, err)
+			if proto.Unmarshal(r.Value, &got) != nil {
+				continue
 			}
 			want, ours := sent[got.GetSeq()]
 			if !ours || got.GetDeviceId() != want.GetDeviceId() {

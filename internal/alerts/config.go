@@ -55,6 +55,19 @@ type Config struct {
 	// DedupeFor is how long a dispatched alert's ID is remembered, so a
 	// redelivery isn't pushed again (ALERTS_DEDUPE_FOR, 1m to 7 days).
 	DedupeFor time.Duration
+	// AlertRenotify is the stream workers' WORKERS_ALERT_RENOTIFY
+	// (ALERTS_ALERT_RENOTIFY, 1s to 24h), which compose passes on. It sets
+	// how old an alert may be and still be pushed (see MaxAlertAge).
+	AlertRenotify time.Duration
+}
+
+// MaxAlertAge is how long after its detected_at an alert is still pushed;
+// older ones are dropped (#119). A condition that lasts alerts again
+// AlertRenotify after its last alert, so a waiting backlog's latest alert
+// for it is newer than that; a minute more covers publish delays and the
+// workers' clock being behind.
+func (c Config) MaxAlertAge() time.Duration {
+	return c.AlertRenotify + time.Minute
 }
 
 // LoadConfig reads the alert service's settings.
@@ -94,6 +107,17 @@ func LoadConfig() (Config, error) {
 	v = env("ALERTS_DEDUPE_FOR", "24h")
 	if cfg.DedupeFor, err = time.ParseDuration(v); err != nil || cfg.DedupeFor < time.Minute || cfg.DedupeFor > 7*24*time.Hour {
 		return Config{}, fmt.Errorf("alerts: ALERTS_DEDUPE_FOR must be a duration from 1m to 168h such as 24h, got %q", v)
+	}
+	v = env("ALERTS_ALERT_RENOTIFY", "5m")
+	if cfg.AlertRenotify, err = time.ParseDuration(v); err != nil || cfg.AlertRenotify < time.Second || cfg.AlertRenotify > 24*time.Hour {
+		return Config{}, fmt.Errorf("alerts: ALERTS_ALERT_RENOTIFY must be a duration from 1s to 24h such as 5m, got %q", v)
+	}
+	// An alert read again after its dedupe key expired, but young enough to
+	// push, would be pushed twice. The key is set after detection, by the
+	// alert service's clock, so a minute more covers the workers' clock
+	// being ahead.
+	if least := cfg.MaxAlertAge() + time.Minute; cfg.DedupeFor < least {
+		return Config{}, fmt.Errorf("alerts: ALERTS_DEDUPE_FOR (%v) must be at least ALERTS_ALERT_RENOTIFY plus two minutes (%v): longer than an alert may be old and still be pushed", cfg.DedupeFor, least)
 	}
 	return cfg, nil
 }

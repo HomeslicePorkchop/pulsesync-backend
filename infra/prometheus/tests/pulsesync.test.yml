@@ -411,6 +411,87 @@ tests:
         exp_alerts: []
       - eval_time: 4m
         alertname: PersistAlertBacklogCheckFailing
+
+  # Group errors are counted per service from 0 (#14). Nothing is consumed
+  # after 2m while alerts wait, so AlertsStalled's condition holds from 2m45s
+  # (the first 1m window without an increase) and it fires a minute later;
+  # before that, steady traffic keeps some in flight while they're consumed.
+  - interval: 15s
+    input_series:
+      - series: 'workers_kafka_group_errors_total{job="workers", instance="workers:9103"}'
+        values: '0x4 2x30'
+      - series: 'persist_kafka_group_errors_total{job="persist", instance="persist:9102"}'
+        values: '0x34'
+      - series: 'alerts_consumer_lag{job="alerts", instance="alerts:9105"}'
+        values: '0 2 1 3 2 1 2 3 1 2x30'
+      - series: 'alerts_consumed_total{job="alerts", instance="alerts:9105"}'
+        values: '0+5x8 40x30'
+      - series: 'alerts_commit_errors_total{job="alerts", instance="alerts:9105"}'
+        values: '0x4 1x30'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: KafkaGroupErrors
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: KafkaGroupErrors
+        exp_alerts:
+          - exp_labels: { severity: warning, job: workers }
+            exp_annotations:
+              summary: "workers lost its Kafka consumer group session"
+              description: "An instance lost its partitions or couldn't join the group, so its batch in flight is processed again by another, and the partitions wait meanwhile. Repeated, it means the broker or the network pauses for over 2 s. Failures in the last 5 minutes: 2."
+      - eval_time: 2m
+        alertname: AlertsStalled
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: AlertsStalled
+        exp_alerts: []
+      - eval_time: 3m30s
+        alertname: AlertsStalled
+        exp_alerts: []
+      - eval_time: 3m45s
+        alertname: AlertsStalled
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Alerts are waiting and the alert service isn't consuming them"
+              description: "The alert service's consumer group has had alerts waiting for over a minute without consuming any, so caregivers aren't being notified of them."
+      - eval_time: 2m
+        alertname: AlertsCommitErrors
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "The alert service failed to commit Kafka offsets"
+              description: "Until a failed commit succeeds on retry, or for good if it can't (logged as given up), the consumer lag shows alerts already dispatched, and AlertsStalled may fire for them. Failed commits in the last 5 minutes: 1."
+
+  # Alerts dropped as too old fire AlertsExpired (#119); none dropped
+  # doesn't.
+  - interval: 15s
+    input_series:
+      - series: 'alerts_expired_total{job="alerts", instance="alerts:9105"}'
+        values: '0x4 3x20'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: AlertsExpired
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: AlertsExpired
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "The alert service dropped alerts as too old to push"
+              description: "Alerts detected longer ago than the workers' renotify interval plus a minute weren't pushed. Expected once when a new consumer group first starts; otherwise caregivers missed these alerts. Dropped in the last 5 minutes: 3."
+
+  # An idle alert service, nothing waiting and nothing consumed, isn't
+  # stalled.
+  - interval: 15s
+    input_series:
+      - series: 'alerts_consumer_lag{job="alerts", instance="alerts:9105"}'
+        values: '0x30'
+      - series: 'alerts_consumed_total{job="alerts", instance="alerts:9105"}'
+        values: '7x30'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AlertsStalled
         exp_alerts: []
 
   # Outages (#84). The counters start at 0 with each service (the rejected

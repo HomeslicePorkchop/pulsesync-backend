@@ -390,14 +390,22 @@ class LiveEvent extends $pb.GeneratedMessage {
 /// subscribe request: the patients it currently receives events for, and
 /// their alert conditions open at that moment. Every event after it is newer
 /// than this state.
+///
+/// A reply too big for one message (16 KiB of protojson) is split into
+/// consecutive LiveSubscribed parts, each with some of the patient_ids and
+/// open_alerts. Every part but the last has more set; the reply is all the
+/// parts together. No Alert or AlertCleared comes between parts, but
+/// TelemetryFrame and DeviceStatus events may (#73).
 class LiveSubscribed extends $pb.GeneratedMessage {
   factory LiveSubscribed({
     $core.Iterable<$core.String>? patientIds,
     $core.Iterable<$1.Alert>? openAlerts,
+    $core.bool? more,
   }) {
     final result = LiveSubscribed._();
     if (patientIds != null) result.patientIds.addAll(patientIds);
     if (openAlerts != null) result.openAlerts.addAll(openAlerts);
+    if (more != null) result.more = more;
     return result;
   }
 
@@ -417,6 +425,7 @@ class LiveSubscribed extends $pb.GeneratedMessage {
     ..pPS(1, _omitFieldNames ? '' : 'patientIds')
     ..pPM<$1.Alert>(2, _omitFieldNames ? '' : 'openAlerts',
         subBuilder: $1.Alert.$_createMessage)
+    ..aOB(3, _omitFieldNames ? '' : 'more')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -447,9 +456,21 @@ class LiveSubscribed extends $pb.GeneratedMessage {
   /// The latest alert of each open condition of those patients, one per
   /// condition (patient, metric, severity and window). A later AlertCleared
   /// with the same alert_id closes it; a later Alert for the same condition
-  /// replaces it.
+  /// replaces it, unless its hops.detected_at (the worker's clock) is earlier
+  /// (#107); for METRIC_DEVICE_CONNECTION, which covers all of a patient's
+  /// devices, the latest to arrive replaces it.
   @$pb.TagNumber(2)
   $pb.PbList<$1.Alert> get openAlerts => $_getList(1);
+
+  /// More parts of this reply follow.
+  @$pb.TagNumber(3)
+  $core.bool get more => $_getBF(2);
+  @$pb.TagNumber(3)
+  set more($core.bool value) => $_setBool(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasMore() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearMore() => $_clearField(3);
 }
 
 const $core.bool _omitFieldNames =
