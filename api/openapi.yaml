@@ -452,24 +452,45 @@ paths:
       parameters:
         - name: ward
           in: query
-          description: Only patients in this ward; empty or left out for all patients
+          description: Only patients in this ward; empty or left out for all patients (`invalid_filter` if it isn't UTF-8 text without NUL)
           schema: { type: string }
         - name: unassigned
           in: query
           description: If `true`, only patients in no ward; `false`, empty or left out for no such filter. `true` can't be combined with `ward`, even an empty one (400).
           schema: { type: boolean, default: false }
+        - name: limit
+          in: query
+          description: |
+            The most patients to return. Left out, a page is the maximum,
+            1000: a client that doesn't page gets up to 1000 patients, and
+            `next` set when there are more (`invalid_limit` outside 1 to 1000).
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 1000 }
+        - name: after
+          in: query
+          description: |
+            The `next` of an earlier page, with the same `ward` and
+            `unassigned`: the patients after that page, in the same order
+            (`invalid_cursor` if it isn't one). Patients added meanwhile with
+            IDs before it aren't listed.
+          schema: { type: string }
       responses:
         "200":
-          description: Patients, by ID
+          description: |
+            Patients in the server's ID order (the database's collation, not
+            necessarily byte order; page with `after` rather than sorting
+            locally), a page at a time
           content:
             application/json:
               schema:
                 type: object
-                required: [patients]
+                required: [patients, next]
                 properties:
                   patients:
                     type: array
                     items: { $ref: "#/components/schemas/Patient" }
+                  next:
+                    type: [string, "null"]
+                    description: Pass as `after` for the next page; null on the last
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
@@ -503,7 +524,7 @@ paths:
       parameters:
         - name: patient
           in: query
-          description: Only this patient's devices
+          description: Only this patient's devices (`invalid_filter` if it isn't UTF-8 text without NUL)
           schema: { type: string }
       responses:
         "200":
@@ -517,6 +538,7 @@ paths:
                   devices:
                     type: array
                     items: { $ref: "#/components/schemas/Device" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
@@ -855,7 +877,7 @@ components:
       in: path
       required: true
       description: A ward name, as `GET /v1/wards` lists them (URL-encoded); at most 128 bytes
-      schema: { type: string, minLength: 1, maxLength: 128 }
+      schema: { type: string, minLength: 1 }
     Metric:
       name: metric
       in: path
@@ -952,7 +974,7 @@ components:
       properties:
         error:
           type: string
-          description: A stable code, e.g. unauthenticated, forbidden, not_found, invalid_threshold, stale_threshold, no_default, invalid_range, invalid_limit, invalid_cursor, invalid_token_registration, invalid_follows, unknown_follows, invalid_receipts, internal, unavailable, busy
+          description: A stable code, e.g. unauthenticated, forbidden, not_found, invalid_threshold, stale_threshold, no_default, invalid_range, invalid_filter, invalid_limit, invalid_cursor, invalid_token_registration, invalid_follows, unknown_follows, invalid_receipts, internal, unavailable, busy
         message: { type: string, description: For people; may change }
     Role:
       type: string
@@ -975,7 +997,10 @@ components:
       properties:
         id: { type: string }
         display_name: { type: string }
-        ward: { type: [string, "null"] }
+        ward:
+          type: [string, "null"]
+          minLength: 1
+          description: The patient's ward (1 to 128 bytes of UTF-8), or null for none
         device_ids:
           type: array
           items: { type: string }
