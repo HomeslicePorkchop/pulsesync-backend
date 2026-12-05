@@ -66,6 +66,7 @@ func (c *closer) run(ctx context.Context, interval time.Duration) {
 			if err != nil {
 				if ctx.Err() == nil {
 					c.m.closeErrors.Inc()
+					c.m.countRejected(err)
 					c.log.Warn("closing alert conditions failed; retrying", slog.Any("error", err))
 				}
 				break

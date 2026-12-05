@@ -14,7 +14,7 @@ func TestLoadConfig(t *testing.T) {
 	t.Setenv("KAFKA_TLS_CA_FILE", "/etc/kafka/tls/ca.pem")
 	// Exactly the minimum length, with a marker to look for in the output.
 	t.Setenv("INGEST_GATEWAY_KEY", "GATEWAYKEY"+strings.Repeat("k", minGatewayKeyLen-len("GATEWAYKEY")))
-	for _, k := range []string{"INGEST_ADDR", "INGEST_METRICS_ADDR", "KAFKA_BROKERS", "INGEST_MAX_SKEW", "INGEST_REGISTRY_REFRESH"} {
+	for _, k := range []string{"INGEST_ADDR", "INGEST_METRICS_ADDR", "KAFKA_BROKERS", "INGEST_MAX_SKEW", "INGEST_REGISTRY_REFRESH", "INGEST_REGISTRY_MAX_AGE"} {
 		t.Setenv(k, "")
 	}
 	cfg, err := LoadConfig()
@@ -22,7 +22,7 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.Addr != ":8081" || cfg.MetricsAddr != ":9101" || fmt.Sprint(cfg.KafkaBrokers) != "[kafka:9092]" ||
-		cfg.MaxSkew != 5*time.Minute || cfg.RegistryRefresh != 30*time.Second {
+		cfg.MaxSkew != 5*time.Minute || cfg.RegistryRefresh != 30*time.Second || cfg.RegistryMaxAge != 5*time.Minute {
 		t.Errorf("unexpected defaults: %+v", cfg)
 	}
 	if s := fmt.Sprintf("%v %+v", cfg, cfg); strings.Contains(s, "SECRETPW") || strings.Contains(s, "GATEWAYKEY") {
@@ -46,6 +46,8 @@ func TestLoadConfigErrors(t *testing.T) {
 		"gateway key with punctuation": {"INGEST_GATEWAY_KEY": strings.Repeat("k", minGatewayKeyLen) + "-"},
 		"bad skew":                     {"INGEST_MAX_SKEW": "5"},
 		"negative refresh":             {"INGEST_REGISTRY_REFRESH": "-1s"},
+		"bad max age":                  {"INGEST_REGISTRY_MAX_AGE": "5"},
+		"max age not over refresh":     {"INGEST_REGISTRY_REFRESH": "1m", "INGEST_REGISTRY_MAX_AGE": "1m"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("DATABASE_URL", "postgres://db/x")
@@ -55,6 +57,7 @@ func TestLoadConfigErrors(t *testing.T) {
 			t.Setenv("INGEST_GATEWAY_KEY", strings.Repeat("k", minGatewayKeyLen))
 			t.Setenv("INGEST_MAX_SKEW", "")
 			t.Setenv("INGEST_REGISTRY_REFRESH", "")
+			t.Setenv("INGEST_REGISTRY_MAX_AGE", "")
 			for k, v := range env {
 				t.Setenv(k, v)
 			}

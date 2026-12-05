@@ -11,14 +11,14 @@ func TestLoadConfig(t *testing.T) {
 	t.Setenv("KAFKA_SASL_USERNAME", "svc")
 	t.Setenv("KAFKA_SASL_PASSWORD", "SECRETPW")
 	t.Setenv("KAFKA_TLS_CA_FILE", "/etc/kafka/tls/ca.pem")
-	for _, k := range []string{"PERSIST_METRICS_ADDR", "KAFKA_BROKERS", "PERSIST_GROUP", "PERSIST_ALERTS_GROUP", "PERSIST_BATCH_SIZE", "PERSIST_MAX_SKEW"} {
+	for _, k := range []string{"PERSIST_METRICS_ADDR", "KAFKA_BROKERS", "PERSIST_GROUP", "PERSIST_ALERTS_GROUP", "PERSIST_BATCH_SIZE", "PERSIST_MAX_SKEW", "PERSIST_UNHEALTHY_AFTER"} {
 		t.Setenv(k, "")
 	}
 	cfg, err := LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.MetricsAddr != ":9102" || fmt.Sprint(cfg.KafkaBrokers) != "[kafka:9092]" || cfg.Group != "persist" || cfg.AlertsGroup != "persist-alerts" || cfg.BatchSize != 1000 || cfg.MaxSkew.String() != "5m0s" {
+	if cfg.MetricsAddr != ":9102" || fmt.Sprint(cfg.KafkaBrokers) != "[kafka:9092]" || cfg.Group != "persist" || cfg.AlertsGroup != "persist-alerts" || cfg.BatchSize != 1000 || cfg.MaxSkew.String() != "5m0s" || cfg.UnhealthyAfter.String() != "2m0s" {
 		t.Errorf("unexpected defaults: %+v", cfg)
 	}
 	if s := fmt.Sprintf("%v %+v", cfg, cfg); strings.Contains(s, "SECRETPW") {
@@ -34,6 +34,8 @@ func TestLoadConfigErrors(t *testing.T) {
 		"batch too large":  {"PERSIST_BATCH_SIZE": "10001"},
 		"bad skew":         {"PERSIST_MAX_SKEW": "5"},
 		"skew too large":   {"PERSIST_MAX_SKEW": "87600h"},
+		"unhealthy short":  {"PERSIST_UNHEALTHY_AFTER": "1s"},
+		"unhealthy long":   {"PERSIST_UNHEALTHY_AFTER": "2h"},
 		"same groups":      {"PERSIST_ALERTS_GROUP": "persist"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -43,6 +45,7 @@ func TestLoadConfigErrors(t *testing.T) {
 			t.Setenv("KAFKA_TLS_CA_FILE", "/etc/kafka/tls/ca.pem")
 			t.Setenv("PERSIST_BATCH_SIZE", "")
 			t.Setenv("PERSIST_MAX_SKEW", "")
+			t.Setenv("PERSIST_UNHEALTHY_AFTER", "")
 			t.Setenv("PERSIST_GROUP", "")
 			t.Setenv("PERSIST_ALERTS_GROUP", "")
 			for k, v := range env {

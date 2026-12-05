@@ -24,7 +24,7 @@ func TestRegistryKeepsPreviousCopyOnFailure(t *testing.T) {
 		}
 	}
 	m := newMetrics()
-	r, err := newRegistry(context.Background(), load, m, slog.New(slog.DiscardHandler))
+	r, err := newRegistry(context.Background(), load, time.Hour, time.Now, m, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestRegistryKeepsPreviousCopyOnFailure(t *testing.T) {
 
 func TestRegistryInitialLoadMustSucceed(t *testing.T) {
 	load := func(context.Context) (map[string]string, error) { return nil, errors.New("no table") }
-	if _, err := newRegistry(context.Background(), load, newMetrics(), slog.New(slog.DiscardHandler)); err == nil {
+	if _, err := newRegistry(context.Background(), load, time.Hour, time.Now, newMetrics(), slog.New(slog.DiscardHandler)); err == nil {
 		t.Fatal("newRegistry() error = nil, want error")
 	}
 }

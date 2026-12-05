@@ -45,6 +45,10 @@ type Config struct {
 	// ThresholdsRefresh is how often the thresholds table is reloaded
 	// (WORKERS_THRESHOLDS_REFRESH, 1s to 10m).
 	ThresholdsRefresh time.Duration
+	// ThresholdsCacheMaxAge is the oldest the thresholds cached in Redis may
+	// be for a worker to start from them while the database is down
+	// (WORKERS_THRESHOLDS_CACHE_MAX_AGE, 1m to 720h; #84).
+	ThresholdsCacheMaxAge time.Duration
 	// AlertMaxAge is the oldest a frame may be (since ingest accepted it) to
 	// raise an alert (WORKERS_ALERT_MAX_AGE, 1s to 1h). Older frames, from a
 	// backlog, are windowed but not alerted on.
@@ -128,6 +132,10 @@ func LoadConfig() (Config, error) {
 	v = env("WORKERS_HEARTBEAT_MAX_LAG", "30s")
 	if cfg.HeartbeatMaxLag, err = time.ParseDuration(v); err != nil || cfg.HeartbeatMaxLag < 10*time.Second || cfg.HeartbeatMaxLag > time.Hour {
 		return Config{}, fmt.Errorf("workers: WORKERS_HEARTBEAT_MAX_LAG must be a duration from 10s to 1h such as 30s, got %q", v)
+	}
+	v = env("WORKERS_THRESHOLDS_CACHE_MAX_AGE", "24h")
+	if cfg.ThresholdsCacheMaxAge, err = time.ParseDuration(v); err != nil || cfg.ThresholdsCacheMaxAge < time.Minute || cfg.ThresholdsCacheMaxAge > 720*time.Hour {
+		return Config{}, fmt.Errorf("workers: WORKERS_THRESHOLDS_CACHE_MAX_AGE must be a duration from 1m to 720h such as 24h, got %q", v)
 	}
 	v = env("WORKERS_HEARTBEAT_INTERVAL", "1s")
 	if cfg.HeartbeatInterval, err = time.ParseDuration(v); err != nil || cfg.HeartbeatInterval < 100*time.Millisecond || cfg.HeartbeatInterval > time.Minute {

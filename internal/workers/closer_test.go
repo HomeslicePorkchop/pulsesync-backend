@@ -3,6 +3,7 @@ package workers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -315,5 +316,24 @@ func TestProcessReportsAStuckClearOnce(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if n := testutil.ToFloat64(c.m.closeErrors); n != 1 {
 		t.Errorf("counted %v close errors for the stuck clear, want 1", n)
+	}
+}
+
+// TestCloserCountsRedisRejections checks a reply retrying won't get past is
+// counted apart when closing conditions fails on it (#84).
+func TestCloserCountsRedisRejections(t *testing.T) {
+	c, _ := newTestCloser(nil, nil)
+	c.take = func(context.Context, int64, time.Duration) ([]closing, error) {
+		return nil, fmt.Errorf("window: %w", replyError("WRONGTYPE Operation against a key holding the wrong kind of value"))
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go c.run(ctx, time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
+	for testutil.ToFloat64(c.m.redisRejected.WithLabelValues(replyWrongType)) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if testutil.ToFloat64(c.m.redisRejected.WithLabelValues(replyWrongType)) == 0 || testutil.ToFloat64(c.m.closeErrors) == 0 {
+		t.Error("a WRONGTYPE reply while closing wasn't counted in workers_redis_rejected_total and the close errors")
 	}
 }

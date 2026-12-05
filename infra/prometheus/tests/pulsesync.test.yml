@@ -494,6 +494,95 @@ tests:
         alertname: AlertsStalled
         exp_alerts: []
 
+  # Outages (#84). The counters start at 0 with each service (the rejected
+  # reasons and replies are exported at 0); the first errors arrive at 1m15s.
+  # Other rejections, and a wrongtype series that never grows, stay quiet.
+  - interval: 15s
+    input_series:
+      - series: 'ingest_registry_refresh_errors_total{job="ingest", instance="ingest:9101"}'
+        values: '0x4 2x60'
+      - series: 'ingest_frames_rejected_total{job="ingest", instance="ingest:9101", reason="registry_stale"}'
+        values: '0x4 7x60'
+      - series: 'ingest_frames_rejected_total{job="ingest", instance="ingest:9101", reason="unknown_device"}'
+        values: '0x4 9x60'
+      - series: 'persist_insert_errors_total{job="persist", instance="persist:9102"}'
+        values: '0x4 3x60'
+      - series: 'workers_redis_errors_total{job="workers", instance="w1:9103"}'
+        values: '0x4 4x60'
+      - series: 'workers_thresholds_refresh_errors_total{job="workers", instance="w1:9103"}'
+        values: '0x4 5x60'
+      - series: 'workers_redis_rejected_total{job="workers", instance="w1:9103", reply="oom"}'
+        values: '0x4 4x60'
+      - series: 'workers_redis_rejected_total{job="workers", instance="w1:9103", reply="wrongtype"}'
+        values: '0x64'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: IngestRegistryRefreshFailing
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: IngestRegistryStale
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: PersistInsertErrors
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: WorkersRedisErrors
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: WorkersThresholdsRefreshFailing
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: WorkersThresholdsRefreshFailing
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "The workers can't reload the alert thresholds"
+              description: "Reloading the thresholds, or listening for changes to them, failed in the last 5 minutes. The workers keep their last rules (a worker started meanwhile uses the copy cached in Redis), so threshold edits since aren't applied. Failures: 5."
+      - eval_time: 1m
+        alertname: WorkersRedisRejecting
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: IngestRegistryRefreshFailing
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Ingest can't reload the device registry"
+              description: "Reloading the device registry from the database failed in the last 5 minutes. Ingest keeps its last copy for up to INGEST_REGISTRY_MAX_AGE, then rejects every frame. Failures: 2."
+      - eval_time: 2m
+        alertname: IngestRegistryStale
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Ingest is rejecting telemetry: its device registry is stale"
+              description: "Ingest's device registry is older than INGEST_REGISTRY_MAX_AGE, so it rejects every frame with 503 until a reload succeeds, and devices will be flagged as disconnected. Rejected in the last 5 minutes: 7."
+      - eval_time: 2m
+        alertname: PersistInsertErrors
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Persist can't write telemetry to the database"
+              description: "Inserts failed in the last 5 minutes and are being retried; telemetry waits on Kafka meanwhile, and persist's /healthz fails after PERSIST_UNHEALTHY_AFTER. Failures: 3."
+      - eval_time: 2m
+        alertname: WorkersRedisErrors
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "The workers' Redis steps are failing"
+              description: "Redis steps of the workers' batches failed in the last 5 minutes. Batches are retried until they succeed, so while they fail no window is updated and no threshold alert is raised. Failures: 4."
+      - eval_time: 2m
+        alertname: WorkersRedisRejecting
+        exp_alerts:
+          - exp_labels: { severity: critical, reply: oom }
+            exp_annotations:
+              summary: "Redis is refusing the workers' writes (oom)"
+              description: "Redis replied oom to the workers in the last 5 minutes. Retrying won't get past that: until Redis is fixed, the workers' batches stall (windows and new alerts) or open alerts stop clearing (the closer). Replies: 4."
+      - eval_time: 7m
+        alertname: IngestRegistryStale
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: WorkersRedisRejecting
+        exp_alerts: []
+
   # The services export these at 0 from the start, so the first one shows
   # as an increase. Stale threshold edits and other rejections don't fire.
   - interval: 15s

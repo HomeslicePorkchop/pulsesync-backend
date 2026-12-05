@@ -32,6 +32,10 @@ type Config struct {
 	// RegistryRefresh is how often the device registry is reloaded
 	// (INGEST_REGISTRY_REFRESH).
 	RegistryRefresh time.Duration
+	// RegistryMaxAge is how old the device registry may get, while reloads
+	// fail, before ingest rejects every frame (INGEST_REGISTRY_MAX_AGE; #84).
+	// It must be longer than RegistryRefresh.
+	RegistryMaxAge time.Duration
 	// GatewayKey is the key Kong adds to every request it forwards, in
 	// gatewayHeader (INGEST_GATEWAY_KEY). Requests without it didn't come
 	// through Kong's fleet key check, so they're refused (#80).
@@ -68,6 +72,12 @@ func LoadConfig() (Config, error) {
 	}
 	if cfg.RegistryRefresh, err = duration("INGEST_REGISTRY_REFRESH", 30*time.Second); err != nil {
 		return Config{}, err
+	}
+	if cfg.RegistryMaxAge, err = duration("INGEST_REGISTRY_MAX_AGE", 5*time.Minute); err != nil {
+		return Config{}, err
+	}
+	if cfg.RegistryMaxAge <= cfg.RegistryRefresh {
+		return Config{}, fmt.Errorf("ingest: INGEST_REGISTRY_MAX_AGE (%s) must be longer than INGEST_REGISTRY_REFRESH (%s)", cfg.RegistryMaxAge, cfg.RegistryRefresh)
 	}
 	return cfg, nil
 }

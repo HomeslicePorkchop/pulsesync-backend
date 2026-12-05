@@ -30,6 +30,8 @@ func (d staticDevices) patientFor(id string) (string, bool) {
 	return p, ok
 }
 
+func (staticDevices) fresh() bool { return true }
+
 type record struct{ key, value []byte }
 
 // testGatewayKey is the key the test handler expects from Kong.
@@ -321,6 +323,57 @@ func TestUnavailableAsksClientsToBackOff(t *testing.T) {
 	rec := post(t, h, "application/x-protobuf", marshal(t, validFrame()))
 	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
 		t.Errorf("got %d with Retry-After %q, want 503 with Retry-After 1", rec.Code, rec.Header().Get("Retry-After"))
+	}
+}
+
+// TestStaleRegistryRejectsFrames checks ingest fails closed once the device
+// registry is older than its maximum age (#84), and accepts frames again once
+// a reload succeeds.
+func TestStaleRegistryRejectsFrames(t *testing.T) {
+	var got []record
+	h := newTestHandler(&got, nil)
+	now := testNow
+	clock := func() time.Time { return now }
+	loadErr := error(nil)
+	load := func(context.Context) (map[string]string, error) {
+		return map[string]string{"sim-dev-00001": "sim-pat-00001"}, loadErr
+	}
+	reg, err := newRegistry(t.Context(), load, time.Minute, clock, h.m, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.devices = reg
+	h.staleRetryAfter = 30 * time.Second
+
+	now = testNow.Add(time.Minute) // exactly the maximum age: still fresh
+	if rec := post(t, h, "application/x-protobuf", marshal(t, validFrame())); rec.Code != http.StatusAccepted {
+		t.Fatalf("at the maximum age: status = %d (%q), want 202", rec.Code, rec.Body)
+	}
+
+	now = testNow.Add(time.Minute + time.Nanosecond)
+	rec := post(t, h, "application/x-protobuf", marshal(t, validFrame()))
+	if rec.Code != http.StatusServiceUnavailable || rec.Body.String() != "unavailable\n" || rec.Header().Get("Retry-After") != "30" {
+		t.Errorf("past the maximum age: got %d %q, Retry-After %q; want 503 \"unavailable\", Retry-After 30 (the refresh interval)",
+			rec.Code, rec.Body, rec.Header().Get("Retry-After"))
+	}
+	if len(got) != 1 {
+		t.Errorf("produced %d records, want only the first", len(got))
+	}
+	if v := testutil.ToFloat64(h.m.rejected.WithLabelValues(reasonRegistryStale)); v != 1 {
+		t.Errorf("registry_stale rejections = %v, want 1", v)
+	}
+
+	// A failed reload leaves it stale; a successful one makes it fresh again.
+	loadErr = errors.New("database down")
+	if err := reg.refresh(t.Context()); err == nil || reg.fresh() {
+		t.Fatalf("after a failed reload: refresh() = %v, fresh() = %v; want an error and stale", err, reg.fresh())
+	}
+	loadErr = nil
+	if err := reg.refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if rec := post(t, h, "application/x-protobuf", marshal(t, validFrame())); rec.Code != http.StatusAccepted {
+		t.Errorf("after a successful reload: status = %d (%q), want 202", rec.Code, rec.Body)
 	}
 }
 

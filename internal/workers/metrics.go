@@ -3,6 +3,7 @@ package workers
 import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/redis/go-redis/v9"
 )
 
 // metrics are the stream workers' Prometheus metrics, in their own registry.
@@ -13,6 +14,7 @@ type metrics struct {
 	duplicates    prometheus.Counter
 	invalid       *prometheus.CounterVec
 	redisErrors   prometheus.Counter
+	redisRejected *prometheus.CounterVec
 	capTrimmed    prometheus.Counter
 	consumeDelay  prometheus.Histogram
 	batchDuration prometheus.Histogram
@@ -59,8 +61,12 @@ func newMetrics() *metrics {
 		}, []string{"reason"}),
 		redisErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "workers_redis_errors_total",
-			Help: "Failed window writes, retried until they succeed.",
+			Help: "Failed Redis steps of a batch (window and heartbeat writes, rule evaluation, marking alerts sent and reconnects done), retried until they succeed. While they fail, nothing is committed and workers_backlog_records grows.",
 		}),
+		redisRejected: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "workers_redis_rejected_total",
+			Help: "Redis replies that retrying is unlikely to get past, by reply: oom (used memory over maxmemory) or wrongtype (a key holding the wrong kind of value). Counted in workers_redis_errors_total, workers_alert_close_errors_total or workers_heartbeat_errors_total too. Batches are retried until they succeed, so these stall every partition until someone fixes Redis.",
+		}, []string{"reply"}),
 		capTrimmed: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "workers_window_cap_trimmed_total",
 			Help: "Readings dropped because a window reached its cap (20 per second of window length) before they aged out: that patient's window covers less than WORKERS_WINDOW.",
@@ -167,10 +173,38 @@ func newMetrics() *metrics {
 			Help: "Failed checks of how far the workers have caught up (Kafka admin requests); the sweep goes by the last time found.",
 		}),
 	}
-	m.reg.MustRegister(m.windowed, m.duplicates, m.invalid, m.redisErrors, m.capTrimmed, m.consumeDelay, m.batchDuration,
+	// Alerted on (infra/prometheus/rules), so the first after a restart shows
+	// as an increase.
+	m.redisRejected.WithLabelValues(replyOOM)
+	m.redisRejected.WithLabelValues(replyWrongType)
+	m.reg.MustRegister(m.windowed, m.duplicates, m.invalid, m.redisErrors, m.redisRejected, m.capTrimmed, m.consumeDelay, m.batchDuration,
 		m.batchSize, m.backlog, m.backlogErrors, m.groupErrors,
 		m.alerts, m.cleared, m.closeErrors, m.suppressed, m.late, m.produceErrors, m.detectDelay, m.rules, m.thresholdErrors, m.thresholdsNotified,
 		m.disconnects, m.reconnects, m.disconnectDelay, m.heartbeatErrors, m.caughtUpLag, m.caughtUpErrors, m.caughtUpFallbacks, m.commitErrors,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
+}
+
+// Labels of workers_redis_rejected_total.
+const (
+	replyOOM       = "oom"
+	replyWrongType = "wrongtype"
+)
+
+// redisFailed counts a failed Redis step of a batch.
+func (m *metrics) redisFailed(err error) {
+	m.redisErrors.Inc()
+	m.countRejected(err)
+}
+
+// countRejected counts err in workers_redis_rejected_total if it's a Redis
+// reply that a retry is unlikely to get past (#84): out of memory, or a key
+// of the wrong type. Errors raised inside a script keep the reply's prefix.
+func (m *metrics) countRejected(err error) {
+	switch {
+	case redis.HasErrorPrefix(err, "OOM "):
+		m.redisRejected.WithLabelValues(replyOOM).Inc()
+	case redis.HasErrorPrefix(err, "WRONGTYPE"):
+		m.redisRejected.WithLabelValues(replyWrongType).Inc()
+	}
 }

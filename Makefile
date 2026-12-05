@@ -20,20 +20,27 @@ STAFF_ROLE ?= clinician
 # Where test-integration finds the stack started by `make up`. Telemetry and
 # the API go through Kong; the fleet's API key is read from infra/.env by the
 # tests. The services' metrics are read through Prometheus, as no port is
-# published; its port follows PROMETHEUS_HOST_PORT as compose's does (#66):
-# from the environment if set and not empty, otherwise the last value in
-# infra/.env (where compose also accepts `export`, spaces, quotes and a
-# trailing comment; only a plain number is read, not `${VAR}`), otherwise 9090.
-INGEST_TEST_URL         ?= http://127.0.0.1:8000
-PROMETHEUS_HOST_PORT    := $(or $(PROMETHEUS_HOST_PORT),$(shell sed -nE "s/^[[:space:]]*(export[[:space:]]+)?PROMETHEUS_HOST_PORT[[:space:]]*=[[:space:]]*[\"']?([0-9]+).*/\2/p" infra/.env 2>/dev/null | tail -n 1),9090)
-TEST_PROMETHEUS_URL     ?= http://127.0.0.1:$(PROMETHEUS_HOST_PORT)
-WORKERS_TEST_REDIS_ADDR ?= 127.0.0.1:6379
-KAFKA_TEST_BROKERS      ?= 127.0.0.1:9094
+# published. Each host port follows its *_HOST_PORT as compose's does (#66):
+# if set in the environment or on the command line, that value, or compose's
+# default if it's empty; otherwise the last value in infra/.env (where
+# compose also accepts `export`, spaces, quotes and a trailing comment; only a
+# plain number is read, not `${VAR}`), otherwise compose's default. The
+# *_HOST_PORT variables themselves are left as given, so `make up` passes
+# compose the same ones.
+host_port = $(if $(filter undefined,$(origin $(1))),$(or $(shell sed -nE "s/^[[:space:]]*(export[[:space:]]+)?$(1)[[:space:]]*=[[:space:]]*[\"']?([0-9]+).*/\2/p" infra/.env 2>/dev/null | tail -n 1),$(2)),$(or $($(1)),$(2)))
+kong_port       := $(call host_port,KONG_PROXY_HOST_PORT,8000)
+prometheus_port := $(call host_port,PROMETHEUS_HOST_PORT,9090)
+redis_port      := $(call host_port,REDIS_HOST_PORT,6379)
+kafka_port      := $(call host_port,KAFKA_HOST_PORT,9094)
+INGEST_TEST_URL         ?= http://127.0.0.1:$(kong_port)
+TEST_PROMETHEUS_URL     ?= http://127.0.0.1:$(prometheus_port)
+WORKERS_TEST_REDIS_ADDR ?= 127.0.0.1:$(redis_port)
+KAFKA_TEST_BROKERS      ?= 127.0.0.1:$(kafka_port)
 # The CA of Kafka's TLS certificate, created by `make up`. The tests connect
 # as the user integration-tests, with KAFKA_TESTS_PASSWORD from infra/.env
 # (#79, #103).
 KAFKA_TEST_CA_FILE      ?= $(CURDIR)/infra/kafka-tls/ca.pem
-API_TEST_URL            ?= http://127.0.0.1:8000
+API_TEST_URL            ?= http://127.0.0.1:$(kong_port)
 
 # Git ref that proto-breaking compares the schemas against.
 BREAKING_AGAINST ?= main

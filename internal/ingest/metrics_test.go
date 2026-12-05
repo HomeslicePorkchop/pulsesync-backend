@@ -10,10 +10,12 @@ import (
 // first one after a restart shows as an increase (#110).
 func TestMetricsExportAlertedRejections(t *testing.T) {
 	m := newMetrics()
-	if got := testutil.CollectAndCount(m.rejected, "ingest_frames_rejected_total"); got != 1 {
-		t.Fatalf("ingest_frames_rejected_total has %d series before any rejection, want 1 (not_from_gateway)", got)
+	if got := testutil.CollectAndCount(m.rejected, "ingest_frames_rejected_total"); got != 2 {
+		t.Fatalf("ingest_frames_rejected_total has %d series before any rejection, want 2 (not_from_gateway, registry_stale)", got)
 	}
-	if got := testutil.ToFloat64(m.rejected.WithLabelValues(reasonNotFromGateway)); got != 0 {
-		t.Errorf("not_from_gateway = %v, want 0", got)
+	for _, reason := range []string{reasonNotFromGateway, reasonRegistryStale} {
+		if got := testutil.ToFloat64(m.rejected.WithLabelValues(reason)); got != 0 {
+			t.Errorf("%s = %v, want 0", reason, got)
+		}
 	}
 }

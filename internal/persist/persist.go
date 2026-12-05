@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -107,9 +108,23 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 		}
 	}
 
+	key := alertsig.NewKey(common.LogHashKey)
+	if key == nil {
+		log.Warn("LOG_HASH_KEY is not set; storing alerts without checking the workers signed them")
+	} else {
+		m.alertSignatures.Set(1)
+	}
+	frames := &consumer[*batch]{
+		kafka: kafka, newBatch: func() *batch { return &batch{maxSkew: cfg.MaxSkew} }, insert: insertWith(pool),
+		batchSize: cfg.BatchSize, now: time.Now, m: m.telemetry, log: log.With(slog.String("topic", Topic)),
+	}
+	alerts := &consumer[*alertBatch]{
+		kafka: alertsKafka, newBatch: func() *alertBatch { return &alertBatch{maxSkew: cfg.MaxSkew, key: key} }, insert: insertAlertsWith(pool),
+		batchSize: cfg.BatchSize, now: time.Now, m: m.alerts, log: log.With(slog.String("topic", AlertsTopic)),
+	}
 	ops := http.NewServeMux()
 	ops.Handle("GET /metrics", promhttp.HandlerFor(m.reg, promhttp.HandlerOpts{}))
-	ops.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	ops.Handle("GET /healthz", healthz(cfg.UnhealthyAfter, frames, alerts))
 	srv := &http.Server{Addr: cfg.MetricsAddr, Handler: ops, ReadHeaderTimeout: 5 * time.Second}
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.MetricsAddr)
 	if err != nil {
@@ -127,22 +142,8 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 	go kafkagroup.MeasureLag(runCtx, kadm.NewClient(kafka), cfg.Group, backlogInterval, m.telemetry.backlog.Set, m.telemetry.backlogErrors.Inc)
 	go kafkagroup.MeasureLag(runCtx, kadm.NewClient(alertsKafka), cfg.AlertsGroup, backlogInterval, m.alerts.backlog.Set, m.alerts.backlogErrors.Inc)
 
-	key := alertsig.NewKey(common.LogHashKey)
-	if key == nil {
-		log.Warn("LOG_HASH_KEY is not set; storing alerts without checking the workers signed them")
-	} else {
-		m.alertSignatures.Set(1)
-	}
 	log.Info("consuming", slog.String("topics", Topic+","+AlertsTopic), slog.String("group", cfg.Group),
 		slog.String("alerts_group", cfg.AlertsGroup), slog.Int("batch_size", cfg.BatchSize), slog.String("metrics_addr", cfg.MetricsAddr))
-	frames := &consumer[*batch]{
-		kafka: kafka, newBatch: func() *batch { return &batch{maxSkew: cfg.MaxSkew} }, insert: insertWith(pool),
-		batchSize: cfg.BatchSize, now: time.Now, m: m.telemetry, log: log.With(slog.String("topic", Topic)),
-	}
-	alerts := &consumer[*alertBatch]{
-		kafka: alertsKafka, newBatch: func() *alertBatch { return &alertBatch{maxSkew: cfg.MaxSkew, key: key} }, insert: insertAlertsWith(pool),
-		batchSize: cfg.BatchSize, now: time.Now, m: m.alerts, log: log.With(slog.String("topic", AlertsTopic)),
-	}
 	// Both consumers run until the service stops; if one returns, the
 	// other is stopped too.
 	consumeErr := make(chan error, 2)
@@ -188,6 +189,39 @@ type consumer[R rows[R]] struct {
 	now       func() time.Time
 	m         *streamMetrics
 	log       *slog.Logger
+	// failingSince is when inserts started failing, by now, or nil while the
+	// last one succeeded (#84). A time.Time, so it keeps the monotonic
+	// reading and a wall clock step doesn't change how long they've failed.
+	failingSince atomic.Pointer[time.Time]
+}
+
+// failing is a consumer whose inserts may be failing.
+type failing interface {
+	failingFor() time.Duration
+}
+
+// healthz serves /healthz: unhealthy (503) once any of consumers' inserts
+// have kept failing for after, so the container healthcheck or an
+// orchestrator notices a consumer stuck retrying while its backlog grows.
+func healthz(after time.Duration, consumers ...failing) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		for _, c := range consumers {
+			if c.failingFor() >= after {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+// failingFor returns how long inserts have kept failing, or 0.
+func (c *consumer[R]) failingFor() time.Duration {
+	since := c.failingSince.Load()
+	if since == nil {
+		return 0
+	}
+	return c.now().Sub(*since)
 }
 
 // run consumes until ctx is cancelled. Records polled but not yet stored are
@@ -290,10 +324,15 @@ func (c *consumer[R]) insertRetrying(ctx context.Context, b R) (inserted int64, 
 		cancel()
 		switch {
 		case err == nil:
+			c.failingSince.Store(nil)
 			return n, true, nil
 		case isDataError(err):
+			// The database answered: it isn't down.
+			c.failingSince.Store(nil)
 			return 0, true, err
 		}
+		failedAt := c.now()
+		c.failingSince.CompareAndSwap(nil, &failedAt)
 		c.m.insertErrors.Inc()
 		c.log.Warn("insert failed; retrying", slog.Any("error", err), slog.Int("attempt", attempt), slog.Int("records", b.len()))
 		select {
