@@ -3,6 +3,7 @@ package api
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,6 +19,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/telemetry"
@@ -39,6 +41,23 @@ const (
 	// maxSubscribedPatients and maxSubscribedWards bound a LiveSubscribe.
 	maxSubscribedPatients = 500
 	maxSubscribedWards    = 20
+	// maxAckMessage bounds each part of an ack, well under the 32 KiB a Go
+	// client reads by default (#73).
+	maxAckMessage = 16 << 10
+	// ackRate and ackBurst limit the requests that build an ack, auths and
+	// subscribes, per connection: each holds up every alert and clear while
+	// its ack is built (#73).
+	ackRate  = 1 // per second
+	ackBurst = 5
+	// userAckRate and userAckBurst limit the same requests across all of a
+	// user's connections on an instance, so reconnecting or opening more
+	// can't get around the limit (#73). The bucket outlives the connections.
+	userAckRate  = 5 // per second
+	userAckBurst = 40
+	// maxUserConnections bounds one user's live connections on an instance
+	// (#73). A newer one closes the oldest only if it has stopped answering
+	// pings (a dropped network); otherwise the newer one is refused.
+	maxUserConnections = 10
 	// sendQueue is how many events a connection may fall behind by before
 	// it's closed, so one slow client can't hold up the others.
 	sendQueue = 256
@@ -61,6 +80,8 @@ const (
 	closeUnauthenticated websocket.StatusCode = 4401
 	closeForbidden       websocket.StatusCode = 4403
 	closeAuthTimeout     websocket.StatusCode = 4408
+	closeSuperseded      websocket.StatusCode = 4409
+	closeTooManyRequests websocket.StatusCode = 4429
 )
 
 // liveEvent is an event encoded once for every connection it goes to.
@@ -81,6 +102,9 @@ type closeReason struct {
 type liveConn struct {
 	out  chan []byte
 	kill chan closeReason
+	// alive is when the connection was opened or last answered a ping, in
+	// Unix nanoseconds.
+	alive atomic.Int64
 
 	mu       sync.Mutex
 	patients map[string]bool
@@ -88,7 +112,9 @@ type liveConn struct {
 }
 
 func newLiveConn() *liveConn {
-	return &liveConn{out: make(chan []byte, sendQueue), kill: make(chan closeReason, 1)}
+	c := &liveConn{out: make(chan []byte, sendQueue), kill: make(chan closeReason, 1)}
+	c.alive.Store(time.Now().UnixNano())
+	return c
 }
 
 func (c *liveConn) wants(patientID, ward string) bool {
@@ -135,6 +161,8 @@ func (c *liveConn) close(r closeReason) {
 type hub struct {
 	mu    sync.RWMutex
 	conns map[*liveConn]struct{}
+	// users holds each user's connections, oldest first, and ack bucket.
+	users map[string]*liveUser
 	dir   atomic.Pointer[directory]
 	m     *metrics
 
@@ -148,6 +176,11 @@ type hub struct {
 	// an alert handled after its own clear doesn't reopen its condition:
 	// Kafka keeps no order between the alerts and clears topics.
 	closed map[string]closedAlert
+	// lastClear holds each patient's conditions' last closes, within the
+	// lookback, so an alert detected before the alert a clear closed doesn't
+	// reopen its condition: the workers clear only a condition's latest
+	// alert, so a late older one has no clear of its own.
+	lastClear map[string]map[condition]conditionClear
 	// lookback is how long a condition stays open without a newer alert, in
 	// case its clear never comes (Config.OpenAlertsLookback).
 	lookback time.Duration
@@ -172,6 +205,33 @@ type openAlert struct {
 	at    time.Time
 }
 
+// conditionClear is a condition's last close: when the alert the clear
+// closed was detected (the workers' clock, as an alert's), when the workers
+// closed it (Redis's), and when the clear was published.
+type conditionClear struct {
+	detected  time.Time
+	clearedAt time.Time
+	at        time.Time
+}
+
+// liveUser is a user's connections on the instance, oldest first, and the
+// bucket their acks share.
+type liveUser struct {
+	conns []*liveConn
+	acks  *ackLimiter
+}
+
+// detectedTime is when a was detected, by the worker's clock.
+func detectedTime(a *pulsesyncv1.Alert) time.Time { return a.GetHops().GetDetectedAt().AsTime() }
+
+// ordered reports whether a's condition keeps the alert detected latest. A
+// device-connection condition covers every one of the patient's devices,
+// each alerting and clearing on its own, so there the latest to arrive holds
+// it, as before #107.
+func ordered(a *pulsesyncv1.Alert) bool {
+	return a.GetMetric() != pulsesyncv1.Metric_METRIC_DEVICE_CONNECTION
+}
+
 // closedAlert is a cleared alert's clear event, when it was published, and
 // when the workers closed the condition.
 type closedAlert struct {
@@ -182,7 +242,8 @@ type closedAlert struct {
 
 func newHub(m *metrics, lookback time.Duration) *hub {
 	h := &hub{
-		conns: map[*liveConn]struct{}{}, m: m, open: map[string]map[condition]openAlert{}, closed: map[string]closedAlert{},
+		conns: map[*liveConn]struct{}{}, users: map[string]*liveUser{}, m: m,
+		open: map[string]map[condition]openAlert{}, closed: map[string]closedAlert{}, lastClear: map[string]map[condition]conditionClear{},
 		lookback: lookback, now: time.Now,
 	}
 	h.dir.Store(&directory{})
@@ -204,11 +265,16 @@ func (h *hub) alerted(a *pulsesyncv1.Alert, at time.Time, e liveEvent, live bool
 		// renotify time or more older than the close.
 		cond := conditionOf(a.GetMetric(), a.GetSeverity(), a.GetWindow())
 		byCondition := h.open[a.GetPatientId()]
-		if o, ok := byCondition[cond]; ok && o.alert.GetHops().GetDetectedAt().AsTime().Before(cl.clearedAt) {
+		if o, ok := byCondition[cond]; ok && detectedTime(o.alert).Before(cl.clearedAt) {
 			delete(byCondition, cond)
 			if len(byCondition) == 0 {
 				delete(h.open, a.GetPatientId())
 			}
+		}
+		// a's clear closed the condition, so an alert detected before a
+		// that lands later doesn't reopen it either.
+		if _, held := byCondition[cond]; !held && ordered(a) {
+			h.recordClear(a.GetPatientId(), cond, openAlert{a, at}, cl.clearedAt, cl.at)
 		}
 		if live {
 			h.publish(e)
@@ -216,15 +282,68 @@ func (h *hub) alerted(a *pulsesyncv1.Alert, at time.Time, e liveEvent, live bool
 		}
 		return
 	}
+	cond := conditionOf(a.GetMetric(), a.GetSeverity(), a.GetWindow())
 	byCondition := h.open[a.GetPatientId()]
-	if byCondition == nil {
-		byCondition = map[condition]openAlert{}
-		h.open[a.GetPatientId()] = byCondition
+	o, held := byCondition[cond]
+	// An alert detected before the alert its condition's last clear closed
+	// landed late (its produce held up past that renotify): it doesn't
+	// reopen the condition. Both times are the workers' clocks. Clients get
+	// it all the same, followed by a clear naming it, as of that close, so
+	// they don't reopen it either.
+	if lc, ok := h.lastClear[a.GetPatientId()][cond]; !held && ok && ordered(a) && a.GetHops().GetDetectedAt() != nil && detectedTime(a).Before(lc.detected) {
+		h.m.liveLateAlerts.Inc()
+		if live {
+			h.publish(e)
+			h.publishClear(a, lc.clearedAt)
+		}
+		return
 	}
-	byCondition[conditionOf(a.GetMetric(), a.GetSeverity(), a.GetWindow())] = openAlert{a, at}
+	// One detected before the alert holding the condition landed late too,
+	// and doesn't replace it, or the newer one's clear wouldn't close the
+	// condition (#107). Clients get it all the same; they keep the alert
+	// detected latest too.
+	if !held || !ordered(a) || !detectedTime(a).Before(detectedTime(o.alert)) {
+		if byCondition == nil {
+			byCondition = map[condition]openAlert{}
+			h.open[a.GetPatientId()] = byCondition
+		}
+		byCondition[cond] = openAlert{a, at}
+	}
 	if live {
 		h.publish(e)
 	}
+}
+
+// recordClear records that the clear of o, as of clearedAt and published
+// at, closed patient's cond, unless a later close is recorded. o's detected
+// time is taken no later than when the API read it, so a worker clock
+// running fast can't stretch what's held back. The caller holds alertsMu.
+func (h *hub) recordClear(patient string, cond condition, o openAlert, clearedAt, at time.Time) {
+	detected := detectedTime(o.alert)
+	if detected.After(o.at) {
+		detected = o.at
+	}
+	if lc, ok := h.lastClear[patient][cond]; ok && !detected.After(lc.detected) {
+		return
+	}
+	if h.lastClear[patient] == nil {
+		h.lastClear[patient] = map[condition]conditionClear{}
+	}
+	h.lastClear[patient][cond] = conditionClear{detected, clearedAt, at}
+}
+
+// publishClear sends subscribers a clear for a, as of clearedAt. The caller
+// holds alertsMu.
+func (h *hub) publishClear(a *pulsesyncv1.Alert, clearedAt time.Time) {
+	c := &pulsesyncv1.AlertCleared{
+		AlertId: a.GetAlertId(), PatientId: a.GetPatientId(), Metric: a.GetMetric(), Severity: a.GetSeverity(),
+		Window: a.GetWindow(), ClearedAt: timestamppb.New(clearedAt),
+	}
+	b, err := protojson.Marshal(&pulsesyncv1.LiveEvent{Event: &pulsesyncv1.LiveEvent_AlertCleared{AlertCleared: c}})
+	if err != nil {
+		return // not reachable: every field is valid
+	}
+	h.publish(liveEvent{kind: clearsTopic, patientID: a.GetPatientId(), data: b})
 }
 
 // cleared records c's alert as cleared, as of at, closes its condition if
@@ -245,6 +364,10 @@ func (h *hub) cleared(c *pulsesyncv1.AlertCleared, at time.Time, e liveEvent, li
 		if len(byCondition) == 0 {
 			delete(h.open, c.GetPatientId())
 		}
+		if h.lastClear[c.GetPatientId()] == nil {
+			h.lastClear[c.GetPatientId()] = map[condition]conditionClear{}
+		}
+		h.recordClear(c.GetPatientId(), cond, o, c.GetClearedAt().AsTime(), at)
 	}
 	if live {
 		h.publish(e)
@@ -273,6 +396,16 @@ func (h *hub) pruneOpen() {
 			delete(h.closed, id)
 		}
 	}
+	for patient, byCondition := range h.lastClear {
+		for cond, lc := range byCondition {
+			if now.Sub(lc.at) > h.lookback {
+				delete(byCondition, cond)
+			}
+		}
+		if len(byCondition) == 0 {
+			delete(h.lastClear, patient)
+		}
+	}
 }
 
 // openAlerts returns the patients' open conditions' latest alerts, by
@@ -299,38 +432,92 @@ func (h *hub) openAlerts(patientIDs []string) []*pulsesyncv1.Alert {
 }
 
 // acknowledge queues the ack to an auth or subscribe request: the patients s
-// covers and their open conditions. With apply, it then makes s the
-// connection's subscriptions, so their events are queued after the ack.
-// Walking the directory for s's wards is done before taking alertsMu, which
-// holds up every alert and clear.
+// covers and their open conditions, in as many parts as it takes. With
+// apply, it then makes s the connection's subscriptions, so their events are
+// queued after the ack. Walking the directory for s's wards is done before
+// taking alertsMu, which holds up every alert and clear.
 func (h *hub) acknowledge(c *liveConn, s *pulsesyncv1.LiveSubscribe, apply bool) error {
 	ids := h.patientsFor(s)
 	h.alertsMu.Lock()
 	defer h.alertsMu.Unlock()
-	b, err := protojson.Marshal(subscribed(ids, h.openAlerts(ids)))
+	parts, err := ackParts(ids, h.openAlerts(ids))
 	if err != nil {
 		return err
 	}
-	// A full queue closes the connection; there's nothing more to do here.
-	c.send(b)
+	for _, b := range parts {
+		// A full queue closes the connection; there's nothing more to do here.
+		if !c.send(b) {
+			break
+		}
+	}
 	if apply {
 		c.subscribe(s)
 	}
 	return nil
 }
 
-func (h *hub) add(c *liveConn) {
+// add adds uid's connection c, unless uid has maxUserConnections already.
+// Then it closes uid's oldest instead, if that hasn't answered a ping for a
+// ping interval: a connection gone without a close (a dropped network)
+// lingers until a ping fails, and mustn't keep its user out. A live one is
+// never closed for a newer one, so a stolen token can't end a user's feed.
+func (h *hub) add(c *liveConn, uid string) bool {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	u := h.user(uid)
+	if len(u.conns) >= maxUserConnections {
+		oldest := u.conns[0]
+		if h.now().Sub(time.Unix(0, oldest.alive.Load())) <= pingInterval+writeTimeout {
+			return false
+		}
+		oldest.close(closeReason{closeSuperseded, "superseded by a newer connection", "superseded"})
+		u.conns = slices.Delete(u.conns, 0, 1)
+	}
+	u.conns = append(u.conns, c)
 	h.conns[c] = struct{}{}
-	h.mu.Unlock()
 	h.m.liveConnections.Inc()
+	return true
 }
 
-func (h *hub) remove(c *liveConn) {
+func (h *hub) remove(c *liveConn, uid string) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	delete(h.conns, c)
-	h.mu.Unlock()
+	if u := h.users[uid]; u != nil {
+		u.conns = slices.DeleteFunc(u.conns, func(o *liveConn) bool { return o == c })
+	}
 	h.m.liveConnections.Dec()
+}
+
+// allowAck takes a token from uid's bucket as of now, if there's one.
+func (h *hub) allowAck(uid string, now time.Time) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.user(uid).acks.allow(now)
+}
+
+// user returns uid's entry, creating it. A user with no connections left is
+// dropped once their bucket has refilled (see pruneUsers). The caller holds
+// mu.
+func (h *hub) user(uid string) *liveUser {
+	u := h.users[uid]
+	if u == nil {
+		u = &liveUser{acks: newAckLimiter(h.now(), userAckRate, userAckBurst)}
+		h.users[uid] = u
+	}
+	return u
+}
+
+// pruneUsers drops users with no connections whose buckets have refilled.
+func (h *hub) pruneUsers() {
+	now := h.now()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for uid, u := range h.users {
+		if len(u.conns) == 0 && u.acks.full(now) {
+			delete(h.users, uid)
+		}
+	}
 }
 
 // publish sends e to every connection subscribed to its patient, directly
@@ -495,6 +682,14 @@ func (f *feed) handle(r *kgo.Record) {
 		e, ok := f.encode(r.Topic, a.GetPatientId(), &pulsesyncv1.LiveEvent{Event: &pulsesyncv1.LiveEvent_Alert{Alert: &a}})
 		if ok {
 			at, live := f.at(r, now)
+			// The hub and clients keep the alert detected latest (#107), by
+			// the workers' clocks: one running fast outranks later alerts,
+			// on both. Counted, so it shows.
+			if d := detectedTime(&a); d.After(now.Add(f.maxSkew)) {
+				f.m.liveFutureAlerts.Inc()
+				f.log.Warn("alert detected in the future; is a worker's clock fast?",
+					slog.String("alert_id", a.GetAlertId()), slog.Duration("ahead", d.Sub(now)))
+			}
 			f.hub.alerted(&a, at, e, live)
 		}
 		return
@@ -565,6 +760,7 @@ func (f *feed) seen(alertID string, now time.Time) bool {
 			}
 		}
 		f.hub.pruneOpen()
+		f.hub.pruneUsers()
 		f.pruned = now
 	}
 	if at, ok := f.alerts[alertID]; ok && now.Sub(at) <= alertMemory {
@@ -671,9 +867,10 @@ func (l *live) serve(ctx context.Context, ws *websocket.Conn) closeReason {
 	}()
 	ping := time.NewTicker(pingInterval)
 	defer ping.Stop()
+	limiter := newAckLimiter(time.Now(), ackRate, ackBurst)
 	defer func() {
 		if p.uid != "" {
-			l.hub.remove(c)
+			l.hub.remove(c, p.uid)
 		}
 	}()
 
@@ -703,6 +900,7 @@ func (l *live) serve(ctx context.Context, ws *websocket.Conn) closeReason {
 			if err != nil {
 				return closeReason{websocket.StatusGoingAway, "", "ping_failed"}
 			}
+			c.alive.Store(time.Now().UnixNano())
 		case b := <-c.out:
 			wctx, cancel := context.WithTimeout(ctx, writeTimeout)
 			err := ws.Write(wctx, websocket.MessageText, b)
@@ -711,6 +909,9 @@ func (l *live) serve(ctx context.Context, ws *websocket.Conn) closeReason {
 				return closeReason{websocket.StatusGoingAway, "", "write_failed"}
 			}
 		case req := <-reqs:
+			if !limiter.allow(time.Now()) {
+				return closeReason{closeTooManyRequests, "too many auth or subscribe requests", "rate_limited"}
+			}
 			if a := req.GetAuth(); a != nil {
 				np, err := l.auth.authenticate(ctx, a.GetToken())
 				switch {
@@ -723,8 +924,13 @@ func (l *live) serve(ctx context.Context, ws *websocket.Conn) closeReason {
 				case p.uid != "" && np.uid != p.uid:
 					return closeReason{closeBadRequest, "a connection can't change user", "bad_request"}
 				}
-				if p.uid == "" {
-					l.hub.add(c)
+				// Checked before adding the connection, so a refused one
+				// can't close another of the user's.
+				if !l.hub.allowAck(np.uid, time.Now()) {
+					return closeReason{closeTooManyRequests, "too many auth or subscribe requests", "rate_limited"}
+				}
+				if p.uid == "" && !l.hub.add(c, np.uid) {
+					return closeReason{closeTooManyRequests, "too many live connections for this user", "too_many_connections"}
 				}
 				p = np
 				if expiry != nil {
@@ -745,6 +951,9 @@ func (l *live) serve(ctx context.Context, ws *websocket.Conn) closeReason {
 			s := req.GetSubscribe()
 			if !validSubscription(s) {
 				return closeReason{closeBadRequest, "too many or invalid patient IDs or wards", "bad_request"}
+			}
+			if !l.hub.allowAck(p.uid, time.Now()) {
+				return closeReason{closeTooManyRequests, "too many auth or subscribe requests", "rate_limited"}
 			}
 			if err := l.hub.acknowledge(c, s, true); err != nil {
 				return closeReason{websocket.StatusInternalError, "", "write_failed"}
@@ -767,8 +976,108 @@ func (c *liveConn) current() *pulsesyncv1.LiveSubscribe {
 	return s
 }
 
-func subscribed(patientIDs []string, open []*pulsesyncv1.Alert) *pulsesyncv1.LiveEvent {
-	return &pulsesyncv1.LiveEvent{Event: &pulsesyncv1.LiveEvent_Subscribed{Subscribed: &pulsesyncv1.LiveSubscribed{PatientIds: patientIDs, OpenAlerts: open}}}
+func subscribed(patientIDs []string, open []*pulsesyncv1.Alert, more bool) *pulsesyncv1.LiveEvent {
+	return &pulsesyncv1.LiveEvent{Event: &pulsesyncv1.LiveEvent_Subscribed{Subscribed: &pulsesyncv1.LiveSubscribed{PatientIds: patientIDs, OpenAlerts: open, More: more}}}
+}
+
+// ackParts encodes an ack as LiveSubscribed parts of at most maxAckMessage
+// bytes, in order, every one but the last marked more. Patient IDs, then
+// alerts, are packed into parts by their own encoded sizes, so the ack is
+// encoded about twice whatever its size: this runs under alertsMu (#73).
+func ackParts(patientIDs []string, open []*pulsesyncv1.Alert) ([][]byte, error) {
+	// Room for the wrapper, and for the space protojson adds here and there
+	// to keep its output from being relied on byte for byte.
+	const budget = maxAckMessage - 1<<10
+	n := len(patientIDs) + len(open)
+	itemSize := func(i int) (int, error) {
+		if i < len(patientIDs) {
+			b, err := json.Marshal(patientIDs[i])
+			return len(b) + 1, err
+		}
+		b, err := protojson.Marshal(open[i-len(patientIDs)])
+		return len(b) + 1, err
+	}
+	// items returns patient IDs and alerts from item i to j.
+	items := func(i, j int) ([]string, []*pulsesyncv1.Alert) {
+		k := len(patientIDs)
+		return patientIDs[min(i, k):min(j, k)], open[max(i, k)-k : max(j, k)-k]
+	}
+	var parts [][]byte
+	start, size := 0, 0
+	for i := range n {
+		s, err := itemSize(i)
+		if err != nil {
+			return nil, err
+		}
+		if size+s > budget && i > start {
+			ids, alerts := items(start, i)
+			if parts, err = appendParts(parts, ids, alerts, true); err != nil {
+				return nil, err
+			}
+			start, size = i, 0
+		}
+		size += s
+	}
+	ids, alerts := items(start, n)
+	return appendParts(parts, ids, alerts, false)
+}
+
+// appendParts encodes a part of an ack and appends it to parts. Should it
+// still be over maxAckMessage, it's split in half, patient IDs before
+// alerts, until each fits; a single patient ID or alert is far smaller.
+func appendParts(parts [][]byte, ids []string, open []*pulsesyncv1.Alert, more bool) ([][]byte, error) {
+	b, err := protojson.Marshal(subscribed(ids, open, more))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) <= maxAckMessage || len(ids)+len(open) <= 1 {
+		return append(parts, b), nil
+	}
+	n := (len(ids) + len(open)) / 2
+	if n <= len(ids) {
+		if parts, err = appendParts(parts, ids[:n], nil, true); err != nil {
+			return nil, err
+		}
+		return appendParts(parts, ids[n:], open, more)
+	}
+	if parts, err = appendParts(parts, ids, open[:n-len(ids)], true); err != nil {
+		return nil, err
+	}
+	return appendParts(parts, nil, open[n-len(ids):], more)
+}
+
+// ackLimiter is a token bucket for auths and subscribes.
+type ackLimiter struct {
+	rate, burst float64
+	tokens      float64
+	last        time.Time
+}
+
+// newAckLimiter returns a full bucket of burst tokens, refilled at rate a
+// second.
+func newAckLimiter(now time.Time, rate, burst float64) *ackLimiter {
+	return &ackLimiter{rate: rate, burst: burst, tokens: burst, last: now}
+}
+
+// allow takes a token as of now, if there's one.
+func (l *ackLimiter) allow(now time.Time) bool {
+	l.refill(now)
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens--
+	return true
+}
+
+// full reports whether the bucket has refilled, as of now.
+func (l *ackLimiter) full(now time.Time) bool {
+	l.refill(now)
+	return l.tokens >= l.burst
+}
+
+func (l *ackLimiter) refill(now time.Time) {
+	l.tokens = min(l.burst, l.tokens+now.Sub(l.last).Seconds()*l.rate)
+	l.last = now
 }
 
 func validSubscription(s *pulsesyncv1.LiveSubscribe) bool {

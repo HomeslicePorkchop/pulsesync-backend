@@ -152,10 +152,12 @@ const LiveSubscribed$json = {
       '6': '.pulsesync.v1.Alert',
       '10': 'openAlerts'
     },
+    {'1': 'more', '3': 3, '4': 1, '5': 8, '10': 'more'},
   ],
 };
 
 /// Descriptor for `LiveSubscribed`. Decode as a `google.protobuf.DescriptorProto`.
 final $typed_data.Uint8List liveSubscribedDescriptor = $convert.base64Decode(
     'Cg5MaXZlU3Vic2NyaWJlZBIfCgtwYXRpZW50X2lkcxgBIAMoCVIKcGF0aWVudElkcxI0CgtvcG'
-    'VuX2FsZXJ0cxgCIAMoCzITLnB1bHNlc3luYy52MS5BbGVydFIKb3BlbkFsZXJ0cw==');
+    'VuX2FsZXJ0cxgCIAMoCzITLnB1bHNlc3luYy52MS5BbGVydFIKb3BlbkFsZXJ0cxISCgRtb3Jl'
+    'GAMgASgIUgRtb3Jl');
