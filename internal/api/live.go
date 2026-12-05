@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -97,6 +98,12 @@ type closeReason struct {
 	code   websocket.StatusCode
 	reason string
 	metric string
+}
+
+// refusesRequest reports whether r refuses a request, rather than closing
+// for another reason.
+func (r closeReason) refusesRequest() bool {
+	return r.code == closeBadRequest || r.code == closeTooManyRequests || r.code == websocket.StatusMessageTooBig
 }
 
 // liveConn is one client's connection and subscriptions.
@@ -823,7 +830,10 @@ func (l *live) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return // Accept has replied
 	}
-	ws.SetReadLimit(maxLiveMessage)
+	// serve's reader enforces maxLiveMessage itself: the library's limit
+	// closes the connection from inside Read, before serve can write the
+	// replies already queued (#125).
+	ws.SetReadLimit(-1)
 	// Cancelling a pending read drops the connection without a close code,
 	// so close the connection first.
 	ctx, cancel := context.WithCancel(r.Context())
@@ -839,8 +849,15 @@ var liveUnmarshal = protojson.UnmarshalOptions{DiscardUnknown: true}
 
 // serve runs one connection until it should close, and returns why. The
 // caller closes the connection, then cancels ctx.
-func (l *live) serve(ctx context.Context, ws *websocket.Conn) closeReason {
+func (l *live) serve(ctx context.Context, ws *websocket.Conn) (reason closeReason) {
 	c := newLiveConn()
+	// Deferred first, so it runs after the connection has left the hub and
+	// no more events are queued.
+	defer func() {
+		if reason.refusesRequest() {
+			reason = l.refuse(ctx, ws, c, reason)
+		}
+	}()
 
 	// Read in the background, so the writer below can close the connection
 	// for any reason while a read is pending.
@@ -848,9 +865,17 @@ func (l *live) serve(ctx context.Context, ws *websocket.Conn) closeReason {
 	readErr := make(chan closeReason, 1)
 	go func() {
 		for {
-			typ, b, err := ws.Read(ctx)
+			typ, r, err := ws.Reader(ctx)
+			var b []byte
+			if err == nil {
+				b, err = io.ReadAll(io.LimitReader(r, maxLiveMessage+1))
+			}
 			if err != nil {
 				readErr <- closeReason{websocket.StatusNormalClosure, "", "client"}
+				return
+			}
+			if len(b) > maxLiveMessage {
+				readErr <- closeReason{websocket.StatusMessageTooBig, fmt.Sprintf("messages may be at most %d bytes", maxLiveMessage), "too_big"}
 				return
 			}
 			var req pulsesyncv1.LiveRequest
@@ -969,6 +994,48 @@ func (l *live) serve(ctx context.Context, ws *websocket.Conn) closeReason {
 			if err := l.hub.acknowledge(c, s, true); err != nil {
 				return closeReason{websocket.StatusInternalError, "", "write_failed"}
 			}
+		}
+	}
+}
+
+// refuse flushes c before closing it with r, a refused request's close. A
+// close already decided for another reason wins, unflushed: the connection
+// loop may have picked the refused request over it.
+func (l *live) refuse(ctx context.Context, ws *websocket.Conn, c *liveConn, r closeReason) closeReason {
+	select {
+	case k := <-c.kill:
+		return k
+	case <-l.done:
+		return closeReason{websocket.StatusGoingAway, "server shutting down", "shutdown"}
+	default:
+		flush(ctx, ws, c, l.done)
+		return r
+	}
+}
+
+// flush writes what's queued on c, within writeTimeout or until done is
+// closed, so a refused request's close comes after the replies to the
+// requests before it: the connection loop may have read the refused request
+// before writing them (#125). A write that fails or is cut short closes the
+// connection, so the client then gets no close code.
+func flush(ctx context.Context, ws *websocket.Conn, c *liveConn, done <-chan struct{}) {
+	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	go func() {
+		select {
+		case <-done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	for {
+		select {
+		case b := <-c.out:
+			if ws.Write(ctx, websocket.MessageText, b) != nil {
+				return
+			}
+		default:
+			return
 		}
 	}
 }

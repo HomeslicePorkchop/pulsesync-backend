@@ -83,7 +83,9 @@ info:
     eleventh live connection while the other ten answer pings (back off at
     least a minute before reconnecting), 1001 server shutting down, 1009
     message too big, 1013 the client fell too far behind or tokens can't be
-    checked right now: reconnect.
+    checked right now: reconnect. Before a 4400, 4429 or 1009 close, the
+    server sends the replies and events it had already queued, so the
+    refused request is the oldest one still awaiting a reply.
 
     Browsers may connect only from the origins in `API_LIVE_ORIGINS`.
 servers:
