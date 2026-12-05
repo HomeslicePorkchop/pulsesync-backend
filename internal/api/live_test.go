@@ -293,6 +293,155 @@ func TestLiveRefusesBadClients(t *testing.T) {
 	}
 }
 
+// A refused request's close comes after the replies already queued, so the
+// client can tell which request was refused (#125).
+func TestLiveRepliesBeforeRefusingARequest(t *testing.T) {
+	token := func(uid string) string {
+		return mint(t, time.Now(), func(c jwt.MapClaims, _ *jwt.Token) { c["sub"] = uid })
+	}
+	for name, tc := range map[string]struct {
+		// valid is how many valid subscribes go before the refused request,
+		// which send makes for the connection's user and other, the other
+		// staff member.
+		valid int
+		send  func(other string) *pulsesyncv1.LiveRequest
+		raw   string
+		want  websocket.StatusCode
+	}{
+		"invalid subscribe": {valid: 1, want: closeBadRequest, send: func(string) *pulsesyncv1.LiveRequest {
+			return subscribeReq(make([]string, maxSubscribedPatients+1), nil)
+		}},
+		"another user's token": {valid: 1, want: closeBadRequest, send: func(other string) *pulsesyncv1.LiveRequest {
+			return authReq(token(other))
+		}},
+		"not a LiveRequest": {valid: 1, raw: `{`, want: closeBadRequest},
+		"oversized message": {valid: 1, raw: `{"auth": {"token": "` + strings.Repeat("a", maxLiveMessage) + `"}}`, want: websocket.StatusMessageTooBig},
+		// The auth and these use up the connection's ackBurst.
+		"over the limit": {valid: ackBurst - 1, want: closeTooManyRequests, send: func(string) *pulsesyncv1.LiveRequest {
+			return subscribeReq([]string{"pat-1"}, nil)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, url, _ := liveServer(t)
+			// The connection loop picks between a queued reply and the next
+			// request at random, so try it enough times to catch it dropping
+			// a reply. Two users, each within their userAckBurst.
+			for i := range 14 {
+				uid, other := "uid-1", "uid-3"
+				if i%2 == 1 {
+					uid, other = other, uid
+				}
+				ws := dial(t, url)
+				sendReq(t, ws, authReq(token(uid)))
+				readEvent(t, ws)
+				for range tc.valid {
+					sendReq(t, ws, subscribeReq([]string{"pat-1"}, nil))
+				}
+				if tc.send != nil {
+					sendReq(t, ws, tc.send(other))
+				} else if err := ws.Write(t.Context(), websocket.MessageText, []byte(tc.raw)); err != nil {
+					t.Fatal(err)
+				}
+				for j := range tc.valid {
+					ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+					_, b, err := ws.Read(ctx)
+					cancel()
+					if err != nil {
+						t.Fatalf("try %d: got %v before valid subscribe %d's reply", i, err, j+1)
+					}
+					var ev pulsesyncv1.LiveEvent
+					if err := protojson.Unmarshal(b, &ev); err != nil || !slices.Equal(ev.GetSubscribed().GetPatientIds(), []string{"pat-1"}) {
+						t.Fatalf("try %d: got %s, want valid subscribe %d's reply", i, b, j+1)
+					}
+				}
+				if got := closedWith(t, ws); got != tc.want {
+					t.Fatalf("try %d: closed with %d, want %d", i, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// Events queued before a too-big message are written before the 1009 close.
+// The library's own read limit would close from the reader, unflushed, while
+// the writer waits for the client to read: the events (16 MB) are far more
+// than loopback socket buffers hold (a few MB each way by default).
+func TestLiveWritesQueuedEventsBeforeATooBigClose(t *testing.T) {
+	h, url, _ := liveServer(t)
+	ws := dial(t, url)
+	ws.SetReadLimit(-1)
+	sendReq(t, ws, authReq(mint(t, time.Now(), nil)))
+	readEvent(t, ws)
+	sendReq(t, ws, subscribeReq([]string{"pat-1"}, nil))
+	readEvent(t, ws)
+	const queued = sendQueue - 6
+	event := []byte(strings.Repeat(" ", 64<<10))
+	for range queued {
+		h.publish(liveEvent{kind: "telemetry", patientID: "pat-1", data: event})
+	}
+	if err := ws.Write(t.Context(), websocket.MessageText, []byte(strings.Repeat(" ", 2*maxLiveMessage))); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for n := 0; ; n++ {
+		if _, _, err := ws.Read(ctx); err != nil {
+			if got := websocket.CloseStatus(err); n != queued || got != websocket.StatusMessageTooBig {
+				t.Errorf("got %d of %d queued events, then %d, want them all, then 1009", n, queued, got)
+			}
+			return
+		}
+	}
+}
+
+// A message of exactly maxLiveMessage bytes is read; one byte more is
+// refused with 1009.
+func TestLiveReadsMessagesUpToTheLimit(t *testing.T) {
+	_, url, _ := liveServer(t)
+	ws := dial(t, url)
+	sendReq(t, ws, authReq(mint(t, time.Now(), nil)))
+	readEvent(t, ws)
+	req := `{"subscribe": {"patientIds": ["pat-1"]}}`
+	req += strings.Repeat(" ", maxLiveMessage-len(req))
+	if err := ws.Write(t.Context(), websocket.MessageText, []byte(req)); err != nil {
+		t.Fatal(err)
+	}
+	if ev := readEvent(t, ws); !slices.Equal(ev.GetSubscribed().GetPatientIds(), []string{"pat-1"}) {
+		t.Fatalf("after a %d-byte subscribe got %v, want its reply", len(req), ev)
+	}
+	if err := ws.Write(t.Context(), websocket.MessageText, []byte(req+" ")); err != nil {
+		t.Fatal(err)
+	}
+	if got := closedWith(t, ws); got != websocket.StatusMessageTooBig {
+		t.Errorf("after a %d-byte message closed with %d, want 1009", len(req)+1, got)
+	}
+}
+
+// A close decided for another reason before a refused request's wins, and
+// nothing is flushed for it.
+func TestRefuseKeepsAnEarlierClose(t *testing.T) {
+	refused := closeReason{closeBadRequest, "bad", "bad_request"}
+	slow := closeReason{websocket.StatusTryAgainLater, "too slow; reconnect", "slow"}
+
+	l := &live{done: make(chan struct{})}
+	c := newLiveConn()
+	c.out <- []byte("queued")
+	c.close(slow)
+	if got := l.refuse(t.Context(), nil, c, refused); got != slow {
+		t.Errorf("with a slow close pending, refuse() = %v, want %v", got, slow)
+	}
+
+	done := make(chan struct{})
+	close(done)
+	l = &live{done: done}
+	if got := l.refuse(t.Context(), nil, c, refused); got.code != websocket.StatusGoingAway {
+		t.Errorf("at shutdown, refuse() = %v, want 1001", got)
+	}
+	if len(c.out) != 1 {
+		t.Errorf("refuse() wrote %d queued messages, want none", 1-len(c.out))
+	}
+}
+
 func TestLiveLimitsAuthsAndSubscribes(t *testing.T) {
 	h, url, _ := liveServer(t)
 	ws := dial(t, url)
