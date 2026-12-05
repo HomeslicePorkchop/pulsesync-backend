@@ -223,6 +223,9 @@ tests:
       - series: 'workers_heartbeat_caught_up_errors_total{job="workers", instance="w1:9103"}'
         values: '0x4 1x20'
     alert_rule_test:
+      - eval_time: 1m30s
+        alertname: HeartbeatCaughtUpCheckFailing
+        exp_alerts: []
       - eval_time: 4m
         alertname: HeartbeatCaughtUpCheckFailing
         exp_alerts: []
@@ -275,6 +278,141 @@ tests:
               summary: "The workers are 6k frames behind on telemetry"
               description: "The workers' consumer group has lagged by more than 5000 frames for 2 minutes, which delays threshold alerts and disconnect detection."
 
+  # The workers' backlog measurements fail every 15 s from 1m15s; one
+  # failure on its own doesn't fire.
+  - interval: 15s
+    input_series:
+      - series: 'workers_backlog_errors_total{job="workers", instance="w1:9103"}'
+        values: '0x4 1+1x20'
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: WorkersBacklogCheckFailing
+        exp_alerts: []
+      - eval_time: 3m30s
+        alertname: WorkersBacklogCheckFailing
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "The workers can't measure their backlog"
+              description: "Kafka admin requests from the workers keep failing, so workers_backlog_records stands still and WorkersBacklogHigh can't fire."
+  - interval: 15s
+    input_series:
+      - series: 'workers_backlog_errors_total{job="workers", instance="w1:9103"}'
+        values: '0x4 1x20'
+    alert_rule_test:
+      - eval_time: 1m30s
+        alertname: WorkersBacklogCheckFailing
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: WorkersBacklogCheckFailing
+        exp_alerts: []
+
+  # Persist's backlogs pass their thresholds at 1m15s and stay there.
+  - interval: 15s
+    input_series:
+      - series: 'persist_backlog_records{job="persist", instance="p1:9102"}'
+        values: '100x4 6000x30'
+      - series: 'persist_alert_backlog_records{job="persist", instance="p1:9102"}'
+        values: '10x4 150x30'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PersistBacklogHigh
+        exp_alerts: []
+      - eval_time: 6m30s
+        alertname: PersistBacklogHigh
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Persist is 6k frames behind on telemetry"
+              description: "Persist's telemetry consumer group has lagged by more than 5000 frames for 5 minutes, so the telemetry history is behind. Frames not stored within the topic's 7-day retention are lost."
+      - eval_time: 6m
+        alertname: PersistAlertBacklogHigh
+        exp_alerts: []
+      - eval_time: 6m30s
+        alertname: PersistAlertBacklogHigh
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Persist is 150 alerts behind on the alert history"
+              description: "Persist's alerts consumer group has lagged by more than 100 alerts for 5 minutes, so the alert history is missing recent alerts. Alerts not stored within the topic's 7-day retention are lost."
+
+  # At their thresholds for 5 minutes, then above them for 2, they stay
+  # quiet: at 5m30s, at 7m during the spike, and after it.
+  - interval: 15s
+    input_series:
+      - series: 'persist_backlog_records{job="persist", instance="p1:9102"}'
+        values: '5000x20 9000x8 0x20'
+      - series: 'persist_alert_backlog_records{job="persist", instance="p1:9102"}'
+        values: '100x20 500x8 0x20'
+    alert_rule_test:
+      - eval_time: 5m30s
+        alertname: PersistBacklogHigh
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: PersistBacklogHigh
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: PersistBacklogHigh
+        exp_alerts: []
+      - eval_time: 5m30s
+        alertname: PersistAlertBacklogHigh
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: PersistAlertBacklogHigh
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: PersistAlertBacklogHigh
+        exp_alerts: []
+
+  # Persist's backlog measurements fail every 15 s from 1m15s; one failure
+  # on its own doesn't fire.
+  - interval: 15s
+    input_series:
+      - series: 'persist_backlog_errors_total{job="persist", instance="p1:9102"}'
+        values: '0x4 1+1x20'
+      - series: 'persist_alert_backlog_errors_total{job="persist", instance="p1:9102"}'
+        values: '0x4 1+1x20'
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: PersistBacklogCheckFailing
+        exp_alerts: []
+      - eval_time: 3m30s
+        alertname: PersistBacklogCheckFailing
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Persist can't measure its telemetry backlog"
+              description: "Kafka admin requests from persist keep failing, so persist_backlog_records stands still and PersistBacklogHigh can't fire."
+      - eval_time: 2m30s
+        alertname: PersistAlertBacklogCheckFailing
+        exp_alerts: []
+      - eval_time: 3m30s
+        alertname: PersistAlertBacklogCheckFailing
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Persist can't measure its alert history backlog"
+              description: "Kafka admin requests from persist keep failing, so persist_alert_backlog_records stands still and PersistAlertBacklogHigh can't fire."
+  - interval: 15s
+    input_series:
+      - series: 'persist_backlog_errors_total{job="persist", instance="p1:9102"}'
+        values: '0x4 1x20'
+      - series: 'persist_alert_backlog_errors_total{job="persist", instance="p1:9102"}'
+        values: '0x4 1x20'
+    alert_rule_test:
+      - eval_time: 1m30s
+        alertname: PersistBacklogCheckFailing
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: PersistBacklogCheckFailing
+        exp_alerts: []
+      - eval_time: 1m30s
+        alertname: PersistAlertBacklogCheckFailing
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: PersistAlertBacklogCheckFailing
+        exp_alerts: []
+
   # The services export these at 0 from the start, so the first one shows
   # as an increase. Stale threshold edits and other rejections don't fire.
   - interval: 15s
@@ -324,4 +462,83 @@ tests:
         exp_alerts: []
       - eval_time: 17m
         alertname: UnconditionalThresholdEdits
+        exp_alerts: []
+
+  # Unsigned alerts at 1m15s: 2 skipped by persist, 3 by the live feed and 1
+  # by the alert service. Other invalid records don't count.
+  - interval: 15s
+    input_series:
+      - series: 'persist_alert_records_invalid_total{job="persist", instance="persist:9102", reason="bad_signature"}'
+        values: '0x4 2x40'
+      - series: 'persist_alert_records_invalid_total{job="persist", instance="persist:9102", reason="malformed"}'
+        values: '0x4 9x40'
+      - series: 'api_live_records_invalid_total{job="api", instance="api:9104", topic="alerts", reason="bad_signature"}'
+        values: '0x4 3x40'
+      - series: 'api_live_records_invalid_total{job="api", instance="api:9104", topic="telemetry", reason="malformed"}'
+        values: '0x4 9x40'
+      - series: 'alerts_bad_signature_total{job="alerts", instance="alerts:9105"}'
+        values: '0x4 1x40'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: UnsignedAlerts
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: UnsignedAlerts
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Alerts without the workers' signature are being skipped"
+              description: "Persist, the live feed or the alert service skipped alerts whose signature doesn't match (#39): something other than the workers is producing to the alerts topic, or the services disagree on LOG_HASH_KEY, in which case real alerts are going unstored, unshown or unpushed. Skipped in the last 5 minutes: 6."
+      - eval_time: 7m
+        alertname: UnsignedAlerts
+        exp_alerts: []
+
+  # It fires on any one reader, while the others aren't scraped.
+  - interval: 15s
+    input_series:
+      - series: 'alerts_bad_signature_total{job="alerts", instance="alerts:9105"}'
+        values: '0x4 1x40'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: UnsignedAlerts
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Alerts without the workers' signature are being skipped"
+              description: "Persist, the live feed or the alert service skipped alerts whose signature doesn't match (#39): something other than the workers is producing to the alerts topic, or the services disagree on LOG_HASH_KEY, in which case real alerts are going unstored, unshown or unpushed. Skipped in the last 5 minutes: 1."
+
+  # One of two persist instances has no LOG_HASH_KEY; the api and alerts
+  # do.
+  - interval: 15s
+    input_series:
+      - series: 'persist_alert_signatures_checked{job="persist", instance="p1:9102"}'
+        values: '1x20'
+      - series: 'persist_alert_signatures_checked{job="persist", instance="p2:9102"}'
+        values: '0x20'
+      - series: 'api_live_alert_signatures_checked{job="api", instance="api:9104"}'
+        values: '1x20'
+      - series: 'alerts_signatures_checked{job="alerts", instance="alerts:9105"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: AlertSignaturesNotChecked
+        exp_alerts: []
+      - eval_time: 1m30s
+        alertname: AlertSignaturesNotChecked
+        exp_alerts:
+          - exp_labels: { severity: warning, job: persist }
+            exp_annotations:
+              summary: "persist isn't checking alerts' signatures"
+              description: "persist has no LOG_HASH_KEY, so it takes alerts from anything that can produce to the alerts topic, not only the workers (#39)."
+  - interval: 15s
+    input_series:
+      - series: 'persist_alert_signatures_checked{job="persist", instance="p1:9102"}'
+        values: '1x20'
+      - series: 'api_live_alert_signatures_checked{job="api", instance="api:9104"}'
+        values: '1x20'
+      - series: 'alerts_signatures_checked{job="alerts", instance="alerts:9105"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: AlertSignaturesNotChecked
         exp_alerts: []

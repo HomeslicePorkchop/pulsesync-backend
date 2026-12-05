@@ -43,9 +43,9 @@ var (
 // days later is still judged against the time it arrived.
 func Validate(f *pulsesyncv1.TelemetryFrame, ref time.Time, maxSkew time.Duration) string {
 	switch {
-	case !validID(f.GetDeviceId()):
+	case !ValidID(f.GetDeviceId()):
 		return ReasonDeviceID
-	case !validID(f.GetPatientId()):
+	case !ValidID(f.GetPatientId()):
 		return ReasonPatientID
 	case f.GetSentAt() == nil:
 		return ReasonMissingSentAt
@@ -66,10 +66,10 @@ func Validate(f *pulsesyncv1.TelemetryFrame, ref time.Time, maxSkew time.Duratio
 	return ""
 }
 
-// validID allows 1 to MaxIDLen characters from [A-Za-z0-9._-], starting with
+// ValidID allows 1 to MaxIDLen characters from [A-Za-z0-9._-], starting with
 // a letter or digit (so never "." or ".."), so IDs are safe as Kafka keys, in
 // logs and in URL paths.
-func validID(id string) bool {
+func ValidID(id string) bool {
 	if id == "" || len(id) > MaxIDLen {
 		return false
 	}

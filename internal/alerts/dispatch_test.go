@@ -19,6 +19,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/alertsig"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/logging"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/recipients"
 )
@@ -410,6 +412,35 @@ func TestRewindTo(t *testing.T) {
 		if len(got[topic]) != len(ps) {
 			t.Errorf("%s: %v, want %v", topic, got[topic], ps)
 		}
+	}
+}
+
+func TestHandlePushesOnlySignedAlerts(t *testing.T) {
+	to := []recipients.Recipient{{Token: "a", Platform: "ANDROID"}}
+	d, _, _, s := newTestDispatcher(to, nil)
+	key := alertsig.NewKey(config.Secret(strings.Repeat("k", 32)))
+	var records []*kgo.Record
+	for _, sign := range []func(*pulsesyncv1.Alert){
+		func(*pulsesyncv1.Alert) {},
+		alertsig.NewKey(config.Secret(strings.Repeat("o", 32))).Sign,
+		func(a *pulsesyncv1.Alert) { key.Sign(a); a.Severity = pulsesyncv1.Severity_SEVERITY_WARNING },
+		key.Sign,
+	} {
+		a := testAlert(fmt.Sprintf("%032x", len(records)+1), pulsesyncv1.Severity_SEVERITY_CRITICAL)
+		sign(a)
+		b, err := proto.Marshal(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, &kgo.Record{Value: b})
+	}
+	c := &consumer{key: key, batchBudget: time.Hour, d: d, m: d.m, log: d.log}
+	if n, ok := c.handle(t.Context(), records); !ok || n != len(records) {
+		t.Fatalf("handled %d, %v; want %d, true", n, ok, len(records))
+	}
+	if len(s.sent["a"]) != 1 || testutil.ToFloat64(d.m.badSignature) != 3 || testutil.ToFloat64(d.m.invalid) != 0 {
+		t.Errorf("%d pushes, %v bad signatures, %v invalid; want only the signed alert pushed and the other 3 counted",
+			len(s.sent["a"]), testutil.ToFloat64(d.m.badSignature), testutil.ToFloat64(d.m.invalid))
 	}
 }
 

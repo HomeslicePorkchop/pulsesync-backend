@@ -28,6 +28,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/alertsig"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
@@ -55,6 +57,12 @@ type stack struct {
 	redisAddr, redisPassword string
 	// env is infra/.env.
 	env map[string]string
+}
+
+// alertKey is the workers' alert signing key, from infra/.env's LOG_HASH_KEY
+// as the stack's services have it.
+func (s stack) alertKey() alertsig.Key {
+	return alertsig.NewKey(config.Secret(s.env["LOG_HASH_KEY"]))
 }
 
 func integrationStack(t *testing.T) stack {
@@ -162,7 +170,7 @@ func (s stack) apiServerFor(t *testing.T, staff fixedStaff) *httptest.Server {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	closeFeed, err := startFeed(ctx, s.brokers, s.apiAuth, h, testLookback, 5*time.Minute, m, log)
+	closeFeed, err := startFeed(ctx, s.brokers, s.apiAuth, h, testLookback, 5*time.Minute, s.alertKey(), m, log)
 	if err != nil {
 		cancel()
 		t.Fatal(err)
@@ -777,6 +785,7 @@ func TestIntegrationLiveFeed(t *testing.T) {
 	}
 	alert := &pulsesyncv1.Alert{AlertId: fmt.Sprintf("it%08x", rand.Uint32()), PatientId: patient, //nolint:gosec // not security-sensitive
 		Metric: pulsesyncv1.Metric_METRIC_SPO2, Severity: pulsesyncv1.Severity_SEVERITY_CRITICAL, Value: 84, Threshold: 90}
+	s.alertKey().Sign(alert)
 	produce(alertsTopic, alert)
 	produce(alertsTopic, alert)
 	produce(deviceStatusTopic, &pulsesyncv1.DeviceStatus{DeviceId: device, State: pulsesyncv1.DeviceState_DEVICE_STATE_DISCONNECTED})

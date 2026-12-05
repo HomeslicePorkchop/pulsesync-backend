@@ -36,6 +36,7 @@ class Alert extends $pb.GeneratedMessage {
     Severity? severity,
     $0.Duration? window,
     HopTimestamps? hops,
+    $core.List<$core.int>? mac,
   }) {
     final result = Alert._();
     if (alertId != null) result.alertId = alertId;
@@ -46,6 +47,7 @@ class Alert extends $pb.GeneratedMessage {
     if (severity != null) result.severity = severity;
     if (window != null) result.window = window;
     if (hops != null) result.hops = hops;
+    if (mac != null) result.mac = mac;
     return result;
   }
 
@@ -73,6 +75,8 @@ class Alert extends $pb.GeneratedMessage {
         subBuilder: $0.Duration.$_createMessage)
     ..aOM<HopTimestamps>(8, _omitFieldNames ? '' : 'hops',
         subBuilder: HopTimestamps.$_createMessage)
+    ..a<$core.List<$core.int>>(
+        9, _omitFieldNames ? '' : 'mac', $pb.PbFieldType.OY)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -177,6 +181,21 @@ class Alert extends $pb.GeneratedMessage {
   void clearHops() => $_clearField(8);
   @$pb.TagNumber(8)
   HopTimestamps ensureHops() => $_ensure(7);
+
+  /// The workers' HMAC-SHA256 of the fields above that the persist service
+  /// stores (all but hops' ingested_at, consumed_at, dispatched_at and
+  /// received_at), under a key derived from LOG_HASH_KEY, so persist, the
+  /// API's live feed and the alert service take only alerts the workers
+  /// raised (internal/alertsig). Unset if the workers have no LOG_HASH_KEY,
+  /// and on alerts the live feed sends to clients.
+  @$pb.TagNumber(9)
+  $core.List<$core.int> get mac => $_getN(8);
+  @$pb.TagNumber(9)
+  set mac($core.List<$core.int> value) => $_setBytes(8, value);
+  @$pb.TagNumber(9)
+  $core.bool hasMac() => $_has(8);
+  @$pb.TagNumber(9)
+  void clearMac() => $_clearField(9);
 }
 
 /// AlertCleared says a patient's alert condition has closed: no reading has
