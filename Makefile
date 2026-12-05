@@ -22,12 +22,15 @@ STAFF_ROLE ?= clinician
 # tests. The services' metrics are read through Prometheus, as no port is
 # published. Each host port follows its *_HOST_PORT as compose's does (#66):
 # if set in the environment or on the command line, that value, or compose's
-# default if it's empty; otherwise the last value in infra/.env (where
-# compose also accepts `export`, spaces, quotes and a trailing comment; only a
-# plain number is read, not `${VAR}`), otherwise compose's default. The
-# *_HOST_PORT variables themselves are left as given, so `make up` passes
-# compose the same ones.
-host_port = $(if $(filter undefined,$(origin $(1))),$(or $(shell sed -nE "s/^[[:space:]]*(export[[:space:]]+)?$(1)[[:space:]]*=[[:space:]]*[\"']?([0-9]+).*/\2/p" infra/.env 2>/dev/null | tail -n 1),$(2)),$(or $($(1)),$(2)))
+# default if it's empty; otherwise the last line setting it in infra/.env,
+# read as compose reads it (`export`, `=` or `:`, spaces, quotes and a
+# trailing comment), or compose's default if that's empty or not a plain
+# number (`${VAR}` isn't expanded). The *_HOST_PORT variables themselves are
+# left as given, so `make up` passes compose the same ones.
+# env_setting reads $(1) that way, with default $(2); if $(3) is given, a
+# value from infra/.env must match it.
+env_setting = $(if $(filter undefined,$(origin $(1))),$(or $(shell sed -nE "s/^[[:space:]]*(export[[:space:]]+)?$(1)[[:space:]]*[=:][[:space:]]*//p" infra/.env 2>/dev/null | tail -n 1 | sed -E "s/^\"([^\"]*)\".*/\1/;t;s/^'([^']*)'.*/\1/;t;s/ \#.*//;s/[[:space:]]+$$//"$(if $(3), | grep -xE '$(3)')),$(2)),$(or $($(1)),$(2)))
+host_port = $(call env_setting,$(1),$(2),[0-9]+)
 kong_port       := $(call host_port,KONG_PROXY_HOST_PORT,8000)
 prometheus_port := $(call host_port,PROMETHEUS_HOST_PORT,9090)
 redis_port      := $(call host_port,REDIS_HOST_PORT,6379)
@@ -41,6 +44,19 @@ KAFKA_TEST_BROKERS      ?= 127.0.0.1:$(kafka_port)
 # (#79, #103).
 KAFKA_TEST_CA_FILE      ?= $(CURDIR)/infra/kafka-tls/ca.pem
 API_TEST_URL            ?= http://127.0.0.1:$(kong_port)
+
+# The compose project that `make up` starts, for `make down` and `make docker`
+# (#133): COMPOSE_PROJECT_NAME, found as the host ports are, otherwise the
+# compose file's `name: pulsesync`. up, down and docker refuse a name that
+# compose or docker wouldn't take as written (including `${VAR}`), rather
+# than acting on a project other than the one compose resolves. The name
+# reaches the shell through the environment, so a name read from infra/.env
+# is never run (one given in the environment or on the command line is
+# expanded by make, as any make variable is). PROJECT_NAME is set with
+# override, so a PROJECT_NAME given to make can't replace it.
+project_name := $(call env_setting,COMPOSE_PROJECT_NAME,pulsesync)
+check_project_name = @case "$$PROJECT_NAME" in ""|[-_]*|*[-_]|*[!a-z0-9_-]*) \
+	echo "COMPOSE_PROJECT_NAME \"$$PROJECT_NAME\" is invalid: use lowercase letters, digits, - and _, starting and ending with a letter or digit (see infra/README.md)" >&2; exit 2;; esac
 
 # Git ref that proto-breaking compares the schemas against.
 BREAKING_AGAINST ?= main
@@ -144,7 +160,9 @@ monitoring-check:
 		--verify.receivers=discord alertname=TargetDown severity=warning
 
 ## up: start local infrastructure, create topics, migrate, register the simulated devices, build and start the services, then recreate Kong
+up: override export PROJECT_NAME := $(project_name)
 up:
+	$(check_project_name)
 	@sh infra/init-env.sh
 	$(COMPOSE) up -d --wait --wait-timeout 180
 	$(COMPOSE) run --rm kafka-init
@@ -190,13 +208,17 @@ alert-timeline:
 
 ## down: stop local infrastructure (data volumes are kept; see infra/README.md to wipe them).
 ## Uses the project name only, so it works even if infra/.env is missing.
+down: override export PROJECT_NAME := $(project_name)
 down:
-	docker compose -p pulsesync down --remove-orphans
+	$(check_project_name)
+	docker compose -p "$$PROJECT_NAME" down --remove-orphans
 
-## docker: build a container image for every service
+## docker: build a container image for every service, tagged as infra/docker-compose.yml names it
+docker: override export PROJECT_NAME := $(project_name)
 docker:
+	$(check_project_name)
 	@for s in $(SERVICES); do \
-		docker build -f cmd/$$s/Dockerfile -t pulsesync/$$s:dev . || exit 1; \
+		docker build -f cmd/$$s/Dockerfile -t "localhost/$$PROJECT_NAME/$$s:dev" . || exit 1; \
 	done
 
 clean:

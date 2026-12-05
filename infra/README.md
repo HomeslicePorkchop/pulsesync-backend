@@ -13,6 +13,18 @@ make down   # stop and remove the containers (data volumes are kept)
 
 All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash with something else (`KAFKA_HOST_PORT`, `REDIS_HOST_PORT`, `POSTGRES_HOST_PORT`, `KONG_PROXY_HOST_PORT`, `PROMETHEUS_HOST_PORT`, `GRAFANA_HOST_PORT`, `KAFKA_UI_HOST_PORT`); `make test-integration` follows them.
 
+### More than one checkout
+
+Each checkout's stack runs as a compose project, `pulsesync` unless `COMPOSE_PROJECT_NAME` in `infra/.env` (or the environment) says otherwise (#133). The project owns the containers and the data volumes, and the services' images are tagged with it (`localhost/<project>/ingest:dev`, and so on; the `localhost/` prefix means they're never pulled from Docker Hub, even with `--pull always`). Checkouts with the same name share them, so `make up` in one replaces the other's containers and images and reuses its volumes, whose passwords and Kafka cluster ID come from the other checkout's `infra/.env`. Give each extra checkout or git worktree its own name, such as `pulsesync-review`, **before its first `make up`**, since that run creates `infra/.env` and starts the stack straight away:
+
+```sh
+sh infra/init-env.sh        # creates infra/.env, as make up would
+# set COMPOSE_PROJECT_NAME=pulsesync-review in infra/.env, then:
+make up
+```
+
+The name must be written out (not `${VAR}`) and use lowercase letters, digits, `-` and `_`, starting and ending with a letter or digit, since it's also the images' repository name. `make up`, `make down` and `make docker` follow it and refuse an invalid one. To rename a checkout, run `make down` first: afterwards `make down` only reaches the new name, so the old containers would keep running and holding the ports. The new name starts with new, empty volumes; the old project's are kept until you wipe them (below, with its old name). To run two stacks at once, also give one of them different `*_HOST_PORT`s.
+
 | Service | Image | Host port | Notes |
 | --- | --- | --- | --- |
 | Kafka (KRaft, no ZooKeeper) | `apache/kafka` | 9094 | Containers use `kafka:9092`; host processes use `localhost:9094`. Both need TLS and a Kafka user (see [Kafka security](#kafka-security)). Auto topic creation is off. |
@@ -478,6 +490,6 @@ Migrations live in `../migrations` as numbered [golang-migrate](https://github.c
 docker compose -p pulsesync down --volumes
 ```
 
-This deletes the Kafka, Redis, TimescaleDB, Prometheus and Grafana volumes. `infra/.env` and `infra/kafka-tls/` are kept, so the credentials and certificates stay the same; the next `make up` sets the Kafka users again.
+Use your `COMPOSE_PROJECT_NAME` instead of `pulsesync` if you set one. This deletes the Kafka, Redis, TimescaleDB, Prometheus and Grafana volumes. `infra/.env` and `infra/kafka-tls/` are kept, so the credentials and certificates stay the same; the next `make up` sets the Kafka users again.
 
 **If you delete `infra/.env`, wipe the volumes too.** The volumes remember the passwords and Kafka cluster ID they were created with, so after `make up` generates new ones, Kafka exits with `Invalid cluster.id` and `migrate` fails with `password authentication failed`.
