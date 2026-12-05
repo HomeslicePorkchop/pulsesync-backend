@@ -280,9 +280,11 @@ func TestIntegrationFramesReachKafka(t *testing.T) {
 		fetches := cl.PollFetches(ctx)
 		cancel()
 		for _, r := range fetches.Records() {
+			// Other packages' tests, run in parallel, produce records
+			// that aren't frames (persist's "not a frame").
 			var got pulsesyncv1.TelemetryFrame
-			if err := proto.Unmarshal(r.Value, &got); err != nil {
-				t.Fatalf("record on %s isn't a TelemetryFrame: %v", Topic, err)
+			if proto.Unmarshal(r.Value, &got) != nil {
+				continue
 			}
 			want, ours := sent[got.GetSeq()]
 			if !ours || got.GetDeviceId() != want.GetDeviceId() {

@@ -26,6 +26,8 @@ type metrics struct {
 	dispatchDelay  prometheus.Histogram
 	backlog        prometheus.Gauge
 	backlogErrors  prometheus.Counter
+	groupErrors    prometheus.Counter
+	commitErrors   prometheus.Counter
 	dryRun         prometheus.Gauge
 	batchesCut     prometheus.Counter
 	// badSignature counts alerts skipped for lacking the workers' signature,
@@ -94,6 +96,14 @@ func newMetrics() *metrics {
 			Name: "alerts_consumer_lag_errors_total",
 			Help: "Failed measurements of the consumer group's lag.",
 		}),
+		groupErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "alerts_kafka_group_errors_total",
+			Help: "Times the Kafka consumer group session failed: the instance lost its partitions (e.g. it missed heartbeats for the 2 s session timeout) or couldn't join the group.",
+		}),
+		commitErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "alerts_commit_errors_total",
+			Help: "Failed offset commits; each is retried until it succeeds or its partition moves to another instance.",
+		}),
 		batchesCut: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "alerts_batches_cut_total",
 			Help: "Batches cut short at the batch budget (15 s), their remaining alerts fetched again by the next poll.",
@@ -116,7 +126,8 @@ func newMetrics() *metrics {
 	m.pushes.WithLabelValues("service_error")
 	m.reg.MustRegister(
 		m.consumed, m.invalid, m.duplicates, m.dispatched, m.noRecipients, m.pushes, m.fcmErrors,
-		m.tokensRemoved, m.tokensPurged, m.stepErrors, m.hopsUnrecorded, m.dispatchDelay, m.backlog, m.backlogErrors, m.dryRun, m.batchesCut, m.badSignature, m.signatures,
+		m.tokensRemoved, m.tokensPurged, m.stepErrors, m.hopsUnrecorded, m.dispatchDelay, m.backlog, m.backlogErrors, m.groupErrors, m.commitErrors, m.dryRun, m.batchesCut,
+		m.badSignature, m.signatures,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)

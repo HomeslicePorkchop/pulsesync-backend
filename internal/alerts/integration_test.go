@@ -295,13 +295,15 @@ func TestIntegrationAlertsAreDispatchedOnce(t *testing.T) {
 // metrics.
 func (s stack) runConsumer(t *testing.T, group string, dedupe redisDedupe, fcmURL string, budget time.Duration) *metrics {
 	t.Helper()
-	kafka, err := kafkagroup.NewClient(s.brokers, group, s.topic, kgo.NewOffset().AtStart(), kgo.NewOffset().AtEnd(), s.auth...)
+	commits := &kafkagroup.Commits{}
+	kafka, err := kafkagroup.NewClient(s.brokers, group, s.topic, kgo.NewOffset().AtStart(), kgo.NewOffset().AtEnd(), func() {},
+		append(slices.Clip(s.auth), kgo.OnPartitionsRevoked(commits.Revoked), kgo.OnPartitionsLost(commits.Revoked))...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := newMetrics()
 	c := &consumer{
-		kafka: kafka, batchSize: 100, batchBudget: budget, m: m, log: slog.New(slog.DiscardHandler),
+		kafka: kafka, commits: commits, batchSize: 100, batchBudget: budget, m: m, log: slog.New(slog.DiscardHandler),
 		d: &dispatcher{
 			dedupe:     dedupe,
 			recipients: recipients.New(s.db),

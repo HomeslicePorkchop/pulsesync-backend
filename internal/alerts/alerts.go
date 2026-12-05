@@ -5,6 +5,7 @@
 package alerts
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -138,9 +139,13 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 	// A new group starts at the newest alert: pushing a backlog of old
 	// alerts to phones would only alarm people about the past. Once the
 	// group has committed offsets, it resumes from them, so no alert is
-	// skipped across restarts.
-	kafka, err := kafkagroup.NewClient(cfg.KafkaBrokers, cfg.Group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute),
-		append(auth, kgo.RebalanceTimeout(rebalanceTimeout))...)
+	// skipped across restarts. The consumer lag is measured to match (see
+	// MeasureLagFromEnd), so the alerts skipped don't count (#14).
+	commits := &kafkagroup.Commits{}
+	kafka, err := kafkagroup.NewClient(cfg.KafkaBrokers, cfg.Group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute), m.groupErrors.Inc,
+		append(auth, kgo.RebalanceTimeout(rebalanceTimeout),
+			kgo.OnPartitionsRevoked(commits.Revoked),
+			kgo.OnPartitionsLost(commits.Revoked))...)
 	if err != nil {
 		return fmt.Errorf("alerts: %w", err)
 	}
@@ -181,7 +186,7 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	go kafkagroup.MeasureLag(runCtx, kadm.NewClient(kafka), cfg.Group, backlogInterval, m.backlog.Set, m.backlogErrors.Inc)
+	go kafkagroup.MeasureLagFromEnd(runCtx, kadm.NewClient(kafka), cfg.Group, backlogInterval, m.backlog.Set, m.backlogErrors.Inc)
 	registry := recipients.New(pool)
 	go purgeStaleTokens(runCtx, registry, purgeInterval, m, log)
 
@@ -195,6 +200,7 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 		slog.Bool("dry_run", isDryRun(snd)), slog.String("metrics_addr", cfg.MetricsAddr))
 	c := &consumer{
 		kafka:       kafka,
+		commits:     commits,
 		batchSize:   cfg.BatchSize,
 		batchBudget: batchBudget,
 		key:         key,
@@ -298,11 +304,13 @@ type dedupeStore interface {
 const dedupePrefix = "alert-dispatched:"
 
 // redisDedupe keeps a key per dispatched alert, for ttl. There's no claim
-// before sending: each partition is handled by one instance at a time, and a
-// batch finishes within the group's rebalance timeout (see pushDeadline), so
-// two instances don't dispatch the same alert at once. If an instance stops
-// between pushing and marking, the alert is pushed again, which beats not at
-// all.
+// before sending: each partition is normally handled by one instance at a
+// time, and a batch finishes within the group's rebalance timeout (see
+// pushDeadline), so two instances don't dispatch the same alert at once. An
+// instance that stalls for the 2 s session timeout (kafkagroup) is the
+// exception: it finishes its batch while the partitions' new owner handles the
+// same alerts, so both may push one. That, and an instance stopping between
+// pushing and marking, push an alert again, which beats not at all.
 type redisDedupe struct {
 	rdb    *redis.Client
 	prefix string
@@ -581,7 +589,9 @@ func (d *dispatcher) retry(ctx context.Context, step string, fn func(context.Con
 // consumer polls batches of alerts, dispatches each, then commits the
 // batch's offsets.
 type consumer struct {
-	kafka     *kgo.Client
+	kafka *kgo.Client
+	// commits keeps the offsets of failed commits, to commit again (#14).
+	commits   *kafkagroup.Commits
 	batchSize int
 	// batchBudget is how long into a batch a new alert may still be started
 	// (the batchBudget constant).
@@ -599,19 +609,37 @@ type consumer struct {
 // uncommitted and delivered again later. A batch that runs past
 // batchBudget is cut short: the alerts handled are committed, and the
 // partitions rewound to the first one not, which the next poll fetches
-// again.
+// again. A commit that fails is made again with the next one: until it is,
+// polls give up after a second, to try again even if no alert comes.
 func (c *consumer) run(ctx context.Context) error {
 	defer c.kafka.AllowRebalance()
 	for {
-		fetches := c.kafka.PollRecords(ctx, c.batchSize)
+		pending := c.commits.Pending()
+		pollCtx, cancel := ctx, context.CancelFunc(func() {})
+		if pending {
+			pollCtx, cancel = context.WithTimeout(ctx, time.Second)
+		}
+		fetches := c.kafka.PollRecords(pollCtx, c.batchSize)
+		cancel()
 		if fetches.IsClientClosed() || ctx.Err() != nil {
 			return nil
 		}
+		var fatal error
 		fetches.EachError(func(topic string, partition int32, err error) {
+			if pending && errors.Is(err, context.DeadlineExceeded) {
+				return // the poll gave up, to retry the commit
+			}
+			fatal = cmp.Or(fatal, kafkagroup.Fatal(err))
 			c.log.Warn("fetch failed", slog.String("topic", topic), slog.Int("partition", int(partition)), slog.Any("error", err))
 		})
+		if fatal != nil {
+			return fatal
+		}
 		records := fetches.Records()
 		if len(records) == 0 {
+			if pending {
+				c.commit(ctx)
+			}
 			c.kafka.AllowRebalance()
 			continue
 		}
@@ -619,17 +647,31 @@ func (c *consumer) run(ctx context.Context) error {
 		if !ok {
 			return nil
 		}
-		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
-		if err := c.kafka.CommitRecords(commitCtx, records[:n]...); err != nil {
-			// Redelivered alerts are dropped as already dispatched.
-			c.log.Warn("commit offsets failed", slog.Any("error", err))
-		}
-		cancel()
+		// Redelivered alerts are dropped as already dispatched, so a failed
+		// commit costs only the lag it shows until it's made.
+		c.commit(ctx, records[:n]...)
 		if n < len(records) {
 			c.kafka.SetOffsets(rewindTo(records[n:]))
 			c.m.batchesCut.Inc()
 		}
 		c.kafka.AllowRebalance()
+	}
+}
+
+// commit commits rs and any offsets a failed commit left, bounded by
+// commitTimeout.
+func (c *consumer) commit(ctx context.Context, rs ...*kgo.Record) {
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+	defer cancel()
+	dropped, err := c.commits.Commit(commitCtx, c.kafka, rs...)
+	if err != nil || len(dropped) > 0 {
+		c.m.commitErrors.Inc()
+	}
+	if err != nil {
+		c.log.Warn("commit offsets failed; retrying", slog.Any("error", err))
+	}
+	if len(dropped) > 0 {
+		c.log.Error("offset commits that can't succeed given up; those partitions' lag stays until a later commit", slog.Any("partitions", dropped))
 	}
 }
 

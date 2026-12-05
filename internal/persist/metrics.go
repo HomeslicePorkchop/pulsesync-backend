@@ -26,6 +26,7 @@ type streamMetrics struct {
 	batchSize     prometheus.Histogram
 	backlog       prometheus.Gauge
 	backlogErrors prometheus.Counter
+	groupErrors   prometheus.Counter
 }
 
 func newMetrics() *metrics {
@@ -85,10 +86,14 @@ func newStreamMetrics(prefix, topic, table, records, record string) *streamMetri
 			Name: prefix + "backlog_errors_total",
 			Help: "Failed measurements of " + prefix + "backlog_records; the gauge keeps its last value.",
 		}),
+		groupErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: prefix + "kafka_group_errors_total",
+			Help: "Times the " + topic + " consumer group session failed: the instance lost its partitions (e.g. it missed heartbeats for the 2 s session timeout) or couldn't join the group.",
+		}),
 	}
 }
 
 func (s *streamMetrics) register(reg *prometheus.Registry) {
 	reg.MustRegister(s.inserted, s.duplicates, s.invalid, s.insertErrors, s.batchDuration, s.batchSize,
-		s.backlog, s.backlogErrors)
+		s.backlog, s.backlogErrors, s.groupErrors)
 }
