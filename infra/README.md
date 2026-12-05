@@ -11,7 +11,7 @@ make down   # stop and remove the containers (data volumes are kept)
 
 ## Services
 
-All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash with something else.
+All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash with something else (`KAFKA_HOST_PORT`, `REDIS_HOST_PORT`, `POSTGRES_HOST_PORT`, `KONG_PROXY_HOST_PORT`, `PROMETHEUS_HOST_PORT`, `GRAFANA_HOST_PORT`, `KAFKA_UI_HOST_PORT`); `make test-integration` follows them.
 
 | Service | Image | Host port | Notes |
 | --- | --- | --- | --- |
