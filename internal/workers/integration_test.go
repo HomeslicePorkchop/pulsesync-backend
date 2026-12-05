@@ -623,9 +623,11 @@ func TestIntegrationCriticalFrameRaisesOneAlert(t *testing.T) {
 			fetches := cl.PollFetches(ctx)
 			cancel()
 			fetches.EachRecord(func(r *kgo.Record) {
+				// Other packages' tests, run in parallel, produce records
+				// that aren't alerts (persist's "not an alert").
 				var a pulsesyncv1.Alert
-				if err := proto.Unmarshal(r.Value, &a); err != nil {
-					t.Fatal(err)
+				if proto.Unmarshal(r.Value, &a) != nil {
+					return
 				}
 				// The test device's disconnect alert, once it falls silent,
 				// isn't the one under test.

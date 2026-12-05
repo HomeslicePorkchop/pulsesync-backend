@@ -5,14 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/alertsig"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 )
 
 func TestParseConditionKeyInvertsConditionKey(t *testing.T) {
@@ -163,7 +167,7 @@ func TestEvaluateClearsAConditionItReopens(t *testing.T) {
 
 func TestPublishToSendsClearsToTheirTopic(t *testing.T) {
 	var records []*kgo.Record
-	publish := publishTo(func(_ context.Context, rs ...*kgo.Record) kgo.ProduceResults {
+	publish := publishTo(nil, func(_ context.Context, rs ...*kgo.Record) kgo.ProduceResults {
 		records = rs
 		return kgo.ProduceResults{{}}
 	})
@@ -179,6 +183,26 @@ func TestPublishToSendsClearsToTheirTopic(t *testing.T) {
 	var got pulsesyncv1.AlertCleared
 	if err := proto.Unmarshal(records[1].Value, &got); err != nil || !proto.Equal(&got, c) {
 		t.Errorf("clear record = %v, %v; want %v", &got, err, c)
+	}
+}
+
+func TestPublishToSignsAlerts(t *testing.T) {
+	key := alertsig.NewKey(config.Secret(strings.Repeat("k", 32)))
+	var records []*kgo.Record
+	publish := publishTo(key, func(_ context.Context, rs ...*kgo.Record) kgo.ProduceResults {
+		records = rs
+		return kgo.ProduceResults{{}}
+	})
+	a := &pulsesyncv1.Alert{AlertId: "aa", PatientId: "p1", Hops: &pulsesyncv1.HopTimestamps{DetectedAt: timestamppb.New(testTime)}}
+	if err := <-publish([]*pulsesyncv1.Alert{a}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var got pulsesyncv1.Alert
+	if err := proto.Unmarshal(records[0].Value, &got); err != nil || !key.Verify(&got) {
+		t.Errorf("published alert %v doesn't verify (%v)", &got, err)
+	}
+	if a.GetMac() != nil {
+		t.Error("publish signed the caller's alert, not a copy")
 	}
 }
 

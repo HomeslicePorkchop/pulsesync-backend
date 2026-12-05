@@ -52,8 +52,8 @@ func with(modify func(*pulsesyncv1.TelemetryFrame)) *pulsesyncv1.TelemetryFrame 
 }
 
 func TestBatchAddKeepsEveryColumn(t *testing.T) {
-	var b batch
-	if reason := b.add(marshal(t, frame()), testTime, testSkew); reason != "" {
+	b := batch{maxSkew: testSkew}
+	if reason := b.add(marshal(t, frame()), testTime); reason != "" {
 		t.Fatalf("a valid frame was rejected: %s", reason)
 	}
 	if b.len() != 1 || b.deviceID[0] != "sim-dev-00001" || b.patientID[0] != "sim-pat-00001" ||
@@ -68,8 +68,8 @@ func TestBatchAddKeepsEveryColumn(t *testing.T) {
 
 func TestBatchAddAcceptsABacklog(t *testing.T) {
 	// Stored a week after it arrived: sent_at is judged against ingested_at.
-	var b batch
-	if reason := b.add(marshal(t, frame()), testTime.Add(7*24*time.Hour), testSkew); reason != "" {
+	b := batch{maxSkew: testSkew}
+	if reason := b.add(marshal(t, frame()), testTime.Add(7*24*time.Hour)); reason != "" {
 		t.Errorf("a week-old frame was rejected: %s", reason)
 	}
 }
@@ -100,8 +100,8 @@ func TestBatchAddRejectsUnstorableRecords(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			var b batch
-			if got := b.add(tt.value, testTime, testSkew); got != tt.want || b.len() != 0 {
+			b := batch{maxSkew: testSkew}
+			if got := b.add(tt.value, testTime); got != tt.want || b.len() != 0 {
 				t.Errorf("add() = %q with %d rows, want %q and none", got, b.len(), tt.want)
 			}
 		})
@@ -128,15 +128,15 @@ func TestIsDataError(t *testing.T) {
 }
 
 // newTestConsumer returns a consumer whose inserts go to insert.
-func newTestConsumer(insert insertFunc) *consumer {
-	return &consumer{insert: insert, maxSkew: testSkew, now: func() time.Time { return testTime }, m: newMetrics(), log: slog.New(slog.DiscardHandler)}
+func newTestConsumer(insert insertFunc[*batch]) *consumer[*batch] {
+	return &consumer[*batch]{insert: insert, now: func() time.Time { return testTime }, m: newMetrics().telemetry, log: slog.New(slog.DiscardHandler)}
 }
 
 func threeFrames(t *testing.T) *batch {
 	t.Helper()
-	var b batch
+	b := batch{maxSkew: testSkew}
 	for _, d := range []string{"dev-a", "dev-bad", "dev-c"} {
-		if reason := b.add(marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) { f.DeviceId = d })), testTime, testSkew); reason != "" {
+		if reason := b.add(marshal(t, with(func(f *pulsesyncv1.TelemetryFrame) { f.DeviceId = d })), testTime); reason != "" {
 			t.Fatal(reason)
 		}
 	}
@@ -213,10 +213,10 @@ func TestStoreFallbackStopsAtShutdown(t *testing.T) {
 func TestHealthzFailsWhileInsertsKeepFailing(t *testing.T) {
 	const after = 2 * time.Minute
 	now := testTime
-	var c *consumer
+	var c *consumer[*batch]
 	health := func() int {
 		rec := httptest.NewRecorder()
-		healthz(c, after).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/healthz", nil))
+		healthz(after, c).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/healthz", nil))
 		return rec.Code
 	}
 	var got []int
@@ -249,12 +249,33 @@ func TestHealthzFailsWhileInsertsKeepFailing(t *testing.T) {
 	}
 }
 
+// TestHealthzCoversEveryConsumer checks /healthz turns unhealthy when either
+// consumer's inserts keep failing: the alerts' as well as the frames'.
+func TestHealthzCoversEveryConsumer(t *testing.T) {
+	const after = 2 * time.Minute
+	frames := newTestConsumer(nil)
+	alerts := &consumer[*alertBatch]{now: func() time.Time { return testTime }, m: newMetrics().alerts, log: slog.New(slog.DiscardHandler)}
+	health := func() int {
+		rec := httptest.NewRecorder()
+		healthz(after, frames, alerts).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/healthz", nil))
+		return rec.Code
+	}
+	if code := health(); code != http.StatusOK {
+		t.Errorf("healthz = %d with nothing failing, want 200", code)
+	}
+	since := testTime.Add(-after)
+	alerts.failingSince.Store(&since)
+	if code := health(); code != http.StatusServiceUnavailable {
+		t.Errorf("healthz = %d with the alerts' inserts failing for %v, want 503", code, after)
+	}
+}
+
 // TestDataErrorEndsAnOutage checks a data error, after inserts had been
 // failing, counts as the database being back: it answered.
 func TestDataErrorEndsAnOutage(t *testing.T) {
 	now := testTime
 	calls := 0
-	var c *consumer
+	var c *consumer[*batch]
 	c = newTestConsumer(func(context.Context, *batch) (int64, error) {
 		calls++
 		switch calls {

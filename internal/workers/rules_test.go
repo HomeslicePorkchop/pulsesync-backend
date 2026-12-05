@@ -445,7 +445,7 @@ func TestProcessKeepsOneProduceInFlight(t *testing.T) {
 	c.markSent = func(context.Context, []claim) error { return nil }
 	// Kafka answers only after several attempts have timed out.
 	produced := 0
-	c.publish = publishTo(func(context.Context, ...*kgo.Record) kgo.ProduceResults {
+	c.publish = publishTo(nil, func(context.Context, ...*kgo.Record) kgo.ProduceResults {
 		produced++
 		time.Sleep(300 * time.Millisecond)
 		return kgo.ProduceResults{{}}

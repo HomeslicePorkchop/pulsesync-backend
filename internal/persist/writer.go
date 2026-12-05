@@ -15,14 +15,17 @@ import (
 // telemetry's decoding and validation reasons.
 const reasonRejectedByDatabase = "rejected_by_database"
 
-// retention matches the telemetry hypertable's retention policy (migration
-// 000002). A frame ingested longer ago would be dropped at once, and accepting
-// one would let a single record create a chunk arbitrarily far in the past.
+// retention matches the telemetry and alerts hypertables' retention policies
+// (migrations 000002 and 000009). A frame ingested, or an alert's frame sent,
+// longer ago would be dropped at once, and accepting one would let a single
+// record create a chunk arbitrarily far in the past.
 const retention = 30 * 24 * time.Hour
 
 // batch holds frames as columns, one slice per telemetry column, for a
-// single multi-row insert.
+// single multi-row insert. maxSkew is how far a frame's sent_at may be from
+// its ingested_at.
 type batch struct {
+	maxSkew               time.Duration
 	sentAt, ingestedAt    []time.Time
 	deviceID, patientID   []string
 	seq                   []int64
@@ -34,7 +37,8 @@ func (b *batch) len() int { return len(b.seq) }
 // row returns a batch holding only row i.
 func (b *batch) row(i int) *batch {
 	return &batch{
-		sentAt: b.sentAt[i : i+1], ingestedAt: b.ingestedAt[i : i+1],
+		maxSkew: b.maxSkew,
+		sentAt:  b.sentAt[i : i+1], ingestedAt: b.ingestedAt[i : i+1],
 		deviceID: b.deviceID[i : i+1], patientID: b.patientID[i : i+1],
 		seq: b.seq[i : i+1], heartRate: b.heartRate[i : i+1], spo2: b.spo2[i : i+1], temp: b.temp[i : i+1],
 	}
@@ -44,8 +48,8 @@ func (b *batch) row(i int) *batch {
 // returns why it can't be stored. A record the database would reject on every
 // attempt would otherwise stop the consumer. ingested_at must fall within the
 // retention period, which bounds the chunks one record can create.
-func (b *batch) add(value []byte, now time.Time, maxSkew time.Duration) string {
-	f, reason := telemetry.Decode(value, now, maxSkew, retention)
+func (b *batch) add(value []byte, now time.Time) string {
+	f, reason := telemetry.Decode(value, now, b.maxSkew, retention)
 	if reason != "" {
 		return reason
 	}
@@ -73,10 +77,10 @@ SELECT * FROM unnest($1::timestamptz[], $2::timestamptz[], $3::text[], $4::text[
 ON CONFLICT (device_id, seq, sent_at) DO NOTHING`
 
 // insertFunc writes a batch and returns how many rows were new.
-type insertFunc func(ctx context.Context, b *batch) (int64, error)
+type insertFunc[R any] func(ctx context.Context, b R) (int64, error)
 
-// insertWith returns an insertFunc that writes to pool.
-func insertWith(pool *pgxpool.Pool) insertFunc {
+// insertWith returns an insertFunc that writes frames to pool.
+func insertWith(pool *pgxpool.Pool) insertFunc[*batch] {
 	return func(ctx context.Context, b *batch) (int64, error) {
 		tag, err := pool.Exec(ctx, insertSQL,
 			b.sentAt, b.ingestedAt, b.deviceID, b.patientID, b.seq, b.heartRate, b.spo2, b.temp)

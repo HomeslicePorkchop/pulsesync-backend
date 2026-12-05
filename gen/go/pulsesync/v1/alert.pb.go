@@ -151,7 +151,14 @@ type Alert struct {
 	// rate over 30 s). Unset for instant threshold rules.
 	Window *durationpb.Duration `protobuf:"bytes,7,opt,name=window,proto3" json:"window,omitempty"`
 	// Timeline of the frame that triggered the alert, for per-hop latency.
-	Hops          *HopTimestamps `protobuf:"bytes,8,opt,name=hops,proto3" json:"hops,omitempty"`
+	Hops *HopTimestamps `protobuf:"bytes,8,opt,name=hops,proto3" json:"hops,omitempty"`
+	// The workers' HMAC-SHA256 of the fields above that the persist service
+	// stores (all but hops' ingested_at, consumed_at, dispatched_at and
+	// received_at), under a key derived from LOG_HASH_KEY, so persist, the
+	// API's live feed and the alert service take only alerts the workers
+	// raised (internal/alertsig). Unset if the workers have no LOG_HASH_KEY,
+	// and on alerts the live feed sends to clients.
+	Mac           []byte `protobuf:"bytes,9,opt,name=mac,proto3" json:"mac,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -238,6 +245,13 @@ func (x *Alert) GetWindow() *durationpb.Duration {
 func (x *Alert) GetHops() *HopTimestamps {
 	if x != nil {
 		return x.Hops
+	}
+	return nil
+}
+
+func (x *Alert) GetMac() []byte {
+	if x != nil {
+		return x.Mac
 	}
 	return nil
 }
@@ -431,7 +445,7 @@ var File_pulsesync_v1_alert_proto protoreflect.FileDescriptor
 
 const file_pulsesync_v1_alert_proto_rawDesc = "" +
 	"\n" +
-	"\x18pulsesync/v1/alert.proto\x12\fpulsesync.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xbb\x02\n" +
+	"\x18pulsesync/v1/alert.proto\x12\fpulsesync.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xcd\x02\n" +
 	"\x05Alert\x12\x19\n" +
 	"\balert_id\x18\x01 \x01(\tR\aalertId\x12\x1d\n" +
 	"\n" +
@@ -441,7 +455,8 @@ const file_pulsesync_v1_alert_proto_rawDesc = "" +
 	"\tthreshold\x18\x05 \x01(\x01R\tthreshold\x122\n" +
 	"\bseverity\x18\x06 \x01(\x0e2\x16.pulsesync.v1.SeverityR\bseverity\x121\n" +
 	"\x06window\x18\a \x01(\v2\x19.google.protobuf.DurationR\x06window\x12/\n" +
-	"\x04hops\x18\b \x01(\v2\x1b.pulsesync.v1.HopTimestampsR\x04hops\"\x98\x02\n" +
+	"\x04hops\x18\b \x01(\v2\x1b.pulsesync.v1.HopTimestampsR\x04hops\x12\x10\n" +
+	"\x03mac\x18\t \x01(\fR\x03mac\"\x98\x02\n" +
 	"\fAlertCleared\x12\x19\n" +
 	"\balert_id\x18\x01 \x01(\tR\aalertId\x12\x1d\n" +
 	"\n" +

@@ -27,6 +27,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/alertsig"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/health"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
@@ -196,7 +197,7 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 			maxAge: cfg.AlertMaxAge, now: time.Now, m: m,
 		},
 		heartbeats: &heartbeats{seen: devices.seen, done: devices.done, ids: ids},
-		publish:    publishTo(kafka.ProduceSync),
+		publish:    publishTo(alertsig.NewKey(common.LogHashKey), kafka.ProduceSync),
 		markSent:   windows.markSent,
 		batchSize:  cfg.BatchSize, maxSkew: cfg.MaxSkew, stepTimeout: stepTimeout, now: time.Now, m: m, log: log,
 	}
@@ -544,14 +545,18 @@ func countCleared(m *metrics, log *slog.Logger, cleared []*pulsesyncv1.AlertClea
 // clears to ClearsTopic and statuses to DeviceStatusTopic with produce (a
 // client's ProduceSync). Alerts and clears are keyed by patient, so a
 // patient's alerts, and their clears, stay in order, and statuses by device.
-// The produce isn't bound to any attempt's context, so it ends only when
-// Kafka answers or the client closes.
-func publishTo(produce func(context.Context, ...*kgo.Record) kgo.ProduceResults) publishFunc {
+// Alerts are signed with key (persist stores only signed alerts), on a copy,
+// so the caller's alerts are left as they were. The produce isn't bound to
+// any attempt's context, so it ends only when Kafka answers or the client
+// closes.
+func publishTo(key alertsig.Key, produce func(context.Context, ...*kgo.Record) kgo.ProduceResults) publishFunc {
 	return func(alerts []*pulsesyncv1.Alert, cleared []*pulsesyncv1.AlertCleared, statuses []*pulsesyncv1.DeviceStatus) <-chan error {
 		done := make(chan error, 1)
 		records := make([]*kgo.Record, 0, len(alerts)+len(cleared)+len(statuses))
 		for _, a := range alerts {
-			b, err := proto.Marshal(a)
+			signed := proto.CloneOf(a)
+			key.Sign(signed)
+			b, err := proto.Marshal(signed)
 			if err != nil {
 				done <- fmt.Errorf("alert: %w", err)
 				return done

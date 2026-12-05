@@ -26,10 +26,15 @@ type Config struct {
 	// Group is the Kafka consumer group (PERSIST_GROUP). Every persist
 	// instance in the group shares the telemetry partitions.
 	Group string
+	// AlertsGroup is the consumer group for the alerts topic
+	// (PERSIST_ALERTS_GROUP). Every persist instance in it shares the alerts
+	// partitions.
+	AlertsGroup string
 	// DatabaseURL is the Postgres connection string (DATABASE_URL). It
 	// carries a password, so it never prints.
 	DatabaseURL config.Secret
-	// BatchSize is the most frames written in one insert (PERSIST_BATCH_SIZE).
+	// BatchSize is the most records written in one insert
+	// (PERSIST_BATCH_SIZE), for each topic.
 	BatchSize int
 	// MaxSkew is how far a frame's sent_at may be from its ingested_at
 	// (PERSIST_MAX_SKEW, at most 1h). It must match ingest's INGEST_MAX_SKEW;
@@ -46,7 +51,11 @@ func LoadConfig() (Config, error) {
 		MetricsAddr:  env("PERSIST_METRICS_ADDR", ":9102"),
 		KafkaBrokers: strings.Split(env("KAFKA_BROKERS", "kafka:9092"), ","),
 		Group:        env("PERSIST_GROUP", "persist"),
+		AlertsGroup:  env("PERSIST_ALERTS_GROUP", "persist-alerts"),
 		DatabaseURL:  config.Secret(os.Getenv("DATABASE_URL")),
+	}
+	if cfg.AlertsGroup == cfg.Group {
+		return Config{}, errors.New("persist: PERSIST_ALERTS_GROUP must differ from PERSIST_GROUP")
 	}
 	if len(cfg.DatabaseURL) == 0 {
 		return Config{}, errors.New("persist: DATABASE_URL is required")
