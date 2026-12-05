@@ -346,14 +346,24 @@ func (*LiveEvent_AlertCleared) isLiveEvent_Event() {}
 // subscribe request: the patients it currently receives events for, and
 // their alert conditions open at that moment. Every event after it is newer
 // than this state.
+//
+// A reply too big for one message (16 KiB of protojson) is split into
+// consecutive LiveSubscribed parts, each with some of the patient_ids and
+// open_alerts. Every part but the last has more set; the reply is all the
+// parts together. No Alert or AlertCleared comes between parts, but
+// TelemetryFrame and DeviceStatus events may (#73).
 type LiveSubscribed struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	PatientIds []string               `protobuf:"bytes,1,rep,name=patient_ids,json=patientIds,proto3" json:"patient_ids,omitempty"`
 	// The latest alert of each open condition of those patients, one per
 	// condition (patient, metric, severity and window). A later AlertCleared
 	// with the same alert_id closes it; a later Alert for the same condition
-	// replaces it.
-	OpenAlerts    []*Alert `protobuf:"bytes,2,rep,name=open_alerts,json=openAlerts,proto3" json:"open_alerts,omitempty"`
+	// replaces it, unless its hops.detected_at (the worker's clock) is earlier
+	// (#107); for METRIC_DEVICE_CONNECTION, which covers all of a patient's
+	// devices, the latest to arrive replaces it.
+	OpenAlerts []*Alert `protobuf:"bytes,2,rep,name=open_alerts,json=openAlerts,proto3" json:"open_alerts,omitempty"`
+	// More parts of this reply follow.
+	More          bool `protobuf:"varint,3,opt,name=more,proto3" json:"more,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -402,6 +412,13 @@ func (x *LiveSubscribed) GetOpenAlerts() []*Alert {
 	return nil
 }
 
+func (x *LiveSubscribed) GetMore() bool {
+	if x != nil {
+		return x.More
+	}
+	return false
+}
+
 var File_pulsesync_v1_live_proto protoreflect.FileDescriptor
 
 const file_pulsesync_v1_live_proto_rawDesc = "" +
@@ -425,12 +442,13 @@ const file_pulsesync_v1_live_proto_rawDesc = "" +
 	"subscribed\x18\x04 \x01(\v2\x1c.pulsesync.v1.LiveSubscribedH\x00R\n" +
 	"subscribed\x12A\n" +
 	"\ralert_cleared\x18\x05 \x01(\v2\x1a.pulsesync.v1.AlertClearedH\x00R\falertClearedB\a\n" +
-	"\x05event\"g\n" +
+	"\x05event\"{\n" +
 	"\x0eLiveSubscribed\x12\x1f\n" +
 	"\vpatient_ids\x18\x01 \x03(\tR\n" +
 	"patientIds\x124\n" +
 	"\vopen_alerts\x18\x02 \x03(\v2\x13.pulsesync.v1.AlertR\n" +
-	"openAlertsB\xbe\x01\n" +
+	"openAlerts\x12\x12\n" +
+	"\x04more\x18\x03 \x01(\bR\x04moreB\xbe\x01\n" +
 	"\x10com.pulsesync.v1B\tLiveProtoP\x01ZNgithub.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1;pulsesyncv1\xa2\x02\x03PXX\xaa\x02\fPulsesync.V1\xca\x02\fPulsesync\\V1\xe2\x02\x18Pulsesync\\V1\\GPBMetadata\xea\x02\rPulsesync::V1b\x06proto3"
 
 var (

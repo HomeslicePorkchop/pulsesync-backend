@@ -152,6 +152,12 @@ export declare const LiveEventSchema: GenMessage<LiveEvent>;
  * their alert conditions open at that moment. Every event after it is newer
  * than this state.
  *
+ * A reply too big for one message (16 KiB of protojson) is split into
+ * consecutive LiveSubscribed parts, each with some of the patient_ids and
+ * open_alerts. Every part but the last has more set; the reply is all the
+ * parts together. No Alert or AlertCleared comes between parts, but
+ * TelemetryFrame and DeviceStatus events may (#73).
+ *
  * @generated from message pulsesync.v1.LiveSubscribed
  */
 export declare type LiveSubscribed = Message<"pulsesync.v1.LiveSubscribed"> & {
@@ -164,11 +170,20 @@ export declare type LiveSubscribed = Message<"pulsesync.v1.LiveSubscribed"> & {
    * The latest alert of each open condition of those patients, one per
    * condition (patient, metric, severity and window). A later AlertCleared
    * with the same alert_id closes it; a later Alert for the same condition
-   * replaces it.
+   * replaces it, unless its hops.detected_at (the worker's clock) is earlier
+   * (#107); for METRIC_DEVICE_CONNECTION, which covers all of a patient's
+   * devices, the latest to arrive replaces it.
    *
    * @generated from field: repeated pulsesync.v1.Alert open_alerts = 2;
    */
   openAlerts: Alert[];
+
+  /**
+   * More parts of this reply follow.
+   *
+   * @generated from field: bool more = 3;
+   */
+  more: boolean;
 };
 
 /**

@@ -45,7 +45,7 @@ func TestHubRoutesBySubscription(t *testing.T) {
 	byPatient.subscribe(&pulsesyncv1.LiveSubscribe{PatientIds: []string{"pat-1"}})
 	byWard.subscribe(&pulsesyncv1.LiveSubscribe{Wards: []string{"ICU"}})
 	for _, c := range []*liveConn{byPatient, byWard, none} {
-		h.add(c)
+		h.add(c, "uid-1")
 	}
 	for _, p := range []string{"pat-1", "pat-2", "pat-3", "pat-unknown"} {
 		h.publish(liveEvent{kind: "telemetry", patientID: p, data: []byte(p)})
@@ -74,7 +74,7 @@ func TestSlowConnectionIsClosed(t *testing.T) {
 	h := testHub()
 	slow := newLiveConn()
 	slow.subscribe(&pulsesyncv1.LiveSubscribe{PatientIds: []string{"pat-1"}})
-	h.add(slow)
+	h.add(slow, "uid-1")
 	for range sendQueue + 1 {
 		h.publish(liveEvent{kind: "telemetry", patientID: "pat-1", data: []byte("x")})
 	}
@@ -92,7 +92,7 @@ func TestFeedForwardsRecords(t *testing.T) {
 	h := testHub()
 	c := newLiveConn()
 	c.subscribe(&pulsesyncv1.LiveSubscribe{PatientIds: []string{"pat-1"}})
-	h.add(c)
+	h.add(c, "uid-1")
 	f := newFeed(h, 5*time.Minute, h.m, slog.New(slog.DiscardHandler))
 	enc := func(m proto.Message) []byte {
 		b, err := proto.Marshal(m)
@@ -147,7 +147,7 @@ func TestFeedSendsOnlySignedAlertsWithoutTheirSignature(t *testing.T) {
 	h := testHub()
 	c := newLiveConn()
 	c.subscribe(&pulsesyncv1.LiveSubscribe{PatientIds: []string{"pat-1"}})
-	h.add(c)
+	h.add(c, "uid-1")
 	key := alertsig.NewKey(config.Secret(strings.Repeat("k", 32)))
 	f := newFeed(h, 5*time.Minute, h.m, slog.New(slog.DiscardHandler))
 	f.key = key
@@ -290,6 +290,23 @@ func TestLiveRefusesBadClients(t *testing.T) {
 				t.Errorf("closed with %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestLiveLimitsAuthsAndSubscribes(t *testing.T) {
+	h, url, _ := liveServer(t)
+	ws := dial(t, url)
+	sendReq(t, ws, authReq(mint(t, time.Now(), nil)))
+	// Well past the burst, so a slow runner refilling a token or two can't
+	// hide the limit.
+	for range 2 * ackBurst {
+		sendReq(t, ws, subscribeReq([]string{"pat-1"}, nil))
+	}
+	if got := closedWith(t, ws); got != closeTooManyRequests {
+		t.Errorf("closed with %d, want 4429 after %d requests at once", got, 2*ackBurst+1)
+	}
+	if n := testutil.ToFloat64(h.m.liveClosed.WithLabelValues("rate_limited")); n != 1 {
+		t.Errorf("api_live_closed_total{reason=\"rate_limited\"} = %v, want 1", n)
 	}
 }
 
