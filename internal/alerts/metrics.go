@@ -21,6 +21,8 @@ type metrics struct {
 	// recipients.StaleAfter (#42).
 	tokensPurged prometheus.Counter
 	stepErrors   *prometheus.CounterVec
+	// expired counts alerts dropped for being older than the max age (#119).
+	expired prometheus.Counter
 	// hopsUnrecorded counts alerts pushed without their alert_hops row.
 	hopsUnrecorded prometheus.Counter
 	dispatchDelay  prometheus.Histogram
@@ -45,11 +47,15 @@ func newMetrics() *metrics {
 		}),
 		invalid: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "alerts_invalid_total",
-			Help: "Records skipped because they aren't a usable Alert (no alert_id, patient or severity).",
+			Help: "Records skipped because they aren't a usable Alert (no alert_id, patient, severity or detected_at).",
 		}),
 		duplicates: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "alerts_duplicates_total",
 			Help: "Alerts not pushed again because their alert_id was already dispatched.",
+		}),
+		expired: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "alerts_expired_total",
+			Help: "Alerts not pushed because they were detected longer ago than the workers' renotify interval plus a minute (6 min by default): a new group's first start, or a backlog after an outage.",
 		}),
 		dispatched: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "alerts_dispatched_total",
@@ -125,7 +131,7 @@ func newMetrics() *metrics {
 	// as an increase.
 	m.pushes.WithLabelValues("service_error")
 	m.reg.MustRegister(
-		m.consumed, m.invalid, m.duplicates, m.dispatched, m.noRecipients, m.pushes, m.fcmErrors,
+		m.consumed, m.invalid, m.duplicates, m.expired, m.dispatched, m.noRecipients, m.pushes, m.fcmErrors,
 		m.tokensRemoved, m.tokensPurged, m.stepErrors, m.hopsUnrecorded, m.dispatchDelay, m.backlog, m.backlogErrors, m.groupErrors, m.commitErrors, m.dryRun, m.batchesCut,
 		m.badSignature, m.signatures,
 		collectors.NewGoCollector(),
