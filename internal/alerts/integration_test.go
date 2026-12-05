@@ -34,6 +34,7 @@ import (
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/recipients"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/stacktest"
 )
 
 // The integration tests run the alert service's consumer in-process against
@@ -66,7 +67,7 @@ func integrationStackOn(t *testing.T, topic string) stack {
 			t.Skipf("%s isn't set: these tests need the stack from `make up`; run `make test-integration`", name)
 		}
 	}
-	env := readEnvFile(t, envFile)
+	env := stacktest.ReadEnvFile(t, envFile)
 	setting := func(k, def string) string {
 		if v := os.Getenv(k); v != "" {
 			return v
@@ -85,7 +86,7 @@ func integrationStackOn(t *testing.T, topic string) stack {
 	dsn := (&url.URL{
 		Scheme:   "postgres",
 		User:     url.UserPassword(setting("POSTGRES_USER", ""), setting("POSTGRES_PASSWORD", "")),
-		Host:     "127.0.0.1:" + setting("POSTGRES_HOST_PORT", "5432"),
+		Host:     "127.0.0.1:" + stacktest.HostPort(env, "POSTGRES_HOST_PORT", "5432"),
 		Path:     setting("POSTGRES_DB", ""),
 		RawQuery: "sslmode=disable",
 	}).String()
@@ -115,23 +116,6 @@ func integrationStackOn(t *testing.T, topic string) stack {
 		t.Cleanup(func() { _, _ = adm.DeleteTopics(context.Background(), topic) })
 	}
 	return stack{brokers: strings.Split(brokers, ","), auth: auth, topic: topic, kafka: kafka, adm: adm, rdb: rdb, db: db}
-}
-
-// readEnvFile parses KEY=value lines, ignoring comments and blank lines.
-func readEnvFile(t *testing.T, path string) map[string]string {
-	t.Helper()
-	b, err := os.ReadFile(path) //nolint:gosec // path from the environment
-	if err != nil {
-		t.Fatal(err)
-	}
-	env := map[string]string{}
-	for line := range strings.Lines(string(b)) {
-		line = strings.TrimSpace(line)
-		if k, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "#") {
-			env[k] = v
-		}
-	}
-	return env
 }
 
 // exec runs SQL the test needs, failing on error.
