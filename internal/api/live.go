@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"slices"
 	"sync"
@@ -38,6 +40,11 @@ const (
 const (
 	// liveAuthTimeout is how long a new connection has to send its LiveAuth.
 	liveAuthTimeout = 5 * time.Second
+	// liveCloseTimeout bounds closing a connection: sending the close and
+	// waiting for the client's. The library gives each step 5 s but doesn't
+	// time its reads of the rest of a client's frame (#129). A client that
+	// answers takes milliseconds; this stays within shutdownTimeout.
+	liveCloseTimeout = 5 * time.Second
 	// maxLiveMessage bounds a client message.
 	maxLiveMessage = 8 << 10
 	// maxSubscribedPatients and maxSubscribedWards bound a LiveSubscribe.
@@ -799,6 +806,8 @@ type live struct {
 	origins []string
 	// authTimeout is how long a new connection has to authenticate.
 	authTimeout time.Duration
+	// closeTimeout bounds closing a connection.
+	closeTimeout time.Duration
 	// done is closed at shutdown.
 	done <-chan struct{}
 	// conns tracks open connections, which the HTTP server doesn't once
@@ -829,7 +838,8 @@ func (l *live) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// returned before the count goes up.
 	l.conns.Add(1)
 	defer l.conns.Done()
-	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: l.origins})
+	hw := &hijackRecorder{ResponseWriter: w}
+	ws, err := websocket.Accept(hw, r, &websocket.AcceptOptions{OriginPatterns: l.origins})
 	if err != nil {
 		return // Accept has replied
 	}
@@ -843,8 +853,29 @@ func (l *live) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	reason := l.serve(ctx, ws)
 	l.m.liveClosed.WithLabelValues(reason.metric).Inc()
+	// The library's close handshake reads off the rest of the client's
+	// frame with no deadline of its own, so a client trickling in a huge
+	// one would hold the connection forever (#129).
+	_ = hw.conn.SetDeadline(time.Now().Add(cmp.Or(l.closeTimeout, liveCloseTimeout)))
 	_ = ws.Close(reason.code, reason.reason)
 }
+
+// hijackRecorder keeps the connection websocket.Accept hijacks, which net/http
+// no longer gives deadlines. It always offers Hijack, so a ResponseWriter that
+// can't hijack (HTTP/2) fails after Accept's 101 rather than with its 501; the
+// API serves only HTTP/1.1.
+type hijackRecorder struct {
+	http.ResponseWriter
+	conn net.Conn
+}
+
+func (h *hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(h.ResponseWriter).Hijack()
+	h.conn = conn
+	return conn, brw, err
+}
+
+func (h *hijackRecorder) Unwrap() http.ResponseWriter { return h.ResponseWriter }
 
 // liveUnmarshal ignores fields it doesn't know, so a client built from a
 // newer live.proto still works.

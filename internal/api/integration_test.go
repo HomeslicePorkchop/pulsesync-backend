@@ -164,7 +164,7 @@ func (s stack) apiServerFor(t *testing.T, staff fixedStaff) *httptest.Server {
 	t.Cleanup(func() { cancel(); closeFeed() })
 	auth := testAuth(staff)
 	handler, _ := routes(&handlers{store: st, now: time.Now, maxSkew: 5 * time.Minute, m: m, log: log}, auth,
-		&live{hub: h, auth: auth, authTimeout: liveAuthTimeout, done: ctx.Done(), m: m, log: log}, m)
+		&live{hub: h, auth: auth, authTimeout: liveAuthTimeout, closeTimeout: liveCloseTimeout, done: ctx.Done(), m: m, log: log}, m)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	return srv
