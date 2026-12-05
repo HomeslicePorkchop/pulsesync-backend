@@ -9,6 +9,7 @@
 package workers
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -147,7 +148,7 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 	// resume from them, so no frame is skipped across restarts. After data
 	// loss at a point the client can't locate, they rewind a minute (franz-go's
 	// default) rather than re-reading the whole topic.
-	kafka, err := kafkagroup.NewClient(cfg.KafkaBrokers, cfg.Group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute), auth...)
+	kafka, err := kafkagroup.NewClient(cfg.KafkaBrokers, cfg.Group, Topic, kgo.NewOffset().AtEnd(), kgo.RewindOffset(time.Minute), m.groupErrors.Inc, auth...)
 	if err != nil {
 		return fmt.Errorf("workers: %w", err)
 	}
@@ -315,12 +316,17 @@ func (c *consumer) run(ctx context.Context) error {
 		if fetches.IsClientClosed() || ctx.Err() != nil {
 			return nil
 		}
+		var fatal error
 		fetches.EachError(func(topic string, partition int32, err error) {
 			if failed && errors.Is(err, context.DeadlineExceeded) {
 				return // the poll gave up, to retry the commit
 			}
+			fatal = cmp.Or(fatal, kafkagroup.Fatal(err))
 			c.log.Warn("fetch failed", slog.String("topic", topic), slog.Int("partition", int(partition)), slog.Any("error", err))
 		})
+		if fatal != nil {
+			return fatal
+		}
 		records := fetches.Records()
 		if len(records) == 0 {
 			if failed {

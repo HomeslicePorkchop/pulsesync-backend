@@ -92,6 +92,9 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # The consumers' 2 s session timeout (internal/kafkagroup, #14) is
+      # below the default minimum of 6 s, which the broker would refuse.
+      KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS: 2000
     ports:
       - "127.0.0.1:${KAFKA_HOST_PORT:-9094}:9094"
     volumes:

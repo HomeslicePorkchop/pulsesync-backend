@@ -5,6 +5,7 @@
 package persist
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -80,7 +81,7 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 	// produced before the first start is skipped.
 	// After data loss it re-reads from the oldest frame: storing is
 	// idempotent, so that costs time but never duplicates a row.
-	kafka, err := kafkagroup.NewClient(cfg.KafkaBrokers, cfg.Group, Topic, kgo.NewOffset().AtStart(), kgo.NewOffset().AtStart(), auth...)
+	kafka, err := kafkagroup.NewClient(cfg.KafkaBrokers, cfg.Group, Topic, kgo.NewOffset().AtStart(), kgo.NewOffset().AtStart(), m.groupErrors.Inc, auth...)
 	if err != nil {
 		return fmt.Errorf("persist: %w", err)
 	}
@@ -156,9 +157,14 @@ func (c *consumer) run(ctx context.Context) error {
 		if fetches.IsClientClosed() || ctx.Err() != nil {
 			return nil
 		}
+		var fatal error
 		fetches.EachError(func(topic string, partition int32, err error) {
+			fatal = cmp.Or(fatal, kafkagroup.Fatal(err))
 			c.log.Warn("fetch failed", slog.String("topic", topic), slog.Int("partition", int(partition)), slog.Any("error", err))
 		})
+		if fatal != nil {
+			return fatal
+		}
 		records := fetches.Records()
 		if len(records) == 0 {
 			c.kafka.AllowRebalance()

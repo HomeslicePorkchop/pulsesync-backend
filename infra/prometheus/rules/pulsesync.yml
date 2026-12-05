@@ -112,6 +112,42 @@ groups:
           summary: "The workers are {{ $value | humanize }} frames behind on telemetry"
           description: "The workers' consumer group has lagged by more than 5000 frames for 2 minutes, which delays threshold alerts and disconnect detection."
 
+  - name: kafka-groups
+    rules:
+      # A session lost (an instance missed heartbeats for the 2 s session
+      # timeout) or a failed join (#14). A rebalance after a crash or a
+      # restart doesn't count; only the instance that failed does.
+      - alert: KafkaGroupErrors
+        expr: sum by (job) (increase({__name__=~"(persist|workers|alerts)_kafka_group_errors_total"}[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.job }} lost its Kafka consumer group session"
+          description: "An instance lost its partitions or couldn't join the group, so its batch in flight is processed again by another, and the partitions wait meanwhile. Repeated, it means the broker or the network pauses for over 2 s. Failures in the last 5 minutes: {{ printf `%.0f` $value }}."
+
+      # The lag counts only alerts the service hasn't committed, from where a
+      # new group starts (MeasureLagFromEnd), and failed commits are retried
+      # (#14). Alerts in
+      # flight under steady traffic keep it above 0, so it fires only while
+      # nothing is consumed either. With several instances, one stuck while
+      # another consumes isn't caught.
+      - alert: AlertsStalled
+        expr: max(alerts_consumer_lag) > 0 and on() sum(increase(alerts_consumed_total[1m])) == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Alerts are waiting and the alert service isn't consuming them"
+          description: "The alert service's consumer group has had alerts waiting for over a minute without consuming any, so caregivers aren't being notified of them."
+
+      - alert: AlertsCommitErrors
+        expr: sum(increase(alerts_commit_errors_total[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "The alert service failed to commit Kafka offsets"
+          description: "Until a failed commit succeeds on retry, or for good if it can't (logged as given up), the consumer lag shows alerts already dispatched, and AlertsStalled may fire for them. Failed commits in the last 5 minutes: {{ printf `%.0f` $value }}."
+
   - name: security
     rules:
       - alert: UnconditionalThresholdEdits

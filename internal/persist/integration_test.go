@@ -264,7 +264,7 @@ func TestIntegrationInvalidRecordsDontBlockTheTopic(t *testing.T) {
 func TestIntegrationShutdownLeavesTheGroup(t *testing.T) {
 	s := integrationStack(t)
 	group := fmt.Sprintf("it-persist-shutdown-%08x", rand.Uint32()) //nolint:gosec // not security-sensitive
-	cl, err := kafkagroup.NewClient(s.brokers, group, Topic, kgo.NewOffset().AtEnd(), kgo.NewOffset().AtStart(), s.auth...)
+	cl, err := kafkagroup.NewClient(s.brokers, group, Topic, kgo.NewOffset().AtEnd(), kgo.NewOffset().AtStart(), func() {}, s.auth...)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -17,6 +17,7 @@ type metrics struct {
 	batchSize     prometheus.Histogram
 	backlog       prometheus.Gauge
 	backlogErrors prometheus.Counter
+	groupErrors   prometheus.Counter
 }
 
 func newMetrics() *metrics {
@@ -56,9 +57,13 @@ func newMetrics() *metrics {
 			Name: "persist_backlog_errors_total",
 			Help: "Failed backlog measurements; the gauge keeps its last value.",
 		}),
+		groupErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "persist_kafka_group_errors_total",
+			Help: "Times the Kafka consumer group session failed: the instance lost its partitions (e.g. it missed heartbeats for the 2 s session timeout) or couldn't join the group.",
+		}),
 	}
 	m.reg.MustRegister(m.inserted, m.duplicates, m.invalid, m.insertErrors, m.batchDuration, m.batchSize,
-		m.backlog, m.backlogErrors,
+		m.backlog, m.backlogErrors, m.groupErrors,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }
