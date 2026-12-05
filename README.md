@@ -34,7 +34,7 @@ make test-integration  # tests against the running stack from make up
 make docker  # build a container image per service
 ```
 
-Services read `LOG_LEVEL` (`debug`, `info`, `warn`, `error`; default `info`) and log JSON to stdout. Logs redact secrets, vitals and personal details and hash patient/device IDs, but they're still sensitive: read the rules in [docs/logging.md](docs/logging.md) before logging anything about patients. Set `LOG_HASH_KEY` (32+ characters, the same for every service) so ID hashes match across services.
+Services read `LOG_LEVEL` (`debug`, `info`, `warn`, `error`; default `info`) and log JSON to stdout. Logs redact secrets, vitals and personal details and hash patient/device IDs, but they're still sensitive: read the rules in [docs/logging.md](docs/logging.md) before logging anything about patients. Set `LOG_HASH_KEY` (32+ characters, the same for every service) so ID hashes match across services; persist, the API's live feed and the alert service also use it to check that alerts were signed by the workers (see [Stored telemetry and alerts](infra/README.md#stored-telemetry-and-alerts)).
 
 Services connect to Kafka over TLS, logging in with SASL/SCRAM-SHA-512 as their own Kafka user, and may only use their own topics and consumer group: `KAFKA_SASL_USERNAME` and `KAFKA_SASL_PASSWORD` (or `KAFKA_SASL_PASSWORD_FILE`, a file holding it, e.g. a Docker secret), and `KAFKA_TLS_CA_FILE` (the CA that signed the brokers' certificates), all required. See [Kafka security](infra/README.md#kafka-security).
 
@@ -54,7 +54,7 @@ Ingest overwrites `ingested_at`, and measures `sent_at` to `ingested_at` in `ing
 
 ### Persist
 
-`persist` stores every frame from the `telemetry` topic in the TimescaleDB `telemetry` hypertable, in batches, in its own Kafka consumer group so storage never slows alerting. Offsets are committed only after a batch is stored and redelivered frames are skipped, so a restart neither loses nor duplicates a frame. Telemetry is compressed after a day and kept for 30 days. Settings: `DATABASE_URL` (required), `KAFKA_BROKERS` (default `kafka:9092`), `PERSIST_GROUP` (`persist`), `PERSIST_BATCH_SIZE` (`1000`), `PERSIST_MAX_SKEW` (`5m`, at most `1h`; must match `INGEST_MAX_SKEW`, and compose sets both from `TELEMETRY_MAX_SKEW` in `infra/.env`), `PERSIST_METRICS_ADDR` (`:9102`, serves `/metrics` and `/healthz`). See [infra/README.md](infra/README.md#stored-telemetry).
+`persist` stores every frame from the `telemetry` topic in the TimescaleDB `telemetry` hypertable, in batches, in its own Kafka consumer group so storage never slows alerting. Offsets are committed only after a batch is stored and redelivered frames are skipped, so a restart neither loses nor duplicates a frame. Telemetry is compressed after a day and kept for 30 days. It stores every alert from the `alerts` topic the same way, in the `alerts` hypertable, for the API's alert history (#39). Settings: `DATABASE_URL` (required), `KAFKA_BROKERS` (default `kafka:9092`), `PERSIST_GROUP` (`persist`), `PERSIST_ALERTS_GROUP` (`persist-alerts`, the alerts topic's group), `PERSIST_BATCH_SIZE` (`1000`), `PERSIST_MAX_SKEW` (`5m`, at most `1h`; must match `INGEST_MAX_SKEW`, and compose sets both from `TELEMETRY_MAX_SKEW` in `infra/.env`), `PERSIST_METRICS_ADDR` (`:9102`, serves `/metrics` and `/healthz`). See [infra/README.md](infra/README.md#stored-telemetry-and-alerts).
 
 ### Stream workers
 

@@ -72,6 +72,7 @@ func routes(h *handlers, auth *authenticator, live http.Handler, m *metrics) (ht
 	handle("DELETE /v1/patients/{id}/thresholds/{metric}/{severity}", requireRole(clinician, h.resetThreshold))
 	handle("GET /v1/patients/{id}/thresholds/changes", h.thresholdChanges)
 	handle("GET /v1/patients/{id}/telemetry", h.history)
+	handle("GET /v1/patients/{id}/alerts", h.alerts)
 	// The live feed authenticates with its first message (see live.go).
 	mux.Handle(liveRoute, live)
 	patterns = append(patterns, liveRoute)
@@ -424,9 +425,9 @@ func (h *handlers) resetThreshold(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, t)
 }
 
-// changesLimit reads the limit of a changes request: by default 50, at most
-// 500.
-func changesLimit(w http.ResponseWriter, r *http.Request) (int, bool) {
+// listLimit reads the limit of a request for a list of changes or alerts:
+// by default 50, at most 500.
+func listLimit(w http.ResponseWriter, r *http.Request) (int, bool) {
 	v := r.URL.Query().Get("limit")
 	if v == "" {
 		return 50, true
@@ -440,7 +441,7 @@ func changesLimit(w http.ResponseWriter, r *http.Request) (int, bool) {
 }
 
 func (h *handlers) thresholdChanges(w http.ResponseWriter, r *http.Request) {
-	limit, ok := changesLimit(w, r)
+	limit, ok := listLimit(w, r)
 	if !ok {
 		return
 	}
@@ -537,7 +538,7 @@ func (h *handlers) wardThresholdChanges(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	limit, ok := changesLimit(w, r)
+	limit, ok := listLimit(w, r)
 	if !ok {
 		return
 	}
@@ -577,26 +578,12 @@ func (h *handlers) history(w http.ResponseWriter, r *http.Request) {
 // maxSkew past it (see historyQuery), which the bucket limit counts. It
 // returns a message for the client if they're invalid.
 func historyParams(get func(string) string, now time.Time, maxSkew time.Duration) (from, to time.Time, bucket time.Duration, upToNow bool, msg string) {
-	to, from, upToNow = now, now.Add(-time.Hour), true
-	var err error
-	if v := get("to"); v != "" {
-		upToNow = false
-		if to, err = time.Parse(time.RFC3339, v); err != nil {
-			return from, to, 0, false, "to must be an RFC 3339 time such as 2026-11-07T12:00:00Z"
-		}
-		if get("from") == "" {
-			from = to.Add(-time.Hour)
-		}
-	}
-	if v := get("from"); v != "" {
-		if from, err = time.Parse(time.RFC3339, v); err != nil {
-			return from, to, 0, false, "from must be an RFC 3339 time such as 2026-11-07T11:00:00Z"
-		}
+	from, to, upToNow, msg = rangeParams(get, now)
+	if msg != "" {
+		return from, to, 0, false, msg
 	}
 	span := to.Sub(from)
-	if span <= 0 || span > maxHistoryRange {
-		return from, to, 0, false, "from must be before to, and at most 31 days before it"
-	}
+	var err error
 	// The buckets the reply can have: past now too, up to now.
 	if upToNow {
 		span += maxSkew
@@ -620,10 +607,77 @@ func historyParams(get func(string) string, now time.Time, maxSkew time.Duration
 	return from.UTC(), to.UTC(), bucket, upToNow, ""
 }
 
+// rangeParams reads from and to (RFC 3339; by default the hour up to now, or
+// the hour before to), which must be at most maxHistoryRange apart. upToNow
+// reports that to was left out. It returns a message for the client if
+// they're invalid.
+func rangeParams(get func(string) string, now time.Time) (from, to time.Time, upToNow bool, msg string) {
+	to, from, upToNow = now, now.Add(-time.Hour), true
+	var err error
+	if v := get("to"); v != "" {
+		upToNow = false
+		if to, err = time.Parse(time.RFC3339, v); err != nil {
+			return from, to, false, "to must be an RFC 3339 time such as 2026-11-07T12:00:00Z"
+		}
+		if get("from") == "" {
+			from = to.Add(-time.Hour)
+		}
+	}
+	if v := get("from"); v != "" {
+		if from, err = time.Parse(time.RFC3339, v); err != nil {
+			return from, to, false, "from must be an RFC 3339 time such as 2026-11-07T11:00:00Z"
+		}
+	}
+	if span := to.Sub(from); span <= 0 || span > maxHistoryRange {
+		return from, to, false, "from must be before to, and at most 31 days before it"
+	}
+	return from, to, upToNow, ""
+}
+
 // bucketsIn is how many buckets of width b cover span, counting a partial
 // last one. Buckets start at from, so there are no others.
 func bucketsIn(span, b time.Duration) int64 {
 	return int64((span + b - 1) / b)
+}
+
+func (h *handlers) alerts(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	from, to, _, msg := rangeParams(q.Get, h.now())
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, "invalid_range", msg)
+		return
+	}
+	limit, ok := listLimit(w, r)
+	if !ok {
+		return
+	}
+	// pgx sends times to the microsecond, so compare cursors with the range
+	// as the query will see it.
+	from, to = from.UTC().Truncate(time.Microsecond), to.UTC().Truncate(time.Microsecond)
+	// A next always falls within the range of the request that returned it;
+	// one that doesn't was made up, and may not even be a time Postgres
+	// can hold.
+	before, ok := parseAlertCursor(q.Get("before"))
+	if !ok || before != nil && (before.detectedAt.Before(from) || before.detectedAt.After(to)) {
+		writeError(w, http.StatusBadRequest, "invalid_cursor", "before must be a next value from an earlier page with the same from and to")
+		return
+	}
+	ctx, cancel := queryCtx(r)
+	defer cancel()
+	// One more than the page, to tell whether there's another.
+	alerts, err := h.store.alerts(ctx, r.PathValue("id"), from, to, before, limit+1)
+	if err != nil {
+		h.fail(w, r, err, "patient")
+		return
+	}
+	var next *string
+	if len(alerts) > limit {
+		alerts = alerts[:limit]
+		last := alerts[limit-1]
+		c := alertCursor{detectedAt: last.DetectedAt, alertID: last.AlertID}.String()
+		next = &c
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"from": from, "to": to, "alerts": nonNil(alerts), "next": next})
 }
 
 // nonNil makes an empty result encode as [] rather than null.

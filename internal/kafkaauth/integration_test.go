@@ -148,6 +148,8 @@ func TestIntegrationServicesConsumeOnlyTheirTopics(t *testing.T) {
 		allowed     bool
 	}{
 		{"persist", "telemetry", true},
+		// The alert history (#39).
+		{"persist", "alerts", true},
 		{"workers", "telemetry", true},
 		{"api", "telemetry", true},
 		{"alerts", "alerts", true},
@@ -157,7 +159,7 @@ func TestIntegrationServicesConsumeOnlyTheirTopics(t *testing.T) {
 		{"kafka-ui", "telemetry", true},
 		{"ingest", "telemetry", false},
 		{"alerts", "telemetry", false},
-		{"persist", "alerts", false},
+		{"persist", "alert-clears", false},
 		{"workers", "alerts", false},
 		{"ingest", "device-status", false},
 		{"persist", "__consumer_offsets", false},
@@ -195,6 +197,7 @@ func TestIntegrationServicesJoinOnlyTheirGroup(t *testing.T) {
 	for _, c := range []struct{ user, group, topic string }{
 		{"persist", "workers", "telemetry"},
 		{"workers", "persist", "telemetry"},
+		{"alerts", "persist-alerts", "alerts"},
 		{"api", "api", "telemetry"},
 		{"api", "alerts", "alerts"},
 		{"kafka-ui", "persist", "telemetry"},

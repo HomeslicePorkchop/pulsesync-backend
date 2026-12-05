@@ -112,6 +112,59 @@ groups:
           summary: "The workers are {{ $value | humanize }} frames behind on telemetry"
           description: "The workers' consumer group has lagged by more than 5000 frames for 2 minutes, which delays threshold alerts and disconnect detection."
 
+      # A failed measurement leaves the backlog gauge at its last value, so
+      # WorkersBacklogHigh can't fire while this does.
+      - alert: WorkersBacklogCheckFailing
+        expr: sum(rate(workers_backlog_errors_total[1m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The workers can't measure their backlog"
+          description: "Kafka admin requests from the workers keep failing, so workers_backlog_records stands still and WorkersBacklogHigh can't fire."
+
+  # The persist service's stored history: telemetry (#8) and alerts (#39).
+  # Each persist instance reports its whole group's lag.
+  - name: storage
+    rules:
+      - alert: PersistBacklogHigh
+        expr: max(persist_backlog_records) > 5000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Persist is {{ $value | humanize }} frames behind on telemetry"
+          description: "Persist's telemetry consumer group has lagged by more than 5000 frames for 5 minutes, so the telemetry history is behind. Frames not stored within the topic's 7-day retention are lost."
+
+      - alert: PersistAlertBacklogHigh
+        expr: max(persist_alert_backlog_records) > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Persist is {{ $value | humanize }} alerts behind on the alert history"
+          description: "Persist's alerts consumer group has lagged by more than 100 alerts for 5 minutes, so the alert history is missing recent alerts. Alerts not stored within the topic's 7-day retention are lost."
+
+      # A failed measurement leaves the backlog gauge at its last value, so
+      # the backlog alerts above can't fire while these do.
+      - alert: PersistBacklogCheckFailing
+        expr: sum(rate(persist_backlog_errors_total[1m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Persist can't measure its telemetry backlog"
+          description: "Kafka admin requests from persist keep failing, so persist_backlog_records stands still and PersistBacklogHigh can't fire."
+
+      - alert: PersistAlertBacklogCheckFailing
+        expr: sum(rate(persist_alert_backlog_errors_total[1m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Persist can't measure its alert history backlog"
+          description: "Kafka admin requests from persist keep failing, so persist_alert_backlog_records stands still and PersistAlertBacklogHigh can't fire."
+
   - name: security
     rules:
       - alert: UnconditionalThresholdEdits
@@ -137,3 +190,30 @@ groups:
         annotations:
           summary: "Requests reached ingest without coming through Kong"
           description: "Ingest is refusing requests without the gateway key (#80): something is trying to skip Kong, or Kong and ingest disagree on INGEST_GATEWAY_KEY. Refused in the last 5 minutes: {{ printf `%.0f` $value }}."
+
+      # Alerts without the workers' signature (#39), skipped by persist, the
+      # live feed or the alert service. Each API instance reads every alert,
+      # so the count is per reader, not per alert.
+      - alert: UnsignedAlerts
+        expr: >-
+          (sum(increase(persist_alert_records_invalid_total{reason="bad_signature"}[5m])) or vector(0))
+          + (sum(increase(api_live_records_invalid_total{topic="alerts", reason="bad_signature"}[5m])) or vector(0))
+          + (sum(increase(alerts_bad_signature_total[5m])) or vector(0))
+          > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Alerts without the workers' signature are being skipped"
+          description: "Persist, the live feed or the alert service skipped alerts whose signature doesn't match (#39): something other than the workers is producing to the alerts topic, or the services disagree on LOG_HASH_KEY, in which case real alerts are going unstored, unshown or unpushed. Skipped in the last 5 minutes: {{ printf `%.0f` $value }}."
+
+      - alert: AlertSignaturesNotChecked
+        expr: >-
+          min by (job) (persist_alert_signatures_checked) == 0
+          or min by (job) (api_live_alert_signatures_checked) == 0
+          or min by (job) (alerts_signatures_checked) == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.job }} isn't checking alerts' signatures"
+          description: "{{ $labels.job }} has no LOG_HASH_KEY, so it takes alerts from anything that can produce to the alerts topic, not only the workers (#39)."

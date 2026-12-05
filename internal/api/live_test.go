@@ -18,6 +18,8 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/alertsig"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 )
 
 func testHub() *hub {
@@ -138,6 +140,53 @@ func TestFeedForwardsRecords(t *testing.T) {
 	f.handle(&kgo.Record{Topic: alertsTopic, Value: enc(alert)})
 	if len(c.out) != 1 || len(f.alerts) != 1 {
 		t.Errorf("an alert_id was remembered past alertMemory (%d queued, %d remembered)", len(c.out), len(f.alerts))
+	}
+}
+
+func TestFeedSendsOnlySignedAlertsWithoutTheirSignature(t *testing.T) {
+	h := testHub()
+	c := newLiveConn()
+	c.subscribe(&pulsesyncv1.LiveSubscribe{PatientIds: []string{"pat-1"}})
+	h.add(c)
+	key := alertsig.NewKey(config.Secret(strings.Repeat("k", 32)))
+	f := newFeed(h, 5*time.Minute, h.m, slog.New(slog.DiscardHandler))
+	f.key = key
+	enc := func(id string, sign func(*pulsesyncv1.Alert)) []byte {
+		a := &pulsesyncv1.Alert{AlertId: id, PatientId: "pat-1", Metric: pulsesyncv1.Metric_METRIC_SPO2}
+		sign(a)
+		b, err := proto.Marshal(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	for _, v := range [][]byte{
+		enc("unsigned", func(*pulsesyncv1.Alert) {}),
+		enc("forged", alertsig.NewKey(config.Secret(strings.Repeat("o", 32))).Sign),
+		enc("changed", func(a *pulsesyncv1.Alert) { key.Sign(a); a.Value = 1 }),
+		enc("signed", key.Sign),
+	} {
+		f.handle(&kgo.Record{Topic: alertsTopic, Value: v})
+	}
+	if len(c.out) != 1 {
+		t.Fatalf("%d events queued, want only the signed alert's", len(c.out))
+	}
+	b := <-c.out
+	var ev pulsesyncv1.LiveEvent
+	if err := protojson.Unmarshal(b, &ev); err != nil || ev.GetAlert().GetAlertId() != "signed" {
+		t.Fatalf("event = %v (%v), want the signed alert", &ev, err)
+	}
+	if strings.Contains(string(b), `"mac"`) {
+		t.Errorf("the event sent to clients carries the signature: %s", b)
+	}
+	if n := testutil.ToFloat64(h.m.liveInvalid.WithLabelValues(alertsTopic, "bad_signature")); n != 3 {
+		t.Errorf("bad_signature = %v, want the 3 unsigned or tampered alerts", n)
+	}
+	// What the hub keeps for open-alert snapshots has no signature either.
+	for _, a := range h.openAlerts([]string{"pat-1"}) {
+		if a.GetMac() != nil {
+			t.Error("an open alert keeps its signature")
+		}
 	}
 }
 

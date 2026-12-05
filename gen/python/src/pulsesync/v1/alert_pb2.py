@@ -26,7 +26,7 @@ from google.protobuf import duration_pb2 as google_dot_protobuf_dot_duration__pb
 from google.protobuf import timestamp_pb2 as google_dot_protobuf_dot_timestamp__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x18pulsesync/v1/alert.proto\x12\x0cpulsesync.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xbb\x02\n\x05\x41lert\x12\x19\n\x08\x61lert_id\x18\x01 \x01(\tR\x07\x61lertId\x12\x1d\n\npatient_id\x18\x02 \x01(\tR\tpatientId\x12,\n\x06metric\x18\x03 \x01(\x0e\x32\x14.pulsesync.v1.MetricR\x06metric\x12\x14\n\x05value\x18\x04 \x01(\x01R\x05value\x12\x1c\n\tthreshold\x18\x05 \x01(\x01R\tthreshold\x12\x32\n\x08severity\x18\x06 \x01(\x0e\x32\x16.pulsesync.v1.SeverityR\x08severity\x12\x31\n\x06window\x18\x07 \x01(\x0b\x32\x19.google.protobuf.DurationR\x06window\x12/\n\x04hops\x18\x08 \x01(\x0b\x32\x1b.pulsesync.v1.HopTimestampsR\x04hops\"\x98\x02\n\x0c\x41lertCleared\x12\x19\n\x08\x61lert_id\x18\x01 \x01(\tR\x07\x61lertId\x12\x1d\n\npatient_id\x18\x02 \x01(\tR\tpatientId\x12,\n\x06metric\x18\x03 \x01(\x0e\x32\x14.pulsesync.v1.MetricR\x06metric\x12\x32\n\x08severity\x18\x04 \x01(\x0e\x32\x16.pulsesync.v1.SeverityR\x08severity\x12\x31\n\x06window\x18\x05 \x01(\x0b\x32\x19.google.protobuf.DurationR\x06window\x12\x39\n\ncleared_at\x18\x06 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\tclearedAt\"\xf9\x02\n\rHopTimestamps\x12\x33\n\x07sent_at\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\x06sentAt\x12;\n\x0bingested_at\x18\x02 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\ningestedAt\x12;\n\x0b\x63onsumed_at\x18\x03 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\nconsumedAt\x12;\n\x0b\x64\x65tected_at\x18\x04 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\ndetectedAt\x12?\n\rdispatched_at\x18\x05 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\x0c\x64ispatchedAt\x12;\n\x0breceived_at\x18\x06 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\nreceivedAt*~\n\x06Metric\x12\x16\n\x12METRIC_UNSPECIFIED\x10\x00\x12\x15\n\x11METRIC_HEART_RATE\x10\x01\x12\x0f\n\x0bMETRIC_SPO2\x10\x02\x12\x16\n\x12METRIC_TEMPERATURE\x10\x03\x12\x1c\n\x18METRIC_DEVICE_CONNECTION\x10\x04*Q\n\x08Severity\x12\x18\n\x14SEVERITY_UNSPECIFIED\x10\x00\x12\x14\n\x10SEVERITY_WARNING\x10\x01\x12\x15\n\x11SEVERITY_CRITICAL\x10\x02\x42\xbf\x01\n\x10\x63om.pulsesync.v1B\nAlertProtoP\x01ZNgithub.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1;pulsesyncv1\xa2\x02\x03PXX\xaa\x02\x0cPulsesync.V1\xca\x02\x0cPulsesync\\V1\xe2\x02\x18Pulsesync\\V1\\GPBMetadata\xea\x02\rPulsesync::V1b\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x18pulsesync/v1/alert.proto\x12\x0cpulsesync.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xcd\x02\n\x05\x41lert\x12\x19\n\x08\x61lert_id\x18\x01 \x01(\tR\x07\x61lertId\x12\x1d\n\npatient_id\x18\x02 \x01(\tR\tpatientId\x12,\n\x06metric\x18\x03 \x01(\x0e\x32\x14.pulsesync.v1.MetricR\x06metric\x12\x14\n\x05value\x18\x04 \x01(\x01R\x05value\x12\x1c\n\tthreshold\x18\x05 \x01(\x01R\tthreshold\x12\x32\n\x08severity\x18\x06 \x01(\x0e\x32\x16.pulsesync.v1.SeverityR\x08severity\x12\x31\n\x06window\x18\x07 \x01(\x0b\x32\x19.google.protobuf.DurationR\x06window\x12/\n\x04hops\x18\x08 \x01(\x0b\x32\x1b.pulsesync.v1.HopTimestampsR\x04hops\x12\x10\n\x03mac\x18\t \x01(\x0cR\x03mac\"\x98\x02\n\x0c\x41lertCleared\x12\x19\n\x08\x61lert_id\x18\x01 \x01(\tR\x07\x61lertId\x12\x1d\n\npatient_id\x18\x02 \x01(\tR\tpatientId\x12,\n\x06metric\x18\x03 \x01(\x0e\x32\x14.pulsesync.v1.MetricR\x06metric\x12\x32\n\x08severity\x18\x04 \x01(\x0e\x32\x16.pulsesync.v1.SeverityR\x08severity\x12\x31\n\x06window\x18\x05 \x01(\x0b\x32\x19.google.protobuf.DurationR\x06window\x12\x39\n\ncleared_at\x18\x06 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\tclearedAt\"\xf9\x02\n\rHopTimestamps\x12\x33\n\x07sent_at\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\x06sentAt\x12;\n\x0bingested_at\x18\x02 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\ningestedAt\x12;\n\x0b\x63onsumed_at\x18\x03 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\nconsumedAt\x12;\n\x0b\x64\x65tected_at\x18\x04 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\ndetectedAt\x12?\n\rdispatched_at\x18\x05 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\x0c\x64ispatchedAt\x12;\n\x0breceived_at\x18\x06 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\nreceivedAt*~\n\x06Metric\x12\x16\n\x12METRIC_UNSPECIFIED\x10\x00\x12\x15\n\x11METRIC_HEART_RATE\x10\x01\x12\x0f\n\x0bMETRIC_SPO2\x10\x02\x12\x16\n\x12METRIC_TEMPERATURE\x10\x03\x12\x1c\n\x18METRIC_DEVICE_CONNECTION\x10\x04*Q\n\x08Severity\x12\x18\n\x14SEVERITY_UNSPECIFIED\x10\x00\x12\x14\n\x10SEVERITY_WARNING\x10\x01\x12\x15\n\x11SEVERITY_CRITICAL\x10\x02\x42\xbf\x01\n\x10\x63om.pulsesync.v1B\nAlertProtoP\x01ZNgithub.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1;pulsesyncv1\xa2\x02\x03PXX\xaa\x02\x0cPulsesync.V1\xca\x02\x0cPulsesync\\V1\xe2\x02\x18Pulsesync\\V1\\GPBMetadata\xea\x02\rPulsesync::V1b\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -34,14 +34,14 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'pulsesync.v1.alert_pb2', _g
 if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._loaded_options = None
   _globals['DESCRIPTOR']._serialized_options = b'\n\020com.pulsesync.v1B\nAlertProtoP\001ZNgithub.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1;pulsesyncv1\242\002\003PXX\252\002\014Pulsesync.V1\312\002\014Pulsesync\\V1\342\002\030Pulsesync\\V1\\GPBMetadata\352\002\rPulsesync::V1'
-  _globals['_METRIC']._serialized_start=1088
-  _globals['_METRIC']._serialized_end=1214
-  _globals['_SEVERITY']._serialized_start=1216
-  _globals['_SEVERITY']._serialized_end=1297
+  _globals['_METRIC']._serialized_start=1106
+  _globals['_METRIC']._serialized_end=1232
+  _globals['_SEVERITY']._serialized_start=1234
+  _globals['_SEVERITY']._serialized_end=1315
   _globals['_ALERT']._serialized_start=108
-  _globals['_ALERT']._serialized_end=423
-  _globals['_ALERTCLEARED']._serialized_start=426
-  _globals['_ALERTCLEARED']._serialized_end=706
-  _globals['_HOPTIMESTAMPS']._serialized_start=709
-  _globals['_HOPTIMESTAMPS']._serialized_end=1086
+  _globals['_ALERT']._serialized_end=441
+  _globals['_ALERTCLEARED']._serialized_start=444
+  _globals['_ALERTCLEARED']._serialized_end=724
+  _globals['_HOPTIMESTAMPS']._serialized_start=727
+  _globals['_HOPTIMESTAMPS']._serialized_end=1104
 # @@protoc_insertion_point(module_scope)
