@@ -5,6 +5,12 @@
 # Every published port is bound to 127.0.0.1 so nothing is reachable from
 # other machines on the network. Images are pinned by tag and digest.
 
+# COMPOSE_PROJECT_NAME in infra/.env or the environment overrides this, so
+# checkouts on one machine can keep apart (#133). The services' images are
+# tagged localhost/<name>/<service>:dev. They're built, or loaded as CI does,
+# never pulled (pull_policy: never). The localhost/ prefix keeps even a forced
+# `--pull always` on this machine: without it, Docker Hub would look for
+# <name>/ingest under whoever owns that account.
 name: pulsesync
 
 # Mounts shared by several services. The source must exist (infra/init-env.sh
@@ -208,7 +214,8 @@ services:
     build:
       context: ..
       dockerfile: cmd/ingest/Dockerfile
-    image: pulsesync/ingest:dev
+    image: localhost/${COMPOSE_PROJECT_NAME:-pulsesync}/ingest:dev
+    pull_policy: never
     depends_on:
       kafka:
         condition: service_healthy
@@ -252,7 +259,8 @@ services:
     build:
       context: ..
       dockerfile: cmd/persist/Dockerfile
-    image: pulsesync/persist:dev
+    image: localhost/${COMPOSE_PROJECT_NAME:-pulsesync}/persist:dev
+    pull_policy: never
     depends_on:
       kafka:
         condition: service_healthy
@@ -292,7 +300,8 @@ services:
     build:
       context: ..
       dockerfile: cmd/workers/Dockerfile
-    image: pulsesync/workers:dev
+    image: localhost/${COMPOSE_PROJECT_NAME:-pulsesync}/workers:dev
+    pull_policy: never
     depends_on:
       kafka:
         condition: service_healthy
@@ -344,7 +353,8 @@ services:
     build:
       context: ..
       dockerfile: cmd/alerts/Dockerfile
-    image: pulsesync/alerts:dev
+    image: localhost/${COMPOSE_PROJECT_NAME:-pulsesync}/alerts:dev
+    pull_policy: never
     depends_on:
       kafka:
         condition: service_healthy
@@ -408,7 +418,8 @@ services:
     build:
       context: ..
       dockerfile: cmd/api/Dockerfile
-    image: pulsesync/api:dev
+    image: localhost/${COMPOSE_PROJECT_NAME:-pulsesync}/api:dev
+    pull_policy: never
     depends_on:
       kafka:
         condition: service_healthy
