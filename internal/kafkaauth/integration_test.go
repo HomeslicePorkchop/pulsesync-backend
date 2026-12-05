@@ -19,6 +19,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/stacktest"
 )
 
 // The integration tests check, against the stack from `make up`, that Kafka
@@ -40,7 +41,7 @@ func integrationStack(t *testing.T) stack {
 			t.Skipf("%s isn't set: these tests need the stack from `make up`; run `make test-integration`", name)
 		}
 	}
-	return stack{brokers: strings.Split(brokers, ","), env: readEnvFile(t, envFile)}
+	return stack{brokers: strings.Split(brokers, ","), env: stacktest.ReadEnvFile(t, envFile)}
 }
 
 // client returns a client of the stack's brokers with opts.
@@ -273,11 +274,7 @@ func TestIntegrationAdminCantLogInOnClientListeners(t *testing.T) {
 	// The client goes on to the address EXTERNAL advertises, which is
 	// reachable in the container only if it's the port it listens on.
 	// Compose prefers the shell's KAFKA_HOST_PORT to infra/.env's.
-	port, ok := os.LookupEnv("KAFKA_HOST_PORT")
-	if !ok {
-		port = s.env["KAFKA_HOST_PORT"]
-	}
-	if port != "" && port != "9094" {
+	if port := stacktest.HostPort(s.env, "KAFKA_HOST_PORT", "9094"); port != "9094" {
 		t.Skipf("KAFKA_HOST_PORT is %s: EXTERNAL advertises a port the broker's container doesn't listen on", port)
 	}
 	// Not a skip: this is the only check of admin's access, and the stack
@@ -358,21 +355,4 @@ func firstFetchError(t *testing.T, cl *kgo.Client, wait time.Duration) error {
 		}
 	}
 	return nil
-}
-
-// readEnvFile parses KEY=value lines, ignoring comments and blank lines.
-func readEnvFile(t *testing.T, path string) map[string]string {
-	t.Helper()
-	b, err := os.ReadFile(path) //nolint:gosec // path from the environment
-	if err != nil {
-		t.Fatal(err)
-	}
-	env := map[string]string{}
-	for line := range strings.Lines(string(b)) {
-		line = strings.TrimSpace(line)
-		if k, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "#") {
-			env[k] = v
-		}
-	}
-	return env
 }

@@ -33,6 +33,7 @@ import (
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/promtest"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/stacktest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
 
@@ -75,7 +76,7 @@ func integrationStack(t *testing.T) stack {
 			t.Skipf("%s isn't set: these tests need the stack from `make up`; run `make test-integration`", name)
 		}
 	}
-	env := readEnvFile(t, envFile)
+	env := stacktest.ReadEnvFile(t, envFile)
 	setting := func(k, def string) string {
 		if v := os.Getenv(k); v != "" {
 			return v
@@ -89,7 +90,7 @@ func integrationStack(t *testing.T) stack {
 	dsn := (&url.URL{
 		Scheme:   "postgres",
 		User:     url.UserPassword(setting("POSTGRES_USER", ""), setting("POSTGRES_PASSWORD", "")),
-		Host:     "127.0.0.1:" + setting("POSTGRES_HOST_PORT", "5432"),
+		Host:     "127.0.0.1:" + stacktest.HostPort(env, "POSTGRES_HOST_PORT", "5432"),
 		Path:     setting("POSTGRES_DB", ""),
 		RawQuery: "sslmode=disable",
 	}).String()
@@ -110,23 +111,6 @@ func integrationStack(t *testing.T) stack {
 		redisAddr:        os.Getenv("WORKERS_TEST_REDIS_ADDR"), redisPassword: setting("REDIS_PASSWORD", ""),
 		env: env,
 	}
-}
-
-// readEnvFile parses KEY=value lines, ignoring comments and blank lines.
-func readEnvFile(t *testing.T, path string) map[string]string {
-	t.Helper()
-	b, err := os.ReadFile(path) //nolint:gosec // path from the environment
-	if err != nil {
-		t.Fatal(err)
-	}
-	env := map[string]string{}
-	for line := range strings.Lines(string(b)) {
-		line = strings.TrimSpace(line)
-		if k, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "#") {
-			env[k] = v
-		}
-	}
-	return env
 }
 
 // testPatient adds a patient no other test or simulator uses, in a ward of its

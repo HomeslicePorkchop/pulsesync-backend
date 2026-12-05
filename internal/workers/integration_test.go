@@ -23,6 +23,7 @@ import (
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/promtest"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/stacktest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
 
@@ -51,7 +52,7 @@ func integrationStack(t *testing.T) stack {
 			t.Skipf("%s isn't set: these tests need the stack from `make up`; run `make test-integration`", name)
 		}
 	}
-	env := readEnvFile(t, envFile)
+	env := stacktest.ReadEnvFile(t, envFile)
 	password := os.Getenv("REDIS_PASSWORD")
 	if password == "" {
 		password = env["REDIS_PASSWORD"]
@@ -68,23 +69,6 @@ func integrationStack(t *testing.T) stack {
 	}
 	t.Cleanup(kafka.Close)
 	return stack{brokers: strings.Split(brokers, ","), auth: auth, kafka: kafka, rdb: rdb, promURL: os.Getenv("TEST_PROMETHEUS_URL"), env: env}
-}
-
-// readEnvFile parses KEY=value lines, ignoring comments and blank lines.
-func readEnvFile(t *testing.T, path string) map[string]string {
-	t.Helper()
-	b, err := os.ReadFile(path) //nolint:gosec // path from the environment
-	if err != nil {
-		t.Fatal(err)
-	}
-	env := map[string]string{}
-	for line := range strings.Lines(string(b)) {
-		line = strings.TrimSpace(line)
-		if k, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "#") {
-			env[k] = v
-		}
-	}
-	return env
 }
 
 func (s stack) produce(t *testing.T, values ...[]byte) {

@@ -1,0 +1,146 @@
+// Package stacktest reads the settings of the stack from `make up` for the
+// integration tests the way compose does, so they reach the ports it
+// publishes with the credentials it uses (#130).
+package stacktest
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+)
+
+// HostPort returns the host port compose publishes for the setting key (e.g.
+// POSTGRES_HOST_PORT), as `${key:-def}` resolves it: the environment's value
+// if key is set there, otherwise env's (from ReadEnvFile); an empty value
+// means def, compose's default.
+func HostPort(env map[string]string, key, def string) string {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		v = env[key]
+	}
+	return cmp.Or(v, def)
+}
+
+// ReadEnvFile reads the settings in the env file at path (infra/.env) as
+// compose does: `export`, spaces around `=` (or `:`), single and double
+// quotes, quoted values over several lines, and comments after
+// " #" in unquoted values. Compose expands `$VAR` in unquoted and
+// double-quoted values and these tests don't, so a `$` there fails the test,
+// as does an unterminated quote, which compose refuses too.
+func ReadEnvFile(t testing.TB, path string) map[string]string {
+	t.Helper()
+	b, err := os.ReadFile(path) //nolint:gosec // path from the environment
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := parseEnv(string(b))
+	if err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	return env
+}
+
+func parseEnv(s string) (map[string]string, error) {
+	env := map[string]string{}
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	for i := 0; i < len(lines); i++ {
+		n := i + 1
+		line := strings.TrimLeft(lines[i], " \t")
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "export"); ok && rest != "" && (rest[0] == ' ' || rest[0] == '\t') {
+			line = strings.TrimLeft(rest, " \t")
+		}
+		sep := strings.IndexAny(line, "=:")
+		if sep < 0 {
+			continue // a bare name, which compose takes from the environment
+		}
+		key := strings.TrimRight(line[:sep], " \t")
+		v := strings.TrimLeft(line[sep+1:], " \t")
+		switch {
+		case v != "" && (v[0] == '\'' || v[0] == '"'):
+			q, body := v[0], v[1:]
+			end := closingQuote(body, q)
+			for end < 0 && i+1 < len(lines) {
+				i++
+				body += "\n" + lines[i]
+				end = closingQuote(body, q)
+			}
+			if end < 0 {
+				return nil, fmt.Errorf("line %d: %s has an unterminated quoted value", n, key)
+			}
+			// Anything after the closing quote, such as a comment, is ignored.
+			v = body[:end]
+			if q == '"' {
+				var err error
+				if v, err = unescape(v); err != nil {
+					return nil, fmt.Errorf("line %d: %s %w", n, key, err)
+				}
+			} else {
+				// The only escape in single quotes; `\\` stays as it is.
+				v = strings.ReplaceAll(v, `\'`, "'")
+			}
+		default:
+			if c := strings.Index(v, " #"); c >= 0 {
+				v = v[:c]
+			}
+			v = strings.TrimRight(v, " \t")
+			if strings.Contains(v, "$") {
+				return nil, fmt.Errorf("line %d: %s %w", n, key, errDollar)
+			}
+		}
+		env[key] = v
+	}
+	return env, nil
+}
+
+var errDollar = errors.New("has a $, which compose expands and these tests don't; single-quote the value if it's meant literally")
+
+// closingQuote returns the index in s of the quote q that ends a value, or -1.
+// Inside either quotes, a backslash escapes the next character.
+func closingQuote(s string, q byte) int {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case q:
+			return i
+		case '\\':
+			i++
+		}
+	}
+	return -1
+}
+
+// unescape undoes compose's escapes in a double-quoted value; any other
+// backslash is kept.
+func unescape(s string) (string, error) {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '$' {
+			return "", errDollar
+		}
+		if c != '\\' || i+1 == len(s) {
+			b.WriteByte(c)
+			continue
+		}
+		i++
+		switch s[i] {
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case '\\', '"', '$':
+			b.WriteByte(s[i])
+		default:
+			b.WriteByte('\\')
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String(), nil
+}
