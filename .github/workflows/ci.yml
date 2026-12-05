@@ -89,8 +89,11 @@ jobs:
         run: make proto-breaking BREAKING_AGAINST="$BREAKING_AGAINST"
 
   infra:
+    # Runs on the docker job's images: building all five here, at once on one
+    # runner, took 5-6 of the job's 10-14 minutes (#126).
+    needs: docker
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,6 +103,23 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: images
+          merge-multiple: true
+
+      # A rerun of only this job after the artifacts expire finds none.
+      - name: load the service images
+        run: |
+          shopt -s nullglob
+          tars=(images/*.tar)
+          if [ ${#tars[@]} -ne 5 ]; then
+            echo "found ${#tars[@]} of the docker job's 5 image artifacts; they may have expired, so re-run all jobs"
+            exit 1
+          fi
+          for f in "${tars[@]}"; do docker load -i "$f"; done
+
       # promtool check config (and so the rules), the rules' unit tests, and
       # amtool check-config (#110).
       - name: check Prometheus's rules and Alertmanager's config
@@ -107,10 +127,11 @@ jobs:
 
       # Starts every service, waits for all health checks, creates the Kafka
       # topics, applies the migrations, registers the simulated devices, then
-      # builds and starts the PulseSync services, then recreates Kong (#75);
-      # fails if any step fails.
+      # starts the PulseSync services from the loaded images, then recreates
+      # Kong (#75); fails if any step fails. With --pull never, a missing
+      # image fails here rather than being pulled from Docker Hub.
       - name: make up
-        run: make up
+        run: make up UP_BUILD="--no-build --pull never"
 
       - name: check topics and migrations
         run: |
@@ -165,12 +186,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep in sync with SERVICES in the Makefile.
+        # Keep in sync with SERVICES in the Makefile, the app profile in
+        # infra/docker-compose.yml and the count in infra's image loading.
         service: [ingest, persist, workers, alerts, api]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      # Tagged as docker-compose.yml names it, for the infra job to run.
       - name: docker build
-        run: docker build -f cmd/${{ matrix.service }}/Dockerfile -t pulsesync/${{ matrix.service }}:ci .
+        run: |
+          docker build -f cmd/${{ matrix.service }}/Dockerfile -t pulsesync/${{ matrix.service }}:dev .
+          docker save -o ${{ matrix.service }}.tar pulsesync/${{ matrix.service }}:dev
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.service }}
+          path: ${{ matrix.service }}.tar
+          if-no-files-found: error
+          retention-days: 7

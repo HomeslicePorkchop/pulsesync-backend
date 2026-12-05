@@ -5,6 +5,10 @@ COMPOSE  := docker compose -f infra/docker-compose.yml
 
 GOTESTFLAGS ?= -race
 
+# How make up gets the service images: built here by default. CI passes
+# "--no-build --pull never" to run the images its docker job built.
+UP_BUILD ?= --build
+
 # Simulated devices registered by seed-sim (see infra/seed-sim.sql).
 SIM_DEVICES ?= 100
 SIM_PREFIX  ?= sim
@@ -138,7 +142,7 @@ up:
 	$(COMPOSE) run --rm kafka-init
 	$(COMPOSE) run --rm migrate
 	$(MAKE) seed-sim
-	$(COMPOSE) --profile app up -d --build --wait --wait-timeout 120
+	$(COMPOSE) --profile app up -d $(UP_BUILD) --wait --wait-timeout 120
 # Kong came up above before ingest and api were up (or while they were
 # being replaced). After its lookups for them had failed for minutes, as
 # when the images are built from cold, Kong proxied to them but never
