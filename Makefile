@@ -15,13 +15,15 @@ STAFF_ROLE ?= clinician
 
 # Where test-integration finds the stack started by `make up`. Telemetry and
 # the API go through Kong; the fleet's API key is read from infra/.env by the
-# tests. Ingest's and persist's metrics are read through Prometheus, as no port
-# is published.
+# tests. The services' metrics are read through Prometheus, as no port is
+# published; its port follows PROMETHEUS_HOST_PORT as compose's does (#66):
+# from the environment if set and not empty, otherwise the last value in
+# infra/.env (where compose also accepts `export`, spaces, quotes and a
+# trailing comment; only a plain number is read, not `${VAR}`), otherwise 9090.
 INGEST_TEST_URL         ?= http://127.0.0.1:8000
-INGEST_TEST_PROMETHEUS_URL ?= http://127.0.0.1:9090
-PERSIST_TEST_PROMETHEUS_URL ?= http://127.0.0.1:9090
+PROMETHEUS_HOST_PORT    := $(or $(PROMETHEUS_HOST_PORT),$(shell sed -nE "s/^[[:space:]]*(export[[:space:]]+)?PROMETHEUS_HOST_PORT[[:space:]]*=[[:space:]]*[\"']?([0-9]+).*/\2/p" infra/.env 2>/dev/null | tail -n 1),9090)
+TEST_PROMETHEUS_URL     ?= http://127.0.0.1:$(PROMETHEUS_HOST_PORT)
 WORKERS_TEST_REDIS_ADDR ?= 127.0.0.1:6379
-WORKERS_TEST_PROMETHEUS_URL ?= http://127.0.0.1:9090
 KAFKA_TEST_BROKERS      ?= 127.0.0.1:9094
 # The CA of Kafka's TLS certificate, created by `make up`. The tests connect
 # as the user integration-tests, with KAFKA_TESTS_PASSWORD from infra/.env
@@ -52,9 +54,8 @@ test:
 
 ## test-integration: run the tests that need the stack from `make up` (real Kong, Kafka, Postgres, Redis, ingest, persist, workers, api and alerts)
 test-integration:
-	INGEST_TEST_URL=$(INGEST_TEST_URL) INGEST_TEST_PROMETHEUS_URL=$(INGEST_TEST_PROMETHEUS_URL) \
-		PERSIST_TEST_PROMETHEUS_URL=$(PERSIST_TEST_PROMETHEUS_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) \
-		WORKERS_TEST_PROMETHEUS_URL=$(WORKERS_TEST_PROMETHEUS_URL) \
+	INGEST_TEST_URL=$(INGEST_TEST_URL) TEST_PROMETHEUS_URL=$(TEST_PROMETHEUS_URL) \
+		WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) \
 		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) KAFKA_TEST_CA_FILE="$(KAFKA_TEST_CA_FILE)" API_TEST_URL=$(API_TEST_URL) INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
 		go test -count=1 -run Integration ./...
 
