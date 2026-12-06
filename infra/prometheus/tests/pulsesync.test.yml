@@ -583,6 +583,44 @@ tests:
         alertname: WorkersRedisRejecting
         exp_alerts: []
 
+  # The Redis replica stays down from 1m to 6m: unreplicated batches for 5
+  # minutes fire after 2, and stop when it's back.
+  - interval: 15s
+    input_series:
+      - series: 'workers_redis_unreplicated_batches_total{job="workers", instance="w1:9103"}'
+        values: '0x4 0+5x20 100x20'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: WorkersRedisUnreplicated
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: WorkersRedisUnreplicated
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Redis has no working replica"
+              description: "The workers have been committing batches without the Redis replica's confirmation for 2 minutes (0.3 batches a second), so the replica is down or not keeping up. Redis still works, but if the primary stops too, these batches' window samples are lost and no failover is possible."
+      - eval_time: 8m
+        alertname: WorkersRedisUnreplicated
+        exp_alerts: []
+
+  # A failover: the new primary has no replica for a minute, until the old
+  # one rejoins. That doesn't fire.
+  - interval: 15s
+    input_series:
+      - series: 'workers_redis_unreplicated_batches_total{job="workers", instance="w1:9103"}'
+        values: '0x4 0+5x4 20x40'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: WorkersRedisUnreplicated
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: WorkersRedisUnreplicated
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: WorkersRedisUnreplicated
+        exp_alerts: []
+
   # The services export these at 0 from the start, so the first one shows
   # as an increase. Stale threshold edits and other rejections don't fire.
   - interval: 15s

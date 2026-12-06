@@ -23,6 +23,7 @@ import (
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/promtest"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/redisconn/redisconntest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/stacktest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
@@ -57,11 +58,7 @@ func integrationStack(t *testing.T) stack {
 	if password == "" {
 		password = env["REDIS_PASSWORD"]
 	}
-	rdb := redis.NewClient(&redis.Options{Addr: redisAddr, Password: password})
-	t.Cleanup(func() { _ = rdb.Close() })
-	if err := rdb.Ping(t.Context()).Err(); err != nil {
-		t.Fatalf("connect to Redis: %v", err)
-	}
+	rdb := redisconntest.Primary(t, redisAddr, password)
 	auth := kafkaauthtest.Tests(t, env)
 	kafka, err := kgo.NewClient(append(auth, kgo.SeedBrokers(strings.Split(brokers, ",")...), kgo.DefaultProduceTopic(Topic))...)
 	if err != nil {
@@ -89,7 +86,10 @@ func (s stack) testPatient(t *testing.T) string {
 	t.Cleanup(func() {
 		ctx := context.Background()
 		_ = s.rdb.Del(ctx, key(patient, HeartRate), key(patient, SpO2), key(patient, Temperature)).Err()
-		if keys, err := s.rdb.Keys(ctx, "alert:{"+patient+"}:*").Result(); err == nil && len(keys) > 0 {
+		// SCAN, not KEYS: the tests' Redis user can't run @dangerous commands.
+		iter := s.rdb.Scan(ctx, 0, "alert:{"+patient+"}:*", 100).Iterator()
+		keys := slices.Collect(iter.Vals(ctx))
+		if iter.Err() == nil && len(keys) > 0 {
 			_ = s.rdb.Del(ctx, keys...).Err()
 		}
 	})
@@ -125,6 +125,25 @@ func (s stack) windowLen(t *testing.T, k string, want int64) int64 {
 			return n
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestIntegrationReplicaConfirmsWrites checks the stack's Redis replica
+// acknowledges the workers' replica barrier, so their batches are committed
+// only once the replica holds them, and that the barrier can read the
+// primary's replication ID as the services' Redis user (#139).
+func TestIntegrationReplicaConfirmsWrites(t *testing.T) {
+	s := integrationStack(t)
+	acked, id, err := probeReplica(t.Context(), s.rdb, replicaWaitTimeout)
+	if err != nil || acked < 1 || id == "" {
+		t.Fatalf("probeReplica() = %d, %q, %v; want at least one replica acknowledging and a replication ID", acked, id, err)
+	}
+	b, err := newReplicaBarrier(t.Context(), s.rdb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := b.check(t.Context()); r != replicaConfirmed || err != nil {
+		t.Errorf("check() = %v, %v; want confirmed", r, err)
 	}
 }
 

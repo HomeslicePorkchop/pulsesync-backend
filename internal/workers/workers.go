@@ -22,7 +22,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
-	"github.com/redis/go-redis/v9/maintnotifications"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/proto"
@@ -52,9 +51,9 @@ const (
 	// evaluation or alert publish, markSentTimeout one at marking alerts sent
 	// or reconnects announced, and commitTimeout one offset commit. They run
 	// without the service's context, so shutdown never abandons a batch half
-	// way; all six steps, a commit and the metrics server's shutdown (34 s)
-	// must fit in the compose stop_grace_period (45 s) with time left to
-	// leave the group.
+	// way; all six steps, the replica check (replicaCheckTimeout), a commit
+	// and the metrics server's shutdown (35.5 s) must fit in the compose
+	// stop_grace_period (45 s) with time left to leave the group.
 	stepTimeout     = 5 * time.Second
 	markSentTimeout = 2 * time.Second
 	commitTimeout   = 5 * time.Second
@@ -94,18 +93,9 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 	// go-redis logs through its own logger to stderr; send it through the
 	// service's logger like the standard log package (docs/logging.md).
 	redis.SetLogger(redisLogger{log})
-	rdb := redis.NewClient(&redis.Options{
-		Addr:                  cfg.RedisAddr,
-		Password:              string(cfg.RedisPassword),
-		ContextTimeoutEnabled: true,
-		// One batch is written at a time, alongside the closer and the
-		// heartbeat sweep.
-		PoolSize: 4,
-		// Skip CLIENT SETINFO and the maintenance notifications handshake,
-		// which only Redis Enterprise and Cloud use.
-		DisableIdentity:          true,
-		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
-	})
+	// One batch is written at a time, alongside the closer and the heartbeat
+	// sweep.
+	rdb := cfg.Redis.NewClient(4)
 	defer func() { _ = rdb.Close() }()
 	pingCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	err = rdb.Ping(pingCtx).Err()
@@ -202,6 +192,15 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 		markSent:   windows.markSent,
 		batchSize:  cfg.BatchSize, maxSkew: cfg.MaxSkew, stepTimeout: stepTimeout, now: time.Now, m: m, log: log,
 	}
+	if cfg.Redis.Replicated() {
+		seedCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		b, err := newReplicaBarrier(seedCtx, rdb)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("workers: redis: %w", err)
+		}
+		c.replica = b.check
+	}
 	consumeErr := make(chan error, 1)
 	go func() { consumeErr <- c.run(runCtx) }()
 	cl := &closer{
@@ -274,12 +273,15 @@ type groupClient interface {
 }
 
 type consumer struct {
-	kafka       groupClient
-	add         addFunc
-	rules       *rules
-	heartbeats  *heartbeats
-	publish     publishFunc
-	markSent    func(context.Context, []claim) error
+	kafka      groupClient
+	add        addFunc
+	rules      *rules
+	heartbeats *heartbeats
+	publish    publishFunc
+	markSent   func(context.Context, []claim) error
+	// replica, if set, checks that the Redis replica holds the batch's
+	// writes before it's committed (replicaBarrier.check).
+	replica     func(context.Context) (replicaResult, error)
 	batchSize   int
 	maxSkew     time.Duration
 	stepTimeout time.Duration
@@ -337,7 +339,7 @@ func (c *consumer) run(ctx context.Context) error {
 		start := time.Now()
 		now := c.now()
 		frames := c.decode(records, now)
-		if len(frames) > 0 && !c.process(ctx, frames, now) {
+		if len(frames) > 0 && !c.processReplicated(ctx, frames, now) {
 			return nil // shutting down; the batch is redelivered later
 		}
 		if failed {
@@ -379,6 +381,66 @@ func (c *consumer) decode(records []*kgo.Record, now time.Time) []*pulsesyncv1.T
 		frames = append(frames, f)
 	}
 	return frames
+}
+
+// processReplicated processes frames, then, if Redis has a replica, makes
+// sure it holds what was written before the batch is committed. If that
+// can't be told (the check failed, as when the primary stops mid-batch), or
+// the primary changed since the previous check, some writes may be lost in
+// the failover, so the batch is processed again, as a redelivery would be:
+// on the new primary, once there is one. It returns false only if ctx is
+// cancelled first.
+//
+// So one failover can make a batch be processed up to three times. If the
+// primary stops after the batch's writes, the check fails, the second
+// pass's check (on the new primary) reports the primary changed, and the
+// third is confirmed or unreplicated. If it stops during the writes, they
+// are retried until the new primary takes them, its check reports the
+// change, and the second pass is the last. That's harmless, as a
+// redelivered batch changes nothing; a check that reports the change can't
+// tell whether the pass's writes all reached the new primary.
+func (c *consumer) processReplicated(ctx context.Context, frames []*pulsesyncv1.TelemetryFrame, now time.Time) bool {
+	backoff := 100 * time.Millisecond
+	for attempt := 1; ; attempt++ {
+		if !c.process(ctx, frames, now) {
+			return false
+		}
+		if c.replica == nil {
+			return true
+		}
+		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), replicaCheckTimeout)
+		res, err := c.replica(checkCtx)
+		cancel()
+		switch res {
+		case replicaConfirmed:
+			return true
+		case replicaTimedOut:
+			c.m.unreplicated.Inc()
+			c.log.Warn("the Redis replica didn't confirm the batch's writes in time; committing without waiting for it for a while",
+				slog.Duration("timeout", replicaWaitTimeout), slog.Duration("for", replicaSkipFor), slog.Int("frames", len(frames)))
+			return true
+		case replicaSkipped:
+			c.m.unreplicated.Inc()
+			return true
+		case replicaPrimaryChanged:
+			// At shutdown, leave the batch for redelivery: another pass
+			// wouldn't fit in the stop budget.
+			if ctx.Err() != nil {
+				return false
+			}
+			// Straight away: the new primary is up.
+			c.log.Warn("the Redis primary changed during the batch; writing it again", slog.Int("attempt", attempt), slog.Int("frames", len(frames)))
+			continue
+		}
+		c.m.redisFailed(err)
+		c.log.Warn("replica check failed; writing the batch again", slog.Any("error", err), slog.Int("attempt", attempt), slog.Int("frames", len(frames)))
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(backoff):
+		}
+		backoff = min(2*backoff, maxBackoff)
+	}
 }
 
 // process writes frames to the windows, records their devices' heartbeats,

@@ -23,7 +23,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
-	"github.com/redis/go-redis/v9/maintnotifications"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"golang.org/x/oauth2"
@@ -100,14 +99,7 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 	}
 
 	redis.SetLogger(redisLogger{log})
-	rdb := redis.NewClient(&redis.Options{
-		Addr:                     cfg.RedisAddr,
-		Password:                 string(cfg.RedisPassword),
-		ContextTimeoutEnabled:    true,
-		PoolSize:                 2,
-		DisableIdentity:          true,
-		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
-	})
+	rdb := cfg.Redis.NewClient(2)
 	defer func() { _ = rdb.Close() }()
 	pingCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	err = rdb.Ping(pingCtx).Err()

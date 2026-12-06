@@ -10,6 +10,7 @@ import (
 
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/redisconn"
 )
 
 // Config holds the stream workers' own settings, read from the environment.
@@ -26,10 +27,10 @@ type Config struct {
 	// Group is the Kafka consumer group (WORKERS_GROUP). Every worker in the
 	// group shares the telemetry partitions.
 	Group string
-	// RedisAddr is the Redis server's host:port (REDIS_ADDR).
-	RedisAddr string
-	// RedisPassword is Redis's password (REDIS_PASSWORD). It never prints.
-	RedisPassword config.Secret
+	// Redis is how to reach Redis (REDIS_ADDR, REDIS_USERNAME,
+	// REDIS_PASSWORD, REDIS_TLS_CA_FILE, REDIS_SENTINEL_ADDRS,
+	// REDIS_SENTINEL_MASTER).
+	Redis redisconn.Config
 	// BatchSize is the most frames handled per poll (WORKERS_BATCH_SIZE).
 	BatchSize int
 	// Window is how much history each patient's window keeps
@@ -79,20 +80,18 @@ type Config struct {
 // LoadConfig reads the workers' settings.
 func LoadConfig() (Config, error) {
 	cfg := Config{
-		MetricsAddr:   env("WORKERS_METRICS_ADDR", ":9103"),
-		KafkaBrokers:  strings.Split(env("KAFKA_BROKERS", "kafka-1:9092,kafka-2:9092,kafka-3:9092"), ","),
-		Group:         env("WORKERS_GROUP", "workers"),
-		RedisAddr:     env("REDIS_ADDR", "redis:6379"),
-		RedisPassword: config.Secret(os.Getenv("REDIS_PASSWORD")),
-		DatabaseURL:   config.Secret(os.Getenv("DATABASE_URL")),
+		MetricsAddr:  env("WORKERS_METRICS_ADDR", ":9103"),
+		KafkaBrokers: strings.Split(env("KAFKA_BROKERS", "kafka-1:9092,kafka-2:9092,kafka-3:9092"), ","),
+		Group:        env("WORKERS_GROUP", "workers"),
+		DatabaseURL:  config.Secret(os.Getenv("DATABASE_URL")),
 	}
-	if len(cfg.RedisPassword) == 0 {
-		return Config{}, errors.New("workers: REDIS_PASSWORD is required")
+	var err error
+	if cfg.Redis, err = redisconn.LoadConfig(); err != nil {
+		return Config{}, fmt.Errorf("workers: %w", err)
 	}
 	if len(cfg.DatabaseURL) == 0 {
 		return Config{}, errors.New("workers: DATABASE_URL is required")
 	}
-	var err error
 	if cfg.Kafka, err = kafkaauth.LoadConfig(); err != nil {
 		return Config{}, fmt.Errorf("workers: %w", err)
 	}
