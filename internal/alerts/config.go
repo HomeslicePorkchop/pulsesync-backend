@@ -46,6 +46,12 @@ type Config struct {
 	// are consumed and deduplicated, and each push is logged and counted
 	// instead of sent.
 	CredentialsFile string
+	// UseADC takes FCM access tokens from Google's application default
+	// credentials instead of a key file (FCM_CREDENTIALS=adc, #146): on GCP,
+	// the VM's attached service account, through the metadata server. It
+	// must be asked for: on a developer's machine ADC can find their own
+	// gcloud login, which mustn't be used without anyone noticing.
+	UseADC bool
 	// FCMEndpoint is FCM's base URL (FCM_ENDPOINT), changed only for tests.
 	// Requests carry the service account's access token, so it must be
 	// https, or http only to a loopback address.
@@ -90,6 +96,13 @@ func LoadConfig() (Config, error) {
 		return Config{}, errors.New("alerts: DATABASE_URL is required")
 	case cfg.FirebaseProjectID == "":
 		return Config{}, errors.New("alerts: FIREBASE_PROJECT_ID is required")
+	}
+	switch v := strings.TrimSpace(os.Getenv("FCM_CREDENTIALS")); v {
+	case "":
+	case "adc":
+		cfg.UseADC = true
+	default:
+		return Config{}, fmt.Errorf("alerts: FCM_CREDENTIALS must be empty (use FCM_CREDENTIALS_FILE's key, or run dry) or adc, got %q", v)
 	}
 	var err error
 	if cfg.Kafka, err = kafkaauth.LoadConfig(); err != nil {

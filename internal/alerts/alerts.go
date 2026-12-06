@@ -245,9 +245,10 @@ func newKafkaClient(brokers []string, group, topic string, commits *kafkagroup.C
 			kgo.OnPartitionsLost(commits.Revoked))...)
 }
 
-// newSender returns the FCM client for cfg's service account key, or a dry
-// run that logs each push if there's none. A key that's set but unusable, or
-// belongs to another Firebase project, stops the service: silently not
+// newSender returns the FCM client for cfg's service account key, or for the
+// application default credentials with FCM_CREDENTIALS=adc, or a dry run that
+// logs each push if there's neither. Credentials that are set but unusable,
+// or belong to another Firebase project, stop the service: silently not
 // pushing alerts would be worse.
 func newSender(ctx context.Context, cfg Config, m *metrics, log *slog.Logger) (sender, error) {
 	var key []byte
@@ -258,9 +259,15 @@ func newSender(ctx context.Context, cfg Config, m *metrics, log *slog.Logger) (s
 			return nil, fmt.Errorf("alerts: read FCM_CREDENTIALS_FILE (it must be readable by the service's user): %w", err)
 		}
 	}
-	if len(strings.TrimSpace(string(key))) == 0 {
+	// Compose always sets FCM_CREDENTIALS_FILE, to /dev/null without a key,
+	// so only a key in it counts as set.
+	hasKey := len(strings.TrimSpace(string(key))) != 0
+	if cfg.UseADC && hasKey {
+		return nil, errors.New("alerts: set FCM_CREDENTIALS=adc or a key in FCM_CREDENTIALS_FILE, not both")
+	}
+	if !cfg.UseADC && !hasKey {
 		m.dryRun.Set(1)
-		log.Warn("no Firebase service account key (FCM_CREDENTIALS_FILE): dry run, pushes are logged, not sent")
+		log.Warn("no Firebase service account key (FCM_CREDENTIALS_FILE) and FCM_CREDENTIALS isn't adc: dry run, pushes are logged, not sent")
 		return dryRun{sent: func(_ recipients.Recipient, msg message) {
 			m.pushes.WithLabelValues("dry_run").Inc()
 			log.Info("push not sent (dry run)", slog.String("alert_id", msg.alertID), slog.String("severity", severityLabel(msg.severity)))
@@ -268,22 +275,42 @@ func newSender(ctx context.Context, cfg Config, m *metrics, log *slog.Logger) (s
 	}
 	// The token source fetches access tokens with the client in this
 	// context; without one it would use http.DefaultClient, with no timeout.
+	// (The metadata server's token source uses its own client, with no
+	// context: tokenWithin and each push's deadline bound how long a fetch is
+	// waited for, not the fetch itself.)
 	tokenCtx := context.WithValue(context.WithoutCancel(ctx), oauth2.HTTPClient, &http.Client{Timeout: stepTimeout})
-	creds, err := google.CredentialsFromJSONWithType(tokenCtx, key, google.ServiceAccount, fcmScope)
-	if err != nil {
-		// The error can quote the file; say only what's wrong with it.
-		return nil, errors.New("alerts: FCM_CREDENTIALS_FILE isn't a service account key")
+	what := "the service account key"
+	var creds *google.Credentials
+	if cfg.UseADC {
+		what = "the application default credentials"
+		var err error
+		if creds, err = adcCredentials(ctx, tokenCtx); err != nil {
+			return nil, err
+		}
+		source := "the metadata server's service account"
+		if creds.JSON != nil {
+			source = "a service account key from GOOGLE_APPLICATION_CREDENTIALS or gcloud's well-known file"
+		}
+		log.Info("FCM access tokens come from the application default credentials (FCM_CREDENTIALS=adc)", slog.String("source", source))
+	} else {
+		var err error
+		creds, err = google.CredentialsFromJSONWithType(tokenCtx, key, google.ServiceAccount, fcmScope)
+		if err != nil {
+			// The error can quote the file; say only what's wrong with it.
+			return nil, errors.New("alerts: FCM_CREDENTIALS_FILE isn't a service account key")
+		}
 	}
 	if creds.ProjectID != cfg.FirebaseProjectID {
-		return nil, fmt.Errorf("alerts: the service account key is for project %q, not FIREBASE_PROJECT_ID %q", creds.ProjectID, cfg.FirebaseProjectID)
+		return nil, fmt.Errorf("alerts: %s are for project %q, not FIREBASE_PROJECT_ID %q", what, creds.ProjectID, cfg.FirebaseProjectID)
 	}
-	// A key Google refuses (a 4xx: revoked, or its account deleted) stops
-	// the service now rather than at the first alert. If Google can't be
-	// reached or has an error of its own, start anyway: pushes are retried,
-	// and fail the health check if the key is refused.
+	// Credentials Google refuses (a 4xx: a revoked key, its account deleted,
+	// or no service account attached to the VM) stop the service now rather
+	// than at the first alert. If Google can't be reached or has an error of
+	// its own, start anyway: pushes are retried, and fail the health check
+	// if the credentials are refused.
 	if _, err := tokenWithin(ctx, creds.TokenSource); err != nil {
 		if _, refused := keyRefused(err); refused {
-			return nil, fmt.Errorf("alerts: Google refused the service account key: %w", err)
+			return nil, fmt.Errorf("alerts: Google refused %s: %w", what, err)
 		}
 		log.Warn("couldn't fetch an access token for FCM yet; pushes will retry", slog.Any("error", err))
 	}

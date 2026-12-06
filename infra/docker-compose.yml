@@ -378,6 +378,9 @@ services:
       FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-pulsesync-48c25}
       # The key mounted below; an empty file (no key set) means dry run.
       FCM_CREDENTIALS_FILE: /run/secrets/fcm-service-account.json
+      # adc: tokens from the GCP VM's service account instead of a key
+      # (#146); see infra/README.md. Not with a key in FCM_CREDENTIALS_FILE.
+      FCM_CREDENTIALS: ${FCM_CREDENTIALS:-}
       FCM_ENDPOINT: ${FCM_ENDPOINT:-https://fcm.googleapis.com}
       # Must match the workers': alerts detected longer ago than it plus a
       # minute aren't pushed (#119).

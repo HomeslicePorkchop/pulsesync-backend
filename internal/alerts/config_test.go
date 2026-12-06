@@ -1,6 +1,7 @@
 package alerts
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -44,6 +45,33 @@ func TestMaxAlertAge(t *testing.T) {
 		if err != nil || cfg.MaxAlertAge() != want {
 			t.Errorf("ALERTS_ALERT_RENOTIFY=%q: max age %v, %v; want %v", v, cfg.MaxAlertAge(), err, want)
 		}
+	}
+}
+
+// TestFCMCredentialsSetting checks application default credentials are used
+// only when FCM_CREDENTIALS=adc asks for them (#146), and any other value is
+// refused rather than taken as no.
+func TestFCMCredentialsSetting(t *testing.T) {
+	for _, tc := range []struct{ v, want string }{
+		{"", "key file"}, {" adc ", "adc"}, {"ADC", "error"}, {"true", "error"}, {"file", "error"},
+	} {
+		t.Run(fmt.Sprintf("%q", tc.v), func(t *testing.T) {
+			v, want := tc.v, tc.want
+			t.Setenv("REDIS_PASSWORD", "x")
+			t.Setenv("DATABASE_URL", "postgres://x")
+			t.Setenv("FIREBASE_PROJECT_ID", "p")
+			t.Setenv("KAFKA_SASL_USERNAME", "alerts")
+			t.Setenv("KAFKA_SASL_PASSWORD", "x")
+			t.Setenv("KAFKA_TLS_CA_FILE", "/ca.pem")
+			t.Setenv("FCM_CREDENTIALS", v)
+			cfg, err := LoadConfig()
+			switch {
+			case want == "error" && err == nil:
+				t.Errorf("FCM_CREDENTIALS=%q: no error", v)
+			case want != "error" && (err != nil || cfg.UseADC != (want == "adc")):
+				t.Errorf("FCM_CREDENTIALS=%q: UseADC %v, %v; want %s", v, cfg.UseADC, err, want)
+			}
+		})
 	}
 }
 
