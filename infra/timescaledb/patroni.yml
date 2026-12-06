@@ -71,18 +71,31 @@ postgresql:
   listen: 0.0.0.0:5432
   data_dir: /home/postgres/pgdata/data
   pgpass: /tmp/pgpass
+  # Patroni's own connections to its node go through the socket, so they need
+  # no certificate for the node's address.
+  use_unix_socket: true
   parameters:
     shared_preload_libraries: timescaledb
     # The image reports usage telemetry to Timescale by default (#78).
     timescaledb.telemetry_level: "off"
-  # As the single node's image had: no password over the container's own
-  # socket, a password (SCRAM) over the network.
+    # TLS for every connection over the network (#167): the node's own key
+    # and certificate (infra/pg-tls/<node>/, put in place by start.sh), its
+    # key opened with POSTGRES_TLS_KEY_PASSWORD, from compose's secret.
+    ssl: "on"
+    ssl_cert_file: /home/postgres/tls/postgres.crt
+    ssl_key_file: /home/postgres/tls/postgres.key
+    ssl_passphrase_command: cat /run/secrets/postgres_tls_key_password
+    ssl_passphrase_command_supports_reload: "on"
+    ssl_min_protocol_version: TLSv1.2
+  # No password over the container's own socket; over the network, TLS and a
+  # password (SCRAM), or nothing: a connection without TLS matches no line,
+  # so it's refused (#167).
   pg_hba:
     - local all all trust
-    - host replication replicator all scram-sha-256
+    - hostssl replication replicator all scram-sha-256
     # replicator is for streaming only, not for reading the databases.
     - host all replicator all reject
-    - host all all all scram-sha-256
-  # The superuser (POSTGRES_USER, which the services use) and the replicator
-  # user, with their passwords, come from PATRONI_SUPERUSER_* and
-  # PATRONI_REPLICATION_*.
+    - hostssl all all all scram-sha-256
+  # The superuser (POSTGRES_USER, for migrate, db-init and the psql targets)
+  # and the replicator user, with their passwords and TLS settings, come from
+  # PATRONI_SUPERUSER_* and PATRONI_REPLICATION_*.

@@ -148,6 +148,7 @@ func (s stack) metric(t *testing.T, sample string) float64 {
 // last (the highest-numbered sim-dev-N), and its patient.
 func lastSimDevice(t *testing.T, s stack) (device, patient string) {
 	t.Helper()
+	stacktest.RequirePostgresCA(t)
 	// Never printed: it carries the password.
 	dsn := stacktest.PostgresDSN(s.env, s.setting("POSTGRES_USER"), s.setting("POSTGRES_PASSWORD"), s.setting("POSTGRES_DB"))
 	db, err := pgx.Connect(t.Context(), dsn)

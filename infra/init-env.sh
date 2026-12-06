@@ -3,8 +3,9 @@
 # "generate" placeholder with a random value. An existing file is kept, its
 # permissions are tightened, and any generated setting added to .env.example
 # since it was created is appended with a new random value. Then creates the
-# TLS certificates for Kafka in kafka-tls/ (#79) and for Redis in redis-tls/
-# (#139) if they're missing or about to expire.
+# TLS certificates for Kafka in kafka-tls/ (#79), for Redis in redis-tls/
+# (#139) and for TimescaleDB in pg-tls/ (#167) if they're missing or about to
+# expire.
 #
 # The data volumes remember the credentials and Kafka cluster ID they were
 # created with, so if you delete .env, wipe the volumes too (see README.md).
@@ -296,6 +297,13 @@ certs kafka-tls kafka Kafka DNS:kafka-1,DNS:kafka-2,DNS:kafka-3 \
 # REDIS_TLS_SANS's names.
 certs redis-tls redis Redis "" REDIS_TLS_SANS DNS:localhost,IP:127.0.0.1 REDIS_TLS_KEY_PASSWORD \
 	"redis redis-replica redis-sentinel-1 redis-sentinel-2 redis-sentinel-3" "redis redis-replica"
+# A key and certificate per TimescaleDB node (#167). Both are published, so
+# both get POSTGRES_TLS_SANS's names. The key's password is checked as the
+# Redis ones are: the keys are encrypted with it as written here, and compose
+# gives the nodes it (as a secret) as it reads it, so the two must agree.
+_pg_tls_key_hash=$(redis_secret_hash POSTGRES_TLS_KEY_PASSWORD)
+certs pg-tls postgres TimescaleDB "" POSTGRES_TLS_SANS DNS:localhost,IP:127.0.0.1 POSTGRES_TLS_KEY_PASSWORD \
+	"timescaledb-1 timescaledb-2" "timescaledb-1 timescaledb-2"
 
 # The hash of the CA's file, in its own file: everything that trusts the
 # Redis CA loads it (the Redis containers and the services), so new
@@ -320,6 +328,14 @@ h_ca=$(openssl dgst -sha256 -r <redis-tls/ca.pem | cut -d ' ' -f 1)
 chmod 644 "$tmp/ca.env"
 mv "$tmp/users.env" redis-tls/users.env
 mv "$tmp/ca.env" redis-tls/ca.env
+
+# Likewise the TimescaleDB CA's hash (#167), loaded by everything that
+# mounts pg-tls/ca.pem.
+printf '%s\n' \
+	"# Written by infra/init-env.sh on every run; don't edit (#167)." \
+	"POSTGRES_TLS_CA_SHA256=$(openssl dgst -sha256 -r <pg-tls/ca.pem | cut -d ' ' -f 1)" >"$tmp/pg-ca.env"
+chmod 644 "$tmp/pg-ca.env"
+mv "$tmp/pg-ca.env" pg-tls/ca.env
 
 # A running server still serves the old certificate, which the new CA doesn't
 # trust, so stop here rather than let `make up` fail on a healthcheck.

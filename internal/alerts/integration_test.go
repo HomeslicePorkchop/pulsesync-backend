@@ -50,6 +50,11 @@ type stack struct {
 	adm   *kadm.Client
 	rdb   *redis.Client
 	db    *pgxpool.Pool
+	// svcDB logs in as the alerts service's own user, with only its
+	// privileges (#167), for the service's code the tests run, so a grant
+	// missing from infra/timescaledb/db-init.sh fails them; db is the
+	// superuser's, for the tests' own fixtures and checks.
+	svcDB *pgxpool.Pool
 }
 
 func integrationStack(t *testing.T) stack {
@@ -78,6 +83,7 @@ func integrationStackOn(t *testing.T, topic string) stack {
 		return def
 	}
 	rdb := redisconntest.Primary(t, redisAddr, setting("REDIS_PASSWORD", ""))
+	stacktest.RequirePostgresCA(t)
 	// Never printed: it carries the password.
 	dsn := stacktest.PostgresDSN(env, setting("POSTGRES_USER", ""), setting("POSTGRES_PASSWORD", ""), setting("POSTGRES_DB", ""))
 	db, err := pgxpool.New(t.Context(), dsn)
@@ -85,6 +91,11 @@ func integrationStackOn(t *testing.T, topic string) stack {
 		t.Fatal("connect to TimescaleDB failed")
 	}
 	t.Cleanup(db.Close)
+	svcDB, err := pgxpool.New(t.Context(), stacktest.PostgresDSN(env, "pulsesync_alerts", setting("POSTGRES_ALERTS_PASSWORD", ""), setting("POSTGRES_DB", "")))
+	if err != nil {
+		t.Fatal("connect to TimescaleDB as pulsesync_alerts failed")
+	}
+	t.Cleanup(svcDB.Close)
 	// The tests use a topic of their own, so the alerts container (started
 	// by `make up`) and other packages' tests never see their alerts, and
 	// they never see anyone else's.
@@ -107,7 +118,7 @@ func integrationStackOn(t *testing.T, topic string) stack {
 		}
 		t.Cleanup(func() { _, _ = adm.DeleteTopics(context.Background(), topic) })
 	}
-	return stack{brokers: strings.Split(brokers, ","), auth: auth, topic: topic, kafka: kafka, adm: adm, rdb: rdb, db: db}
+	return stack{brokers: strings.Split(brokers, ","), auth: auth, topic: topic, kafka: kafka, adm: adm, rdb: rdb, db: db, svcDB: svcDB}
 }
 
 // exec runs SQL the test needs, failing on error.
@@ -295,8 +306,8 @@ func (s stack) runConsumer(t *testing.T, group string, dedupe redisDedupe, fcmUR
 		kafka: kafka, commits: commits, batchSize: 100, batchBudget: budget, m: m, log: slog.New(slog.DiscardHandler),
 		d: &dispatcher{
 			dedupe:     dedupe,
-			recipients: recipients.New(s.db),
-			hops:       pgHops{pool: s.db},
+			recipients: recipients.New(s.svcDB),
+			hops:       pgHops{pool: s.svcDB},
 			sender:     &fcmClient{http: http.DefaultClient, endpoint: fcmURL, project: "it-project"},
 			fcmDown:    &atomic.Bool{}, pushDeadline: pushDeadline,
 			maxAge: Config{AlertRenotify: 5 * time.Minute}.MaxAlertAge(),
@@ -766,7 +777,7 @@ func TestIntegrationStaleTokensArePurged(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
-		purgeStaleTokens(ctx, recipients.New(s.db), time.Hour, m, slog.New(slog.DiscardHandler))
+		purgeStaleTokens(ctx, recipients.New(s.svcDB), time.Hour, m, slog.New(slog.DiscardHandler))
 		close(done)
 	}()
 	t.Cleanup(func() { cancel(); <-done })

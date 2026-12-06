@@ -79,7 +79,7 @@ func TestIntegrationFCMRegistry(t *testing.T) {
 	p2, w2, _ := s.testPatient(t)
 	alice, bob := s.testStaff(t), s.testStaff(t)
 	srv := s.apiServerFor(t, fixedStaff{alice: viewer, bob: clinician})
-	reg := recipients.New(s.db)
+	reg := recipients.New(s.alertsDB)
 	phone, browser, bobPhone := testToken("phone"), testToken("browser"), testToken("bob")
 
 	// Alice follows p1 on two devices; Bob follows p2's ward.

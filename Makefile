@@ -45,6 +45,8 @@ WORKERS_TEST_REDIS_ADDR ?= 127.0.0.1:$(redis_port),127.0.0.1:$(redis_replica_por
 # The CA of the Redis servers' TLS certificate, created by `make up`. The
 # tests connect as the user pulsesync, with REDIS_PASSWORD from infra/.env.
 REDIS_TEST_CA_FILE      ?= $(CURDIR)/infra/redis-tls/ca.pem
+# The CA of TimescaleDB's TLS certificates, created by `make up` (#167).
+POSTGRES_TEST_CA_FILE   ?= $(CURDIR)/infra/pg-tls/ca.pem
 KAFKA_TEST_BROKERS      ?= 127.0.0.1:$(kafka_1_port),127.0.0.1:$(kafka_2_port),127.0.0.1:$(kafka_3_port)
 # The CA of Kafka's TLS certificate, created by `make up`. The tests connect
 # as the user integration-tests, with KAFKA_TESTS_PASSWORD from infra/.env
@@ -126,7 +128,7 @@ test:
 ## test-integration: run the tests that need the stack from `make up` (real Kong, Kafka, Postgres, Redis, ingest, persist, workers, api and alerts)
 test-integration:
 	INGEST_TEST_URL=$(INGEST_TEST_URL) TEST_PROMETHEUS_URL=$(TEST_PROMETHEUS_URL) \
-		WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) REDIS_TEST_CA_FILE="$(REDIS_TEST_CA_FILE)" \
+		WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) REDIS_TEST_CA_FILE="$(REDIS_TEST_CA_FILE)" POSTGRES_TEST_CA_FILE="$(POSTGRES_TEST_CA_FILE)" \
 		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) KAFKA_TEST_CA_FILE="$(KAFKA_TEST_CA_FILE)" API_TEST_URL=$(API_TEST_URL) INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
 		go test -count=1 -run Integration ./...
 
@@ -137,13 +139,13 @@ test-integration:
 # all three, about 2 hours 35 minutes in all; a healthy run takes about 14
 # minutes.
 test-failover:
-	INGEST_TEST_URL=$(INGEST_TEST_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) REDIS_TEST_CA_FILE="$(REDIS_TEST_CA_FILE)" \
+	INGEST_TEST_URL=$(INGEST_TEST_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) REDIS_TEST_CA_FILE="$(REDIS_TEST_CA_FILE)" POSTGRES_TEST_CA_FILE="$(POSTGRES_TEST_CA_FILE)" \
 		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) KAFKA_TEST_CA_FILE="$(KAFKA_TEST_CA_FILE)" INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
 		go test -count=1 -v -timeout 180m -run Failover ./internal/failover/
 
 ## test-db-failover: kill, then freeze, the TimescaleDB primary of the stack from `make up` under load, check the standby takes over, nothing stored is lost, threshold edits reach the workers, and the old primary rejoins, printing the failover time; then check the primary keeps running with etcd's quorum lost (#140; stops and starts containers, so not alongside other tests)
 test-db-failover:
-	INGEST_TEST_URL=$(INGEST_TEST_URL) TEST_PROMETHEUS_URL=$(TEST_PROMETHEUS_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) REDIS_TEST_CA_FILE="$(REDIS_TEST_CA_FILE)" \
+	INGEST_TEST_URL=$(INGEST_TEST_URL) TEST_PROMETHEUS_URL=$(TEST_PROMETHEUS_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) REDIS_TEST_CA_FILE="$(REDIS_TEST_CA_FILE)" POSTGRES_TEST_CA_FILE="$(POSTGRES_TEST_CA_FILE)" \
 		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) KAFKA_TEST_CA_FILE="$(KAFKA_TEST_CA_FILE)" INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
 		go test -count=1 -v -timeout 20m -run "Failover|Failsafe" ./internal/dbfailover/
 
@@ -234,6 +236,7 @@ up:
 	$(COMPOSE) up -d --wait --wait-timeout 180
 	$(COMPOSE) run --rm kafka-init
 	$(COMPOSE) run --rm migrate
+	$(COMPOSE) run --rm db-init
 	$(MAKE) seed-sim
 	$(COMPOSE) --profile app up -d $(UP_BUILD) --wait --wait-timeout 120
 # Kong came up above before ingest and api were up (or while they were

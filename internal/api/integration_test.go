@@ -43,9 +43,13 @@ import (
 // key, and check the api container answers. Run them with
 // `make test-integration`; they're skipped otherwise.
 type stack struct {
-	db      *pgxpool.Pool
-	dsn     string
-	brokers []string
+	// db is the superuser's, for the tests' own fixtures and checks.
+	// apiDB logs in as the api's user and alertsDB as the alert service's,
+	// with only their privileges (#167), for the code they run, so a grant
+	// missing from infra/timescaledb/db-init.sh fails these tests.
+	db, apiDB, alertsDB *pgxpool.Pool
+	dsn                 string
+	brokers             []string
 	// auth connects to Kafka as the integration tests' user, apiAuth as the API.
 	auth, apiAuth []kgo.Opt
 	kafka         *kgo.Client
@@ -87,6 +91,7 @@ func integrationStack(t *testing.T) stack {
 		}
 		return def
 	}
+	stacktest.RequirePostgresCA(t)
 	// Never printed: it carries the password.
 	dsn := stacktest.PostgresDSN(env, setting("POSTGRES_USER", ""), setting("POSTGRES_PASSWORD", ""), setting("POSTGRES_DB", ""))
 	db, err := pgxpool.New(t.Context(), dsn)
@@ -94,13 +99,22 @@ func integrationStack(t *testing.T) stack {
 		t.Fatal("connect to TimescaleDB failed")
 	}
 	t.Cleanup(db.Close)
+	role := func(user, passwordKey string) *pgxpool.Pool {
+		pool, err := pgxpool.New(t.Context(), stacktest.PostgresDSN(env, user, setting(passwordKey, ""), setting("POSTGRES_DB", "")))
+		if err != nil {
+			t.Fatalf("connect to TimescaleDB as %s failed", user)
+		}
+		t.Cleanup(pool.Close)
+		return pool
+	}
+	apiDB, alertsDB := role("pulsesync_api", "POSTGRES_API_PASSWORD"), role("pulsesync_alerts", "POSTGRES_ALERTS_PASSWORD")
 	auth := kafkaauthtest.Tests(t, env)
 	kafka, err := kgo.NewClient(append(auth, kgo.SeedBrokers(strings.Split(brokers, ",")...))...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(kafka.Close)
-	return stack{db: db, dsn: dsn, brokers: strings.Split(brokers, ","), auth: auth, apiAuth: kafkaauthtest.Opts(t, env, "api", "KAFKA_API_PASSWORD"), kafka: kafka, apiURL: os.Getenv("API_TEST_URL"), fleetKey: env["SIM_FLEET_API_KEY"],
+	return stack{db: db, apiDB: apiDB, alertsDB: alertsDB, dsn: dsn, brokers: strings.Split(brokers, ","), auth: auth, apiAuth: kafkaauthtest.Opts(t, env, "api", "KAFKA_API_PASSWORD"), kafka: kafka, apiURL: os.Getenv("API_TEST_URL"), fleetKey: env["SIM_FLEET_API_KEY"],
 		dashboardOrigins: strings.Split(setting("DASHBOARD_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"), ","),
 		liveOrigins:      strings.Split(setting("API_LIVE_ORIGINS", "localhost:5173,127.0.0.1:5173"), ","),
 		redisAddr:        os.Getenv("WORKERS_TEST_REDIS_ADDR"), redisPassword: setting("REDIS_PASSWORD", ""),
@@ -145,7 +159,7 @@ func (s stack) apiServerFor(t *testing.T, staff fixedStaff) *httptest.Server {
 	t.Helper()
 	m := newMetrics()
 	log := slog.New(slog.DiscardHandler)
-	st := newStore(s.db)
+	st := newStore(s.apiDB)
 	h := newHub(m, testLookback)
 	if err := h.refreshDirectory(t.Context(), st); err != nil {
 		t.Fatal(err)
@@ -1219,7 +1233,7 @@ func TestIntegrationHistoryByReceiptBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	points, err := newStore(s.db).history(t.Context(), patient, to.Add(-time.Minute), to, time.Hour, true, skew)
+	points, err := newStore(s.apiDB).history(t.Context(), patient, to.Add(-time.Minute), to, time.Hour, true, skew)
 	if err != nil {
 		t.Fatal(err)
 	}

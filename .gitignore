@@ -62,3 +62,5 @@ gen/dart/pubspec.lock
 /infra/kafka-tls/
 # Redis TLS certificates created by infra/init-env.sh (#139).
 /infra/redis-tls/
+# TimescaleDB TLS certificates created by infra/init-env.sh (#167).
+/infra/pg-tls/
