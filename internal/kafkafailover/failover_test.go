@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/redis/go-redis/v9"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/proto"
@@ -24,6 +23,7 @@ import (
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/redisconn/redisconntest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/stacktest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
@@ -137,13 +137,15 @@ func failoverStack(t *testing.T) *stack {
 
 	// The critical frames open alert conditions in the workers' Redis, which
 	// would suppress a rerun's alerts for a minute.
-	rdb := redis.NewClient(&redis.Options{Addr: redisAddr, Password: s.setting("REDIS_PASSWORD")})
-	t.Cleanup(func() { _ = rdb.Close() })
+	// redisAddr lists both Redis servers; this finds the primary (#139).
+	rdb := redisconntest.Primary(t, redisAddr, s.setting("REDIS_PASSWORD"))
 	t.Cleanup(func() {
 		ctx := context.Background()
 		for _, c := range s.critical {
-			keys, err := rdb.Keys(ctx, "alert:{"+c[1]+"}:*").Result()
-			if err != nil {
+			// SCAN, as the services' Redis user can't run KEYS.
+			it := rdb.Scan(ctx, 0, "alert:{"+c[1]+"}:*", 0).Iterator()
+			keys := slices.Collect(it.Vals(ctx))
+			if err := it.Err(); err != nil {
 				t.Errorf("list patient %s's alert conditions: %v", c[1], err)
 				continue
 			}

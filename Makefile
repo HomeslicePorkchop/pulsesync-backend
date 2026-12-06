@@ -98,7 +98,7 @@ test-integration:
 # (nodeBudget, about 14 minutes) left, so the timeout allows three of them;
 # a healthy run takes a few minutes.
 test-failover:
-	INGEST_TEST_URL=$(INGEST_TEST_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) \
+	INGEST_TEST_URL=$(INGEST_TEST_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) REDIS_TEST_CA_FILE="$(REDIS_TEST_CA_FILE)" \
 		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) KAFKA_TEST_CA_FILE="$(KAFKA_TEST_CA_FILE)" INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
 		go test -count=1 -v -timeout 45m -run Failover ./internal/kafkafailover/
 
