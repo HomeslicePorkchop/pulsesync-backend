@@ -62,6 +62,16 @@ func (s stack) as(t *testing.T, user string) []kgo.Opt {
 	if user == "integration-tests" {
 		return kafkaauthtest.Tests(t, s.env)
 	}
+	// bench is opt-in, so there's nothing to check where it isn't set up.
+	if user == "bench" {
+		password, ok := os.LookupEnv("KAFKA_BENCH_PASSWORD")
+		if !ok {
+			password = s.env["KAFKA_BENCH_PASSWORD"]
+		}
+		if password == "" {
+			t.Skip("KAFKA_BENCH_PASSWORD is empty, so there's no bench user")
+		}
+	}
 	service := strings.TrimPrefix(user, "kafka-")
 	return kafkaauthtest.Opts(t, s.env, user, "KAFKA_"+strings.ToUpper(service)+"_PASSWORD")
 }
@@ -125,6 +135,7 @@ func TestIntegrationServicesCantProduceOutsideTheirACLs(t *testing.T) {
 		{"alerts", "alerts"},
 		{"api", "alerts"},
 		{"api", "alert-clears"},
+		{"bench", "alerts"},
 		{"ingest", "device-status"},
 	} {
 		t.Run(c.user+" to "+c.topic, func(t *testing.T) {
@@ -158,6 +169,11 @@ func TestIntegrationServicesConsumeOnlyTheirTopics(t *testing.T) {
 		{"api", "alert-clears", true},
 		{"api", "device-status", true},
 		{"kafka-ui", "telemetry", true},
+		// The benchmarks' alert recorder reads alerts only.
+		{"bench", "alerts", true},
+		{"bench", "telemetry", false},
+		{"bench", "alert-clears", false},
+		{"bench", "device-status", false},
 		{"ingest", "telemetry", false},
 		{"alerts", "telemetry", false},
 		{"persist", "alert-clears", false},
@@ -203,6 +219,9 @@ func TestIntegrationServicesJoinOnlyTheirGroup(t *testing.T) {
 		{"api", "alerts", "alerts"},
 		{"kafka-ui", "persist", "telemetry"},
 		{"ingest", "ingest", "telemetry"},
+		// bench reads without a group.
+		{"bench", "bench", "alerts"},
+		{"bench", "alerts", "alerts"},
 	} {
 		t.Run(c.user+" in "+c.group, func(t *testing.T) {
 			t.Parallel()

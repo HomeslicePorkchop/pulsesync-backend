@@ -142,6 +142,7 @@ services:
       KAFKA_UI_PASSWORD: ${KAFKA_UI_PASSWORD:?}
       # Empty: no user for the integration tests (#103).
       KAFKA_TESTS_PASSWORD: ${KAFKA_TESTS_PASSWORD:-}
+      KAFKA_BENCH_PASSWORD: ${KAFKA_BENCH_PASSWORD:-}
     volumes:
       - *kafka-ca
       - *kafka-admin
