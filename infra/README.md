@@ -11,7 +11,7 @@ make down   # stop and remove the containers (data volumes are kept)
 
 ## Services
 
-All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash with something else (`KAFKA_HOST_PORT`, `REDIS_HOST_PORT`, `POSTGRES_HOST_PORT`, `KONG_PROXY_HOST_PORT`, `PROMETHEUS_HOST_PORT`, `GRAFANA_HOST_PORT`, `KAFKA_UI_HOST_PORT`); `make test-integration` follows them.
+All ports are bound to `127.0.0.1`. Change them in `infra/.env` if they clash with something else (`KAFKA_1_HOST_PORT`, `KAFKA_2_HOST_PORT`, `KAFKA_3_HOST_PORT`, `REDIS_HOST_PORT`, `POSTGRES_HOST_PORT`, `KONG_PROXY_HOST_PORT`, `PROMETHEUS_HOST_PORT`, `GRAFANA_HOST_PORT`, `KAFKA_UI_HOST_PORT`); `make test-integration` follows them.
 
 ### More than one checkout
 
@@ -27,7 +27,7 @@ The name must be written out (not `${VAR}`) and use lowercase letters, digits, `
 
 | Service | Image | Host port | Notes |
 | --- | --- | --- | --- |
-| Kafka (KRaft, no ZooKeeper) | `apache/kafka` | 9094 | Containers use `kafka:9092`; host processes use `localhost:9094`. Both need TLS and a Kafka user (see [Kafka security](#kafka-security)). Auto topic creation is off. |
+| Kafka (KRaft, no ZooKeeper), 3 nodes `kafka-1` to `kafka-3` | `apache/kafka` | 9094, 9096, 9097 | Containers use `kafka-1:9092,kafka-2:9092,kafka-3:9092`; host processes use `localhost:9094,localhost:9096,localhost:9097`. Both need TLS and a Kafka user (see [Kafka security](#kafka-security)). Auto topic creation is off. Any one node can stop without losing data or stopping the services (see [Kafka nodes](#kafka-nodes)). |
 | Redis | `redis` | 6379 | Password `REDIS_PASSWORD`; append-only persistence. |
 | TimescaleDB (PostgreSQL 18) | `timescale/timescaledb` | 5432 | User/password/database from `infra/.env`. Telemetry reporting to Timescale is off (`timescaledb.telemetry_level=off`). |
 | Kong (DB-less) | `kong` | 8000 proxy | Routes `POST /v1/telemetry` to ingest, with fleet API keys and rate limiting, and relays the dashboard's API and live feed to `api` (see [Kong](#kong) below). The admin API isn't published (it has no auth and accepts cross-origin requests); inspect it from inside the container (see below). |
@@ -237,8 +237,8 @@ After writing a batch to the windows, the workers evaluate every frame against i
 To watch the alerts topic:
 
 ```sh
-docker compose -f infra/docker-compose.yml exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
-  --bootstrap-server kafka:9095 --command-config /etc/kafka/pulsesync/admin.properties --topic alerts
+docker compose -f infra/docker-compose.yml exec kafka-1 /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server kafka-1:9095,kafka-2:9095,kafka-3:9095 --command-config /etc/kafka/pulsesync/admin.properties --topic alerts
 ```
 
 (Values are Protobuf-encoded; the opt-in [Kafka UI](#kafka-ui) shows them too.)
@@ -346,7 +346,7 @@ A manual check that an alert reaches the app as a notification (#54), on the And
 
    ```sh
    docker compose -f infra/docker-compose.yml stop alerts
-   docker compose -f infra/docker-compose.yml exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9095 \
+   docker compose -f infra/docker-compose.yml exec kafka-1 /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka-1:9095,kafka-2:9095,kafka-3:9095 \
      --command-config /etc/kafka/pulsesync/admin.properties \
      --group alerts --topic alerts --reset-offsets --to-datetime <UTC time a few minutes ago, e.g. 2026-12-06T00:14:00.000> --execute
    docker compose -f infra/docker-compose.yml start alerts
@@ -477,13 +477,30 @@ A consumer group can use at most one consumer per partition, so each topic suppo
 
 ```sh
 make down
-docker volume rm pulsesync_kafka-data
+docker volume rm pulsesync_kafka-1-data pulsesync_kafka-2-data pulsesync_kafka-3-data
 make up
 ```
 
 Use your `COMPOSE_PROJECT_NAME` instead of `pulsesync` if you set one. This deletes everything Kafka stores: the topics, the consumer groups' offsets, and the SCRAM users and ACLs. The database, Redis, `infra/.env` and `infra/kafka-tls/` are kept, and `make up` creates the topics and sets the users and ACLs from `init.sh` again. **DENY ACLs added by hand are lost**, so a leaked user blocked that way gets its access back (`init.sh` recreates it with the password in `infra/.env` and its ALLOW ACLs) unless its password was also changed: add them again after `make up` (see **`init.sh` is the whole list** below). Telemetry and alerts not yet consumed are lost, and the API forgets the open alerts until their conditions alert again, within `WORKERS_ALERT_RENOTIFY` (5 min).
 
 **Existing stacks keep 3 partitions until migrated.** `make up` never changes a setting already in `infra/.env`, so one created before #143 still says `ALERTS_PARTITIONS=3` and `DEVICE_STATUS_PARTITIONS=3`, and its topics stay at 3 either way. To move to 12, change both to `12` in `infra/.env` and wipe Kafka's data as above.
+
+## Kafka nodes
+
+Kafka runs as three nodes, `kafka-1`, `kafka-2` and `kafka-3`, each both a broker and a KRaft controller (#137). Every topic has a replica on each node (replication factor 3, the brokers' default and what `kafka-init` creates the services' topics with, as do the integration tests theirs), and `min.insync.replicas` is 2, on the topics and as the brokers' default, so it covers the internal `__consumer_offsets` too. Every producer writes with `acks=all` (franz-go's default, spelled out in ingest), so a write is acknowledged once two nodes have it.
+
+- **One node down.** The controllers need two of the three to agree, and each partition's two remaining replicas are enough for writes, so telemetry is still accepted and alerts still flow. A crashed node is noticed after the brokers' session timeout (9 s); until its partitions get new leaders, ingest may answer `503` for frames on them, and consumers wait. An acknowledged write is on at least two nodes, so it survives losing either one.
+- **Two nodes down.** Writes stop (`503` from ingest) until one comes back: one replica is fewer than `min.insync.replicas`, and one controller isn't a quorum. Nothing acknowledged is lost.
+- **Coming back.** A restarted node (`docker compose -f infra/docker-compose.yml start kafka-2`) catches up from the others and rejoins every partition's in-sync replicas by itself. Leadership moves back to it within 5 minutes (Kafka's automatic leader rebalancing).
+- **Clients** are given all three as seed brokers (`KAFKA_BROKERS`, the services' default), so a service that restarts while one node is down still connects. Compose itself starts `kafka-init` and the services only once all three nodes are healthy, so `make up` waits for a stopped node: start it first.
+- **Tested:** `make test-failover` (`internal/kafkafailover`, run in CI after the integration tests) kills each node in turn and waits for its partitions to get new leaders. Then it checks that ingest accepts a frame on every `telemetry` partition, those the node led included, and that a critical frame raises an alert which the alert service consumes (its group commits past it). Finally it restarts the node and waits until no partition of any topic, `__consumer_offsets` included, lacks an in-sync replica. It stops containers, so don't run it while other tests use the stack; it needs the `integration-tests` user, so it can't run where `KAFKA_TESTS_PASSWORD` is empty. CI also checks every topic, `__consumer_offsets` included, has 3 replicas, all in sync, and the services' topics `min.insync.replicas=2`.
+- **Moving to three Kafka nodes.** A stack created before #137 kept its data in the volume `pulsesync_kafka-data`, which the nodes don't use: theirs are `pulsesync_kafka-1-data` to `-3-data`, so they start empty and `kafka-init` creates the topics, users and ACLs afresh. What was in the old volume stays there unused: telemetry and alerts not yet consumed, and the consumer groups' offsets. The API forgets the open alerts until their conditions alert again, within `WORKERS_ALERT_RENOTIFY` (5 min), and DENY ACLs added by hand must be added again. The first `make up` also replaces the TLS certificate, which lacks the nodes' names, and stops, asking for `make down` and `make up`. Then remove the old volume (with your `COMPOSE_PROJECT_NAME` instead of `pulsesync` if you set one):
+
+  ```sh
+  docker volume rm pulsesync_kafka-data
+  ```
+
+  `KAFKA_HOST_PORT` is now `KAFKA_1_HOST_PORT` (and `KAFKA_2_HOST_PORT`, `KAFKA_3_HOST_PORT`); a `KAFKA_HOST_PORT` left in `infra/.env` is ignored.
 
 **Failover (#14).** Persist, the workers and the alert service consume with a 2 s session timeout, a heartbeat every 500 ms, cooperative-sticky assignment and fetches that wait at most 200 ms (`internal/kafkagroup`).
 
@@ -496,8 +513,9 @@ Use your `COMPOSE_PROJECT_NAME` instead of `pulsesync` if you set one. This dele
 
 Kafka turns away any client without a valid user and password, and each service's user can only use the topics and consumer group it needs (#79). Forged telemetry would otherwise be stored as real vitals, and a forged alert would be pushed to the patient's followers.
 
-- **Listeners.** `INTERNAL` (`kafka:9092`, for containers) and `EXTERNAL` (`localhost:9094`, for the host) need SASL/SCRAM-SHA-512 over TLS. `BROKER` (`kafka:9095`, not published) is for traffic between brokers and the admin tools, with SASL/PLAIN over TLS as `admin`. `CONTROLLER` listens only on the container's loopback, with SASL/PLAIN as `admin`. Every listener a client on another host could reach uses TLS, so the services can run on other hosts (#15). This holds for a single broker only: adding brokers or a separate controller needs `CONTROLLER` on `SASL_SSL` (it carries `admin`'s password) and a certificate per broker from a new CA, since the CA's key is deleted after signing, with the new `ca.pem` given to every client.
-- **TLS.** `make up` (`init-env.sh`) creates a CA and the broker's certificate in `infra/kafka-tls/` (gitignored), with `openssl`: `ca.pem` is the CA that clients trust, and `kafka.pem` holds the broker's certificate and its key, encrypted with `KAFKA_TLS_KEY_PASSWORD`. The CA's key is deleted after signing. The certificate is valid for 825 days for the names in `KAFKA_TLS_SANS` (`kafka`, `localhost` and `127.0.0.1` by default); once it expires within 30 days, `make up` creates new ones and stops, asking you to run `make down` and then `make up`. To add a name, or after changing `KAFKA_TLS_KEY_PASSWORD`, delete `infra/kafka-tls/` and run `make up`. After new certificates are created, run `make down` and `make up`, so every container reads the new files.
+- **Listeners**, on each node `kafka-N`. `INTERNAL` (`kafka-N:9092`, for containers) and `EXTERNAL` (`localhost:9094`, `9096` and `9097`, for the host; not 9095, which is `BROKER`'s port in the containers, so no node's EXTERNAL address leads to another listener from inside one) need SASL/SCRAM-SHA-512 over TLS. `BROKER` (`kafka-N:9095`, not published) is for traffic between brokers and the admin tools, and `CONTROLLER` (`kafka-N:9093`, not published) for the controller quorum's, both with SASL/PLAIN over TLS as `admin`. Every listener uses TLS, so the services can run on other hosts (#15), and `admin`'s password never crosses the network between nodes in the clear.
+- **Reauthentication.** Clients must log in again every 10 minutes (`KAFKA_CONNECTIONS_MAX_REAUTH_MS`), so a changed password, or a user `kafka-init` removed, ends sessions already logged in within that time (#15). Without it, a logged-in connection lasts until it closes. franz-go and Kafka's own clients reauthenticate without dropping the connection.
+- **TLS.** `make up` (`init-env.sh`) creates a CA and the brokers' certificate in `infra/kafka-tls/` (gitignored), with `openssl`: `ca.pem` is the CA that clients trust, and `kafka.pem` holds the certificate and its key, encrypted with `KAFKA_TLS_KEY_PASSWORD`. The three nodes share it, so one node's key could pass for another's; they share `admin`'s password anyway. The CA's key is deleted after signing. The certificate is valid for 825 days for `kafka-1`, `kafka-2` and `kafka-3`, which the nodes reach each other by, and the names in `KAFKA_TLS_SANS` (`localhost` and `127.0.0.1` by default), which are kept in `infra/kafka-tls/sans`. Once it expires within 30 days, or `KAFKA_TLS_SANS` names something else (a name added or removed), `make up` creates new ones and stops, asking you to run `make down` and then `make up`; then give the new `ca.pem` to any client outside the stack. After changing `KAFKA_TLS_KEY_PASSWORD`, delete `infra/kafka-tls/` and run `make up`. After new certificates are created, run `make down` and `make up`, so every container reads the new files.
 - **Users.** Each has its own password in `infra/.env`, generated by `make up`. `kafka-init` sets them on every `make up`, so to change one, edit `infra/.env` and run `make up`. Passwords must be letters and digits only.
 
   | User | Password | May |
@@ -508,9 +526,9 @@ Kafka turns away any client without a valid user and password, and each service'
   | `alerts` | `KAFKA_ALERTS_PASSWORD` | read `alerts` in group `alerts` |
   | `api` | `KAFKA_API_PASSWORD` | read `telemetry`, `alerts`, `alert-clears` and `device-status`, without a group |
   | `kafka-ui` | `KAFKA_UI_PASSWORD` | read and describe the four topics above, describe groups `persist`, `persist-alerts`, `workers` and `alerts` and the cluster; not `__consumer_offsets` or any topic added later |
-  | `integration-tests` | `KAFKA_TESTS_PASSWORD` | read and write the four topics above; create, delete, read and write topics named `it-*`; join and delete groups named `it-*`; describe group `workers`. Only exists where `KAFKA_TESTS_PASSWORD` isn't empty |
+  | `integration-tests` | `KAFKA_TESTS_PASSWORD` | read and write the four topics above; create, delete, read and write topics named `it-*`; join and delete groups named `it-*`; describe groups `workers` and `alerts`. Only exists where `KAFKA_TESTS_PASSWORD` isn't empty |
   | `bench` | `KAFKA_BENCH_PASSWORD` | read `alerts`, without a group, for pulsesync-sim-bench's alert recorder. Only exists where `KAFKA_BENCH_PASSWORD` isn't empty |
-  | `admin` | `KAFKA_ADMIN_PASSWORD` | anything (super user), but only on `BROKER` (PLAIN): `kafka-init`, the healthcheck and the broker itself. It has no SCRAM password, so it can't log in on `INTERNAL` or `EXTERNAL` |
+  | `admin` | `KAFKA_ADMIN_PASSWORD` | anything (super user), but only on `BROKER` and `CONTROLLER` (PLAIN): `kafka-init`, the healthcheck and the nodes themselves. It has no SCRAM password, so it can't log in on `INTERNAL` or `EXTERNAL` |
 
   The ACLs are in [`kafka/init.sh`](kafka/init.sh). A service given another group (`PERSIST_GROUP`, `WORKERS_GROUP`, `ALERTS_GROUP`) can't join it without a matching ACL.
 - **`init.sh` is the whole list (#103).** On every `make up`, `kafka-init` adds what `init.sh` lists, then removes every SCRAM user and every ALLOW ACL on the broker that it doesn't list, printing each one (`Removed Kafka user …`, `Removed Kafka ACL: …`). DENY ACLs added by hand are kept (`Kept Kafka ACL: …`), since they only take access away, e.g. to block a leaked user at once. So to retire a user or take away an ACL, delete it from `init.sh` and run `make up`. Anything added by hand with `kafka-configs.sh` or `kafka-acls.sh` is removed the same way: add it to `init.sh` instead. If the broker's listing doesn't show everything `init.sh` just set, `kafka-init` stops before removing anything; if it finds an ACL it can't remove, it removes the rest and then fails.
@@ -519,14 +537,14 @@ Kafka turns away any client without a valid user and password, and each service'
   - **`kafka-init`:** `<NAME>_FILE` for each password `<NAME>` it reads, with `<NAME>` set to empty, e.g. `KAFKA_INGEST_PASSWORD_FILE`, and `PULSESYNC_ADMIN_PASSWORD_FILE` for admin's. A password that isn't letters and digits only is refused.
   - **The broker:** Kafka's own config provider reads admin's password from a file named after it in a directory. Set `KAFKA_CONFIG_PROVIDERS: dir` and `KAFKA_CONFIG_PROVIDERS_DIR_CLASS: org.apache.kafka.common.config.provider.DirectoryConfigProvider`, and in both `KAFKA_LISTENER_NAME_BROKER_PLAIN_SASL_JAAS_CONFIG` and `KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG` replace both passwords with `$${dir:/run/secrets:kafka_admin_password}` (`$$` keeps compose from reading it as a variable). `KAFKA_SSL_KEY_PASSWORD` can be read the same way. For the healthcheck, set `PULSESYNC_ADMIN_PASSWORD_FILE: /run/secrets/kafka_admin_password` and `PULSESYNC_ADMIN_PASSWORD` to empty.
 
-  `docker-compose.yml` passes the variables, so switch with an override file that mounts the secrets and blanks the variables, e.g. `docker compose -f infra/docker-compose.yml -f secrets.yml up`, with in `secrets.yml` (ingest shown; the other services and their `kafka-init` settings follow the same pattern):
+  `docker-compose.yml` passes the variables, so switch with an override file that mounts the secrets and blanks the variables, e.g. `docker compose -f infra/docker-compose.yml -f secrets.yml up`, with in `secrets.yml` (`kafka-1` and ingest shown; `kafka-2` and `kafka-3` need the same as `kafka-1`, and the other services and their `kafka-init` settings follow the same pattern):
 
   ```yaml
   secrets:
     kafka_admin_password: {file: /srv/pulsesync/secrets/kafka_admin_password}
     kafka_ingest_password: {file: /srv/pulsesync/secrets/kafka_ingest_password}
   services:
-    kafka:
+    kafka-1:
       secrets: [kafka_admin_password]
       environment:
         KAFKA_CONFIG_PROVIDERS: dir
@@ -549,12 +567,12 @@ Kafka turns away any client without a valid user and password, and each service'
         KAFKA_SASL_PASSWORD_FILE: /run/secrets/kafka_ingest_password
   ```
 
-  Compose still checks the base file's required variables (`${KAFKA_ADMIN_PASSWORD:?}` etc.) even where the override replaces their values, so set each to a placeholder such as `unused` instead of the password; every container that would get it must then be overridden as above. A `file:` secret keeps the file's own owner and mode, so give it to the user of the containers that read it, mode `0400` or `0440` with a group, never world-readable: uid 65532 (`nonroot`) for the services, the Kafka image's user (`docker compose exec kafka id -u`) for the broker and `kafka-init`. A secret can also come from a variable (`{environment: KAFKA_ADMIN_PASSWORD}`), which keeps it out of the containers' environment but not out of the host's.
+  Compose still checks the base file's required variables (`${KAFKA_ADMIN_PASSWORD:?}` etc.) even where the override replaces their values, so set each to a placeholder such as `unused` instead of the password; every container that would get it must then be overridden as above. A `file:` secret keeps the file's own owner and mode, so give it to the user of the containers that read it, mode `0400` or `0440` with a group, never world-readable: uid 65532 (`nonroot`) for the services, the Kafka image's user (`docker compose exec kafka-1 id -u`) for the brokers and `kafka-init`. A secret can also come from a variable (`{environment: KAFKA_ADMIN_PASSWORD}`), which keeps it out of the containers' environment but not out of the host's.
 - **TLS is required of every client.** The services won't start without `KAFKA_TLS_CA_FILE`, so they never fall back to trusting any public CA for the broker's name (#103).
-- **Running a service on the host**, e.g. `go run ./cmd/persist`, set `KAFKA_BROKERS=localhost:9094`, `KAFKA_TLS_CA_FILE=infra/kafka-tls/ca.pem`, `KAFKA_SASL_USERNAME=persist` and `KAFKA_SASL_PASSWORD` to `KAFKA_PERSIST_PASSWORD` from `infra/.env`.
+- **Running a service on the host**, e.g. `go run ./cmd/persist`, set `KAFKA_BROKERS=localhost:9094,localhost:9096,localhost:9097`, `KAFKA_TLS_CA_FILE=infra/kafka-tls/ca.pem`, `KAFKA_SASL_USERNAME=persist` and `KAFKA_SASL_PASSWORD` to `KAFKA_PERSIST_PASSWORD` from `infra/.env`.
 - **Integration tests** connect as `integration-tests`, which may write to the real topics, and they write test data there. Only run `make test-integration` against a local stack, never a shared one, and leave `KAFKA_TESTS_PASSWORD` empty in a shared deployment's settings, so the user isn't created there (an existing one is removed).
 - **Benchmarks** (pulsesync-sim-bench) record alerts from the host as `bench`, on `EXTERNAL`, with `KAFKA_BENCH_PASSWORD` from `infra/.env` and the CA `infra/kafka-tls/ca.pem`. The user is opt-in: `make up` doesn't generate its password, so set `KAFKA_BENCH_PASSWORD` to a random value of letters and digits (e.g. `openssl rand -hex 16`) and run `make up` only where benchmarks run. The integration tests skip their `bench` checks while it's empty.
-- **Admin tools.** Kafka's command-line tools in the `kafka` container connect as `admin` with `--bootstrap-server kafka:9095 --command-config /etc/kafka/pulsesync/admin.properties`, e.g. `kafka-acls.sh ... --list`.
+- **Admin tools.** Kafka's command-line tools in any node's container (e.g. `kafka-1`) connect as `admin` with `--bootstrap-server kafka-1:9095,kafka-2:9095,kafka-3:9095 --command-config /etc/kafka/pulsesync/admin.properties`, e.g. `kafka-acls.sh ... --list`.
 
 ## Database migrations
 

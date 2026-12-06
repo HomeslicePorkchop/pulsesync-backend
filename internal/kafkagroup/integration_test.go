@@ -154,7 +154,9 @@ func TestIntegrationKilledMemberTakenOverQuickly(t *testing.T) {
 	adm := kadm.NewClient(admCl)
 	suffix := fmt.Sprintf("%08x", rand.Uint32()) //nolint:gosec // a test topic name
 	topic, group := "it-kafkagroup-"+suffix, "it-kafkagroup-"+suffix
-	if _, err := adm.CreateTopic(t.Context(), partitions, 1, nil, topic); err != nil {
+	// -1: the brokers' default of 3 replicas, which their min.insync.replicas
+	// of 2 needs for acks=all writes (#137).
+	if _, err := adm.CreateTopic(t.Context(), partitions, -1, nil, topic); err != nil {
 		t.Fatalf("create topic %s: %v", topic, err)
 	}
 	t.Cleanup(func() {

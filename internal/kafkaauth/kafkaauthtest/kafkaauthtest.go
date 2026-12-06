@@ -45,8 +45,8 @@ func Password(t testing.TB, env map[string]string, key string) string {
 // Tests returns the client options that connect as the integration tests'
 // user, integration-tests (#103). It may read and write the services' topics
 // as any service would, create and delete it-* topics and consumer groups,
-// and describe the workers' group (infra/kafka/init.sh), but isn't a super
-// user.
+// and describe the workers' and the alert service's groups
+// (infra/kafka/init.sh), but isn't a super user.
 func Tests(t testing.TB, env map[string]string) []kgo.Opt {
 	t.Helper()
 	return Opts(t, env, "integration-tests", "KAFKA_TESTS_PASSWORD")

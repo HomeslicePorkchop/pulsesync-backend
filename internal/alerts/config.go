@@ -80,7 +80,7 @@ func (c Config) MaxAlertAge() time.Duration {
 func LoadConfig() (Config, error) {
 	cfg := Config{
 		MetricsAddr:       env("ALERTS_METRICS_ADDR", ":9105"),
-		KafkaBrokers:      strings.Split(env("KAFKA_BROKERS", "kafka:9092"), ","),
+		KafkaBrokers:      strings.Split(env("KAFKA_BROKERS", "kafka-1:9092,kafka-2:9092,kafka-3:9092"), ","),
 		Group:             env("ALERTS_GROUP", "alerts"),
 		RedisAddr:         env("REDIS_ADDR", "redis:6379"),
 		RedisPassword:     config.Secret(os.Getenv("REDIS_PASSWORD")),
