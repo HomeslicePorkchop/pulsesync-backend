@@ -485,6 +485,7 @@ Kafka turns away any client without a valid user and password, and each service'
   | `api` | `KAFKA_API_PASSWORD` | read `telemetry`, `alerts`, `alert-clears` and `device-status`, without a group |
   | `kafka-ui` | `KAFKA_UI_PASSWORD` | read and describe the four topics above, describe groups `persist`, `persist-alerts`, `workers` and `alerts` and the cluster; not `__consumer_offsets` or any topic added later |
   | `integration-tests` | `KAFKA_TESTS_PASSWORD` | read and write the four topics above; create, delete, read and write topics named `it-*`; join and delete groups named `it-*`; describe group `workers`. Only exists where `KAFKA_TESTS_PASSWORD` isn't empty |
+  | `bench` | `KAFKA_BENCH_PASSWORD` | read `alerts`, without a group, for pulsesync-sim-bench's alert recorder. Only exists where `KAFKA_BENCH_PASSWORD` isn't empty |
   | `admin` | `KAFKA_ADMIN_PASSWORD` | anything (super user), but only on `BROKER` (PLAIN): `kafka-init`, the healthcheck and the broker itself. It has no SCRAM password, so it can't log in on `INTERNAL` or `EXTERNAL` |
 
   The ACLs are in [`kafka/init.sh`](kafka/init.sh). A service given another group (`PERSIST_GROUP`, `WORKERS_GROUP`, `ALERTS_GROUP`) can't join it without a matching ACL.
@@ -528,6 +529,7 @@ Kafka turns away any client without a valid user and password, and each service'
 - **TLS is required of every client.** The services won't start without `KAFKA_TLS_CA_FILE`, so they never fall back to trusting any public CA for the broker's name (#103).
 - **Running a service on the host**, e.g. `go run ./cmd/persist`, set `KAFKA_BROKERS=localhost:9094`, `KAFKA_TLS_CA_FILE=infra/kafka-tls/ca.pem`, `KAFKA_SASL_USERNAME=persist` and `KAFKA_SASL_PASSWORD` to `KAFKA_PERSIST_PASSWORD` from `infra/.env`.
 - **Integration tests** connect as `integration-tests`, which may write to the real topics, and they write test data there. Only run `make test-integration` against a local stack, never a shared one, and leave `KAFKA_TESTS_PASSWORD` empty in a shared deployment's settings, so the user isn't created there (an existing one is removed).
+- **Benchmarks** (pulsesync-sim-bench) record alerts from the host as `bench`, on `EXTERNAL`, with `KAFKA_BENCH_PASSWORD` from `infra/.env` and the CA `infra/kafka-tls/ca.pem`. The user is opt-in: `make up` doesn't generate its password, so set `KAFKA_BENCH_PASSWORD` to a random value of letters and digits (e.g. `openssl rand -hex 16`) and run `make up` only where benchmarks run. The integration tests skip their `bench` checks while it's empty.
 - **Admin tools.** Kafka's command-line tools in the `kafka` container connect as `admin` with `--bootstrap-server kafka:9095 --command-config /etc/kafka/pulsesync/admin.properties`, e.g. `kafka-acls.sh ... --list`.
 
 ## Database migrations

@@ -182,6 +182,13 @@ allow integration-tests topic it- Create,Delete,Read,Write prefixed
 allow integration-tests group it- Read,Delete prefixed
 allow integration-tests group workers Describe
 
+# The benchmarks' alert recorder (pulsesync-sim-bench's alertwatch) reads the
+# alerts topic without a consumer group, to time each alert's delivery.
+# Never created where KAFKA_BENCH_PASSWORD is empty: alerts name patients, so
+# a shared deployment that isn't being benchmarked shouldn't have the user.
+user bench KAFKA_BENCH_PASSWORD optional
+allow bench topic alerts Read
+
 # admin is a super user (KAFKA_SUPER_USERS) that logs in with PLAIN on BROKER
 # only, so it isn't listed: it has no SCRAM password, and can't log in on
 # INTERNAL or EXTERNAL.
