@@ -205,7 +205,11 @@ jobs:
       # Also when the job times out, which cancels it rather than failing.
       - name: service logs
         if: failure() || cancelled()
-        run: docker compose -f infra/docker-compose.yml --profile init --profile app logs --no-color --tail 100
+        run: |
+          # The runner's size and what each container uses, as a starved
+          # runner slows every JVM the Kafka checks start (#137).
+          nproc; free -m; docker stats --no-stream || true
+          docker compose -f infra/docker-compose.yml --profile init --profile app logs --no-color --tail 100
 
       - name: make down
         if: always()

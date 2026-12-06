@@ -327,8 +327,9 @@ func TestIntegrationAdminCantLogInOnClientListeners(t *testing.T) {
 	}
 	testsPassword := kafkaauthtest.Password(t, s.env, "KAFKA_TESTS_PASSWORD")
 	for _, listener := range []struct{ name, addr string }{{"INTERNAL", "kafka-1:9092"}, {"EXTERNAL", "localhost:9094"}} {
+		// One at a time: each runs a JVM in kafka-1's container, which on CI's
+		// small runner slowed the logins past Kafka's client timeout (#137).
 		t.Run(listener.name, func(t *testing.T) {
-			t.Parallel()
 			if out, ok := login(t, "integration-tests", testsPassword, listener.addr); !ok {
 				t.Fatalf("integration-tests can't log in on %s, so the check doesn't work; output:\n%s", listener.addr, out)
 			}
@@ -358,7 +359,10 @@ fi
 umask 077
 f=$(mktemp)
 trap 'rm -f "$f"' EXIT
+# A slow runner can take longer than the tool's defaults (5 s per request,
+# 10 s to connect) to log in.
 printf '%s\n' security.protocol=SASL_SSL sasl.mechanism=SCRAM-SHA-512 ssl.truststore.type=PEM \
+	request.timeout.ms=30000 socket.connection.setup.timeout.ms=30000 socket.connection.setup.timeout.max.ms=30000 \
 	ssl.truststore.location=/etc/kafka/tls/ca.pem \
 	"sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required username=\"$user\" password=\"$password\";" >"$f"
 /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server "$addr" --command-config "$f" >/dev/null

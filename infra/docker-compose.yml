@@ -96,6 +96,13 @@ x-kafka-env: &kafka-env
   # would copy into server.properties.
   PULSESYNC_ADMIN_PASSWORD: ${KAFKA_ADMIN_PASSWORD:?}
   KAFKA_LOG_DIRS: /var/lib/kafka/data
+  # The image's default heap is 1 GB per node, too much for three on CI's
+  # runner alongside the stack (#137); local load needs far less. Not -Xms,
+  # as the admin tools run inside a node's container (the healthcheck, CI's
+  # topic checks, the test scripts) inherit it, and would each reserve it up
+  # front. kafka-init is its own container without this, so its tools keep
+  # their 256 MB default. The image doesn't copy it into server.properties.
+  KAFKA_HEAP_OPTS: -Xmx512M
   # Topics are created explicitly by kafka-init with the right partition counts.
   KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
   # Every topic, including the internal ones and the tests' own, has 3
@@ -120,10 +127,14 @@ x-kafka-node: &kafka-node
     # both. Checks the node's own BROKER listener; an unreachable other node
     # is reported but doesn't fail the check.
     test: ["CMD-SHELL", "if [ -n \"$${PULSESYNC_ADMIN_PASSWORD_FILE:-}\" ]; then if [ -n \"$${PULSESYNC_ADMIN_PASSWORD:-}\" ]; then echo 'set PULSESYNC_ADMIN_PASSWORD or PULSESYNC_ADMIN_PASSWORD_FILE, not both' >&2; exit 1; fi; PULSESYNC_ADMIN_PASSWORD=$$(cat \"$$PULSESYNC_ADMIN_PASSWORD_FILE\") || exit 1; export PULSESYNC_ADMIN_PASSWORD; fi; /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server \"$$PULSESYNC_KAFKA_HOST:9095\" --command-config /etc/kafka/pulsesync/admin.properties >/dev/null 2>&1"]
-    interval: 5s
+    # Each check starts a JVM, which three nodes doing every 5 s starved
+    # CI's small runner (#137): so every 5 s only until a node first passes
+    # (or 3 minutes pass, as long as make up waits), then every 30 s.
+    start_period: 180s
+    start_interval: 5s
+    interval: 30s
     timeout: 20s
-    retries: 24
-    start_period: 10s
+    retries: 4
 
 # Every service that uses Kafka waits for all three nodes at startup.
 x-kafka-ready: &kafka-ready
