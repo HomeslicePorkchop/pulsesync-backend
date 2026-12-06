@@ -47,7 +47,24 @@ create alerts "$ALERTS_PARTITIONS"
 # Alert conditions closing (#36), keyed by patient like alerts.
 create alert-clears "$ALERTS_PARTITIONS"
 create device-status "$DEVICE_STATUS_PARTITIONS"
-topics --describe --topic telemetry,alerts,alert-clears,device-status | grep PartitionCount
+described=$(topics --describe --topic telemetry,alerts,alert-clears,device-status | grep PartitionCount)
+echo "$described"
+
+# partitions TOPIC SETTING warns if TOPIC's partition count isn't SETTING's
+# value: --if-not-exists leaves an existing topic as it is, so a changed
+# setting does nothing until Kafka's data is wiped (#143). Not an error, so
+# make up still works on a stack that hasn't been migrated.
+partitions() {
+	eval "want=\${$2}"
+	have=$(echo "$described" | sed -n "s/^Topic: $1[[:space:]].*PartitionCount: \([0-9]*\).*/\1/p")
+	if [ "$have" != "$want" ]; then
+		echo "init.sh: WARNING: topic $1 has ${have:-an unknown number of} partitions, but $2=$want. kafka-init never changes an existing topic: see \"Changing a partition count\" in infra/README.md." >&2
+	fi
+}
+partitions telemetry TELEMETRY_PARTITIONS
+partitions alerts ALERTS_PARTITIONS
+partitions alert-clears ALERTS_PARTITIONS
+partitions device-status DEVICE_STATUS_PARTITIONS
 
 umask 077
 tmp=$(mktemp -d)

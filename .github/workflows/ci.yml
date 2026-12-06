@@ -142,7 +142,7 @@ jobs:
           }
           topics --list --exclude-internal | sort | tr '\n' ' ' | tee /dev/stderr \
             | grep -qx 'alert-clears alerts device-status telemetry '
-          for t in telemetry:12 alerts:3 alert-clears:3 device-status:3; do
+          for t in telemetry:12 alerts:12 alert-clears:12 device-status:12; do
             # Not grep -q: it stops reading at the first match, which breaks the
             # pipe and would fail this step if pipefail were ever enabled.
             topics --describe --topic "${t%:*}" | grep "PartitionCount: ${t#*:}" >/dev/null \
