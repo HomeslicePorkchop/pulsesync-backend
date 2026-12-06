@@ -580,6 +580,40 @@ Migrations live in `../migrations` as numbered [golang-migrate](https://github.c
 
 **Migration `000006` (ward thresholds, #46) needs the new `api` and `workers` running with it.** The old API's threshold edits fail against the new unique key, and old workers would read ward rows as global defaults, so apply it and restart both together (`make up` does: it migrates, then rebuilds and restarts the services). Its down migration refuses to run while `threshold_changes` holds ward audit rows; archive and delete those first.
 
+## Cloud images
+
+The GCP deployment (#15) doesn't build the service images on its VMs. They're built once on your machine and pushed to an Artifact Registry Docker repository in `pulsesync-48c25`, and the VMs pull them from there (#156). You need `gcloud` logged in (`gcloud auth login`) as an account that can manage the project, plus Docker and Go. Every command names the project explicitly, so your gcloud default project doesn't matter. The settings are `make` variables, changed only on the command line (`make cloud-push GCP_REGION=...`), never by a variable of the same name in your environment: `GCP_PROJECT` (default `pulsesync-48c25`), `GCP_REGION` (`us-east1`; keep it the VMs' region, so pulls stay in-region), `GCP_REPOSITORY` (`pulsesync`) and `GCP_VM_SERVICE_ACCOUNT` (`pulsesync-alerts@pulsesync-48c25.iam.gserviceaccount.com`, the account the app VMs run as; see [Alert delivery](#alert-delivery)). The examples below use the defaults.
+
+**Creating the repository**, once per project:
+
+```sh
+make cloud-registry
+```
+
+This enables the Artifact Registry API, creates the repository with immutable tags, and grants the VMs' service account `roles/artifactregistry.reader` on that repository only (not the project). It's safe to re-run: only what's missing is created. It stops if the service account doesn't exist, or if an existing repository allows tags to be moved.
+
+**Pushing the images:**
+
+```sh
+make cloud-push
+```
+
+It refuses to run if the worktree has any uncommitted or untracked changes, if the commit isn't on a branch of `origin` (push it first, so others can see the source of what runs), or if your Go isn't the version the Dockerfiles build with (govulncheck checks the standard library of the Go that runs it). It then runs `make vulncheck`, and stops if that fails or if HEAD moved meanwhile. The five images are built for `linux/amd64` from `git archive` of the commit, so nothing uncommitted or gitignored, like `infra/.env`, can reach them. Each is tagged with the full commit hash. They're built in a BuildKit builder created for the run (in a `moby/buildkit` container, pinned by digest in `infra/cloud/push.sh`) and removed after it, so no cache mount is shared with other builds on your machine. Only after all five have built are they pushed, straight from that builder. Tags are immutable: once `<service>:<commit>` is pushed, it can't be moved or deleted, so running it again for the same commit skips the images already pushed, and finishes a push that failed partway. That makes the tag trustworthy only as far as the people who can write to the repository (the project's owners and editors): one of them could push something else under a commit's tag first. The push authenticates through gcloud's Docker credential helper (`docker-credential-gcloud`, installed with gcloud) in a temporary Docker config: your `~/.docker/config.json` isn't used or changed, and no token is saved. It needs a local Docker engine (the current context's, or `DOCKER_HOST`). At the end it prints the settings that run those images.
+
+**Choosing the images the stack runs.** Three settings in `infra/.env` name the images compose runs. Left empty (the default), they're `localhost/<COMPOSE_PROJECT_NAME>/<service>:dev`, built by `make up` and never pulled, as before. To run pushed images, as the cloud VMs do:
+
+```sh
+PULSESYNC_IMAGE_REPO=us-east1-docker.pkg.dev/pulsesync-48c25/pulsesync
+PULSESYNC_IMAGE_TAG=<commit>   # the full hash cloud-push printed (git rev-parse HEAD)
+PULSESYNC_PULL_POLICY=always
+```
+
+Then start the services without building: `make up UP_BUILD="--no-build"`. Once the repository, the tag or a policy other than `never` is set, `make up` refuses unless all three are set as above (a regional Artifact Registry repository, a full commit hash, and `always` or `missing`, not `never`) and `UP_BUILD` is `--no-build` (or `--no-build --pull always`; a `--pull` that doesn't pull is refused). Building would put the worktree's images under the registry's name, where `never` or `missing` would then run them instead of the pushed ones. A repository without a registry host would be looked up on Docker Hub. Prefer `always`: as a tag never moves, it only re-checks the manifest at each `make up`, and replaces any local image that has the tag but isn't the pushed one; `missing` skips that check. To deploy another commit, push it and change `PULSESYNC_IMAGE_TAG`.
+
+**Pulling on a VM.** A VM pulls with its attached service account, with no key and no `docker login`: run `gcloud auth configure-docker us-east1-docker.pkg.dev --quiet` once on the VM (your `GCP_REGION`'s host if you changed it), so Docker uses gcloud's credential helper, which gets short-lived tokens for the VM's account from the metadata server. The VM must run as `GCP_VM_SERVICE_ACCOUNT` with `--scopes=cloud-platform` (#146 needs that too). The role is granted on this repository only, so an account without it can't pull, unless it gets read access some other way: a role on the project, folder or organization that includes Artifact Registry reads, such as the basic Viewer or Editor role. The Compute Engine default account usually has Editor, which is one more reason the VMs must not run as it.
+
+Old images aren't cleaned up: with immutable tags, tagged images can't be deleted. Each image is about 30 MB before compression and they share their base layer, so storage stays small, but it's billed beyond Artifact Registry's [free tier](https://cloud.google.com/artifact-registry/pricing).
+
 ## Wiping all data
 
 ```sh
