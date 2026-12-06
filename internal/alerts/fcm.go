@@ -9,10 +9,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 
+	"cloud.google.com/go/compute/metadata"
 	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
 	"google.golang.org/protobuf/proto"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
@@ -187,10 +191,10 @@ func (c *fcmClient) send(ctx context.Context, to recipients.Recipient, msg messa
 	return classify(resp.StatusCode, resp.Header.Get("Retry-After"), body)
 }
 
-// tokenError classifies a failure to get an access token. Google's token
-// endpoint refusing the key with a 4xx (revoked, or its account deleted)
-// means no push can be sent: service-level. Anything else, a 5xx or no
-// answer, is retried as a transport error.
+// tokenError classifies a failure to get an access token. Google refusing
+// the credentials (keyRefused: a 4xx other than 429, from the token endpoint
+// or the metadata server) means no push can be sent: service-level. Anything
+// else, a 429, a 5xx or no answer, is retried as a transport error.
 func tokenError(err error) *sendError {
 	if status, refused := keyRefused(err); refused {
 		return &sendError{status: status, code: "token_refused", retryable: true, serviceLevel: true, err: err}
@@ -198,14 +202,98 @@ func tokenError(err error) *sendError {
 	return &sendError{code: "transport", retryable: true, err: err}
 }
 
-// keyRefused reports whether err is Google's token endpoint refusing the
-// service account key (a 4xx), and the status.
+// keyRefused reports whether err is Google refusing the service account's
+// credentials with a 4xx, and the status: its token endpoint refusing a key
+// (revoked, or its account deleted), or the metadata server refusing a token
+// (404 when the VM has no service account attached). A 429 is only Google
+// asking to slow down, so it's retried like a 5xx, and doesn't stop the
+// service at startup.
 func keyRefused(err error) (int, bool) {
+	refused := func(status int) bool { return status/100 == 4 && status != http.StatusTooManyRequests }
 	var re *oauth2.RetrieveError
-	if !errors.As(err, &re) || re.Response == nil {
-		return 0, false
+	if errors.As(err, &re) && re.Response != nil {
+		return re.Response.StatusCode, refused(re.Response.StatusCode)
 	}
-	return re.Response.StatusCode, re.Response.StatusCode/100 == 4
+	var me *metadata.Error
+	if errors.As(err, &me) {
+		return me.Code, refused(me.Code)
+	}
+	var nd metadata.NotDefinedError
+	if errors.As(err, &nd) {
+		return http.StatusNotFound, true
+	}
+	return 0, false
+}
+
+// adcCredentials returns Google's application default credentials for FCM
+// (FCM_CREDENTIALS=adc, #146): on GCP, the attached service account, through
+// the metadata server. ADC looks first in GOOGLE_APPLICATION_CREDENTIALS and
+// gcloud's well-known file, which can hold a developer's own login, so only a
+// service account is accepted. The returned ProjectID is the service
+// account's project: for the metadata server's account, the library would
+// give the VM's project, which can differ. tokenCtx carries the token
+// source's HTTP client; ctx bounds reading the VM's account.
+func adcCredentials(ctx, tokenCtx context.Context) (*google.Credentials, error) {
+	creds, err := google.FindDefaultCredentials(tokenCtx, fcmScope)
+	if err != nil {
+		if os.Getenv("GOOGLE_APPLICATION_CREDENTIALS") != "" {
+			// The error can quote the file; say only what's wrong with it.
+			return nil, errors.New("alerts: FCM_CREDENTIALS=adc, but GOOGLE_APPLICATION_CREDENTIALS doesn't name a usable credentials file")
+		}
+		// Either none were found, or gcloud's well-known file couldn't be
+		// read as credentials.
+		return nil, fmt.Errorf("alerts: FCM_CREDENTIALS=adc, but the application default credentials couldn't be loaded (on GCP, attach a service account to the VM): %w", err)
+	}
+	if creds.JSON != nil {
+		var f struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(creds.JSON, &f) != nil || f.Type == "" {
+			return nil, errors.New("alerts: FCM_CREDENTIALS=adc found unrecognised credentials in GOOGLE_APPLICATION_CREDENTIALS or gcloud's well-known file, not a service account")
+		}
+		if f.Type != "service_account" {
+			why := ""
+			if f.Type == "authorized_user" {
+				why = ": a personal gcloud login isn't used for pushes"
+			}
+			return nil, fmt.Errorf("alerts: FCM_CREDENTIALS=adc found credentials of type %q in GOOGLE_APPLICATION_CREDENTIALS or gcloud's well-known file, not a service account%s", f.Type, why)
+		}
+		return creds, nil
+	}
+	project, err := vmAccountProject(ctx)
+	if err != nil {
+		return nil, err
+	}
+	creds.ProjectID = project
+	return creds, nil
+}
+
+// vmAccountProject returns the project of the service account attached to
+// the VM, from its email (NAME@PROJECT.iam.gserviceaccount.com). Any other
+// account is refused: the Compute Engine default account
+// (NUMBER-compute@developer.gserviceaccount.com) usually has the project's
+// Editor role, which every container on the VM could then use. Unlike a
+// failed token fetch at startup, any failure to read the email (after the
+// metadata client's own retries) stops the service: without it the project
+// can't be checked, and the container's restart policy tries again.
+func vmAccountProject(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+	defer cancel()
+	email, err := metadata.NewClient(&http.Client{Timeout: stepTimeout}).GetWithContext(ctx, "instance/service-accounts/default/email")
+	var nd metadata.NotDefinedError
+	switch {
+	case errors.As(err, &nd):
+		return "", errors.New("alerts: FCM_CREDENTIALS=adc, but no service account is attached to the VM")
+	case err != nil:
+		return "", fmt.Errorf("alerts: FCM_CREDENTIALS=adc, but the VM's service account couldn't be read from the metadata server: %w", err)
+	}
+	email = strings.TrimSpace(email)
+	name, domain, _ := strings.Cut(email, "@")
+	project, ok := strings.CutSuffix(domain, ".iam.gserviceaccount.com")
+	if name == "" || !ok || project == "" {
+		return "", fmt.Errorf("alerts: FCM_CREDENTIALS=adc, but the VM's service account %q isn't a service account you created: attach one with only the Firebase Cloud Messaging API Admin role, not the Compute Engine default account", email)
+	}
+	return project, nil
 }
 
 // fcmErrorBody is the parts of an FCM error response classify reads.
