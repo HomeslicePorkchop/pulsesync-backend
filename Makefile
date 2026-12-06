@@ -283,9 +283,12 @@ cloud-registry:
 	infra/cloud/registry.sh
 
 ## cloud-push: on a clean, pushed commit, run vulncheck with the images' Go, then build the images for linux/amd64 and push them tagged with the commit
+# make runs a recipe line that names $(MAKE) even under -n, so a dry run
+# would push; calling it through another variable keeps -n a dry run.
+cloud-push: cloud_push_make := $(MAKE)
 cloud-push:
 	commit=$$(infra/cloud/push.sh check) && \
-		GOWORK=off $(MAKE) vulncheck && \
+		GOWORK=off $(cloud_push_make) vulncheck && \
 		infra/cloud/push.sh push "$$commit"
 
 clean:
