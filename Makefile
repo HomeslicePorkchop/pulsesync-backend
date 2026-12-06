@@ -109,7 +109,7 @@ BREAKING_AGAINST ?= main
 PROMETHEUS_IMAGE   := $(shell sed -n 's/^ *image: *\(prom\/prometheus:.*\)$$/\1/p' infra/docker-compose.yml)
 ALERTMANAGER_IMAGE := $(shell sed -n 's/^ *image: *\(prom\/alertmanager:.*\)$$/\1/p' infra/docker-compose.yml)
 
-.PHONY: all build $(SERVICES) test test-integration test-failover test-db-failover db-roles lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking monitoring-check up down seed-sim seed-staff alert-timeline docker cloud-registry cloud-push clean
+.PHONY: all build $(SERVICES) test test-integration test-failover test-db-failover db-roles lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking monitoring-check up down seed-sim seed-staff alert-timeline redeploy docker cloud-registry cloud-push clean
 
 all: build
 
@@ -130,15 +130,16 @@ test-integration:
 		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) KAFKA_TEST_CA_FILE="$(KAFKA_TEST_CA_FILE)" API_TEST_URL=$(API_TEST_URL) INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
 		go test -count=1 -run Integration ./...
 
-## test-failover: stop one copy of each app service and of Kong, then kill each Kafka node, in turn, under the stack from `make up`; check telemetry and alerts keep flowing, with no false disconnects, and that each rejoins (#137, #138; stops and starts containers, so not alongside other tests)
-# Neither test starts a round with less than its worst case left (appBudget,
-# 13-14 minutes per service; nodeBudget, about 14 per Kafka node), so the
-# timeout allows every round of both, about 2 hours 10 minutes in all; a
-# healthy run takes about 10 minutes.
+## test-failover: stop one copy of each app service and of Kong, then kill each Kafka node, in turn, then redeploy ingest, the API and Kong a copy at a time, under the stack from `make up`; check telemetry and alerts keep flowing, with no false disconnects, and that each rejoins (#137, #138, #161; stops, starts and replaces containers, so not alongside other tests)
+# No test starts a round with less than its worst case left (appBudget,
+# 13-14 minutes per service; nodeBudget, about 14 per Kafka node; the
+# redeploy test's about 25 minutes), so the timeout allows every round of
+# all three, about 2 hours 35 minutes in all; a healthy run takes about 14
+# minutes.
 test-failover:
 	INGEST_TEST_URL=$(INGEST_TEST_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) REDIS_TEST_CA_FILE="$(REDIS_TEST_CA_FILE)" \
 		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) KAFKA_TEST_CA_FILE="$(KAFKA_TEST_CA_FILE)" INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
-		go test -count=1 -v -timeout 150m -run Failover ./internal/failover/
+		go test -count=1 -v -timeout 180m -run Failover ./internal/failover/
 
 ## test-db-failover: kill, then freeze, the TimescaleDB primary of the stack from `make up` under load, check the standby takes over, nothing stored is lost, threshold edits reach the workers, and the old primary rejoins, printing the failover time; then check the primary keeps running with etcd's quorum lost (#140; stops and starts containers, so not alongside other tests)
 test-db-failover:
@@ -238,10 +239,28 @@ up:
 # Kong came up above before ingest and api were up (or while they were
 # being replaced). After its lookups for them had failed for minutes, as
 # when the images are built from cold, Kong proxied to them but never
-# reported them healthy (#75; the cause isn't confirmed). Recreated, it
+# reported them healthy (#75; the cause isn't confirmed). Replaced, it
 # starts with every target up. A reload probably isn't enough (untested):
-# nginx keeps the health checker's shared memory across one.
-	$(COMPOSE) up -d --force-recreate --no-deps --wait --wait-timeout 120 kong
+# nginx keeps the health checker's shared memory across one. Each Kong is
+# replaced in turn (#161), so lb always has one to send to.
+	COMPOSE_FILE=infra/docker-compose.yml REDEPLOY_FORCE=1 sh infra/redeploy.sh kong
+
+## redeploy: replace the out-of-date copies of the app services and Kong one at a time, so none is ever without a running copy (#161): make redeploy [REDEPLOY_SERVICES="ingest api"] [REDEPLOY_FORCE=1, to replace every copy]
+# Builds the images first, as make up does (UP_BUILD="--no-build" to skip,
+# e.g. with pushed images; see infra/README.md). Doesn't touch Kafka, the
+# databases or lb, and doesn't migrate: use make up for those.
+redeploy: override export PROJECT_NAME := $(project_name)
+redeploy: override export CHECK_IMAGE_REPO := $(image_repo)
+redeploy: override export CHECK_IMAGE_TAG := $(image_tag)
+redeploy: override export CHECK_PULL_POLICY := $(pull_policy)
+redeploy: override export CHECK_UP_BUILD := $(UP_BUILD)
+redeploy: export REDEPLOY_FORCE := $(REDEPLOY_FORCE)
+redeploy:
+	$(check_project_name)
+	$(check_images)
+	@sh infra/init-env.sh
+	@case " $(UP_BUILD) " in *" --no-build "*) ;; *) $(COMPOSE) --profile app build $(REDEPLOY_SERVICES);; esac
+	COMPOSE_FILE=infra/docker-compose.yml sh infra/redeploy.sh $(REDEPLOY_SERVICES)
 
 # The psql targets run psql in a running TimescaleDB node's container, and
 # it connects to whichever node is the primary (infra/timescaledb/psql.sh,
