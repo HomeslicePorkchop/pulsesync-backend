@@ -16,6 +16,13 @@
 # reject the new ones. The settings go in the file, not on the command line,
 # so the passwords never show in the process's arguments.
 #
+# The server holds in plaintext only the passwords it uses itself (#158):
+# the replication user's, to log in to the primary when it's a replica, the
+# healthcheck's, and its TLS key's. Compose passes them as secrets, in
+# /run/secrets, not in the environment. Every user it only checks is defined
+# by the SHA-256 hash of its password (`#<hash>`), from the REDIS_*_SHA256
+# variables infra/init-env.sh writes to infra/redis-tls/users.env.
+#
 # Users (see "Redis security" in infra/README.md):
 #   pulsesync    the services and tests: data commands, plus INFO (the
 #                workers' replica check reads the replication ID) and WAIT.
@@ -23,6 +30,7 @@
 #                the server, make it a replica of another, or flush it.
 #   replication  the replica copying the primary.
 #   sentinel     the Sentinels: the commands Redis's docs list for them.
+#   healthcheck  compose's healthcheck: PING only.
 #   default      off.
 #
 # It runs as root, then the image's entrypoint starts Redis as the redis
@@ -30,23 +38,56 @@
 # the rewrite goes through a temporary file next to it). The image's own
 # permission fixing would leave the file read-only, so it's skipped.
 set -eu
-: "${REDIS_PASSWORD:?}" "${REDIS_REPLICATION_PASSWORD:?}" "${REDIS_SENTINEL_PASSWORD:?}"
-: "${REDIS_TLS_KEY_PASSWORD:?}" "${REDIS_ANNOUNCE_HOST:?}"
+: "${REDIS_ANNOUNCE_HOST:?}"
 # The values go into the config file unquoted: a space would add ACL rules
 # to a user, and a newline any directive. So refuse anything but letters
-# and digits in a password, and anything but a host name's characters in a
-# name.
+# and digits in a password, anything but a hash's lowercase hex in a hash,
+# and anything but a host name's characters in a name.
 only() {
 	case $2 in
-	*[!$1]*) echo "$0: $3 may only contain $4" >&2 && exit 1 ;;
+	"" | *[!$1]*) echo "$0: $3 may only contain $4" >&2 && exit 1 ;;
 	esac
 }
-for v in REDIS_PASSWORD REDIS_REPLICATION_PASSWORD REDIS_SENTINEL_PASSWORD REDIS_TLS_KEY_PASSWORD; do
-	eval "only A-Za-z0-9 \"\$$v\" $v 'letters and digits'"
+# secret NAME prints the compose secret NAME, which must be letters and digits.
+secret() {
+	[ -f "/run/secrets/$1" ] || { echo "$0: secret $1 is missing" >&2 && exit 1; }
+	s=$(cat "/run/secrets/$1")
+	only A-Za-z0-9 "$s" "secret $1" 'letters and digits'
+	printf '%s' "$s"
+}
+# env_hash NAME prints the variable NAME, which must be a SHA-256 hash.
+env_hash() {
+	eval "h=\${$1:-}"
+	only 0-9a-f "$h" "$1" 'lowercase hex (run make up, which writes it)'
+	[ ${#h} -eq 64 ] || { echo "$0: $1 isn't a SHA-256 hash (run make up, which writes it)" >&2 && exit 1; }
+	printf '%s' "$h"
+}
+# matches PASSWORD HASH: whether HASH is PASSWORD's, so a password and the
+# hash it's checked against can't drift apart unnoticed.
+matches() { [ "$(printf '%s' "$1" | sha256sum | cut -d ' ' -f 1)" = "$2" ]; }
+
+replication_password=$(secret redis_replication_password)
+healthcheck_password=$(secret redis_healthcheck_password)
+tls_key_password=$(secret redis_tls_key_password)
+pulsesync_hash=$(env_hash REDIS_PULSESYNC_SHA256)
+replication_hash=$(env_hash REDIS_REPLICATION_SHA256)
+sentinel_hash=$(env_hash REDIS_SENTINEL_SHA256)
+healthcheck_hash=$(env_hash REDIS_HEALTHCHECK_SHA256)
+tls_key_hash=$(env_hash REDIS_TLS_KEY_SHA256)
+ca_hash=$(env_hash REDIS_TLS_CA_SHA256)
+for u in replication healthcheck tls_key; do
+	eval "matches \"\$${u}_password\" \"\$${u}_hash\"" ||
+		{ echo "$0: the $u password doesn't match its hash in infra/redis-tls/users.env; run make up" >&2 && exit 1; }
 done
+# The CA this container mounts must be the one infra/redis-tls/ca.env names:
+# certificates replaced on the host since it was created would otherwise
+# fail only at the next TLS handshake.
+[ "$(sha256sum </etc/redis/tls/ca.pem | cut -d ' ' -f 1)" = "$ca_hash" ] ||
+	{ echo "$0: /etc/redis/tls/ca.pem isn't the CA in infra/redis-tls/ca.env; run make down, then make up" >&2 && exit 1; }
 only A-Za-z0-9.- "$REDIS_ANNOUNCE_HOST" REDIS_ANNOUNCE_HOST 'letters, digits, dots and hyphens'
-only A-Za-z0-9.- "${REDIS_REPLICA_OF:-}" REDIS_REPLICA_OF 'letters, digits, dots and hyphens'
-# The file holds the passwords.
+[ -z "${REDIS_REPLICA_OF:-}" ] ||
+	only A-Za-z0-9.- "$REDIS_REPLICA_OF" REDIS_REPLICA_OF 'letters, digits, dots and hyphens'
+# The file holds the passwords this server logs in with.
 umask 077
 conf=/data/redis.conf
 # Root writes to and chowns this file, in a volume the redis user can write
@@ -66,24 +107,26 @@ fi
 # entrypoint passes a loadmodule for each of its modules on every start, and
 # a rewrite saves them too: loaded twice, Redis refuses to start.
 sed -i -E '/^(user|port|tls-[a-z-]+|appendonly|replica-announce-ip|masteruser|masterauth|requirepass|loadmodule) /d' "$conf"
+# This host's own key and certificate, and the CA (#158).
 tls=/etc/redis/tls
 cat >>"$conf" <<EOF
 port 0
 tls-port 6379
 tls-cert-file $tls/redis.crt
 tls-key-file $tls/redis.key
-tls-key-file-pass $REDIS_TLS_KEY_PASSWORD
+tls-key-file-pass $tls_key_password
 tls-ca-cert-file $tls/ca.pem
 tls-auth-clients no
 tls-replication yes
 appendonly yes
 replica-announce-ip $REDIS_ANNOUNCE_HOST
 masteruser replication
-masterauth $REDIS_REPLICATION_PASSWORD
+masterauth $replication_password
 user default reset off
-user pulsesync reset on >$REDIS_PASSWORD ~* resetchannels +@all -@admin -@dangerous +info
-user replication reset on >$REDIS_REPLICATION_PASSWORD +psync +replconf +ping
-user sentinel reset on >$REDIS_SENTINEL_PASSWORD resetchannels &__sentinel__:hello +multi +slaveof +replicaof +ping +exec +subscribe +config|rewrite +role +publish +info +client|setname +client|kill +script|kill
+user pulsesync reset on #$pulsesync_hash ~* resetchannels +@all -@admin -@dangerous +info
+user replication reset on #$replication_hash +psync +replconf +ping
+user sentinel reset on #$sentinel_hash resetchannels &__sentinel__:hello +multi +slaveof +replicaof +ping +exec +subscribe +config|rewrite +role +publish +info +client|setname +client|kill +script|kill
+user healthcheck reset on #$healthcheck_hash resetchannels +ping
 EOF
 chown -h redis:redis /data "$conf"
 # umask covers only a new file; sed -i keeps an existing one's mode.

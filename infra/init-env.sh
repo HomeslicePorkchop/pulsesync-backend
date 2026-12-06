@@ -54,18 +54,20 @@ else
 	echo "Created infra/.env with generated credentials."
 fi
 
-# TLS certificates, for Kafka (#79) and for Redis and its Sentinels (#139):
-# in each directory, a CA (ca.pem), which clients trust, the server's
-# certificate signed by it, and the names it was made for (sans). The CA's
-# key is deleted once the server's certificate is signed, so nothing else
-# can be signed with it; to renew, delete the directory and re-run. The
-# server's key is encrypted with a password from .env, so the file can be
-# readable by the server's uid in the container. They're also replaced once
-# the server's certificate expires within 30 days, or its names aren't the
-# ones asked for.
+# TLS certificates, for Kafka (#79) and for Redis and its Sentinels (#139,
+# #158): in each directory, a CA (ca.pem), which clients trust, the servers'
+# certificates signed by it, and the names they were made for (sans). The
+# CA's key is deleted once the certificates are signed, so nothing else can
+# be signed with it; to renew, delete the directory and re-run. The servers'
+# keys are encrypted with a password from .env, so the files can be readable
+# by the server's uid in the container. They're also replaced once a
+# certificate expires within 30 days, its names aren't the ones asked for,
+# or a key doesn't open with the key password in .env (it was changed).
 #
-# Kafka's kafka.pem holds the encrypted key and the certificate. Redis's are
-# separate files, redis.key and redis.crt, as Redis reads them.
+# Kafka's kafka.pem holds the encrypted key and the one certificate its three
+# nodes share. Each Redis host has its own key and certificate (#158), with
+# a copy of the CA, in <dir>/<host>/: ca.pem, redis.crt and redis.key, as
+# Redis reads them. Each container mounts only its own directory.
 setting() { sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$1[[:space:]]*=//p" .env | tail -n 1; }
 # names prints the comma-separated names in $1 one per line, sorted, without
 # spaces, quotes or a Windows line ending's CR, so two lists compare equal
@@ -76,31 +78,84 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'rm -rf "$tmp"; exit 130' INT TERM HUP
 renewed=
 
-# certs DIR NAME CN NODE_SANS SANS_SETTING DEFAULT_SANS KEY_PASSWORD_SETTING
+# certs DIR NAME CN NODE_SANS SANS_SETTING DEFAULT_SANS KEY_PASSWORD_SETTING [HOSTS PUBLISHED]
 #
 # NODE_SANS, the servers' own names, are always included (#137): they reach
 # each other by them, so a certificate without them stops them connecting.
 # SANS_SETTING adds the names clients use; DEFAULT_SANS matches
 # .env.example's, for a .env created before it was added.
+#
+# With HOSTS (space-separated), each host gets its own key and certificate
+# in DIR/<host>/, for its name under pulsesync.internal (NODE_SANS is then
+# unused). Only the hosts in PUBLISHED, the ones clients reach by other
+# names, also get SANS_SETTING's: any host's key passes for every name in
+# its certificate, so a host that isn't published mustn't hold those names.
+# DIR/sans then records each host's names, prefixed with the host.
 certs() {
-	dir=$1 name=$2 cn=$3
-	cert=$dir/$name.crt
-	[ "$name" = kafka ] && cert=$dir/kafka.pem
-	sans=$(setting "$5" | tr -d " \"'\r")
-	sans=$4,${sans:-$6}
+	dir=$1 name=$2 cn=$3 hosts=${8:-} published=${9:-}
+	extra=$(setting "$5" | tr -d " \"'\r")
+	extra=${extra:-$6}
+	sans=$4,$extra
+	if [ -n "$hosts" ]; then
+		sans=
+		for h in $hosts; do
+			hs=DNS:$h.pulsesync.internal
+			case " $published " in *" $h "*) hs=$hs,$extra ;; esac
+			sans=$sans$(printf '%s\n' "$hs" | tr , '\n' | sed "s|^|$h/|" | tr '\n' ,)
+		done
+		sans=${sans%,}
+	fi
+	if [ -n "$hosts" ]; then
+		files=
+		for h in $hosts; do files="$files $dir/$h/$name.crt $dir/$h/$name.key"; done
+	elif [ "$name" = kafka ]; then
+		files=$dir/kafka.pem
+	else
+		files=$dir/$name.crt
+	fi
 	renew=
-	if [ -f "$dir/ca.pem" ] && [ -f "$cert" ]; then
-		command -v openssl >/dev/null || return 0
-		# The names are compared with the list the certificate was made
-		# from, not parsed out of it, as openssl versions print them
-		# differently (an IPv6 address in full, for one). A certificate
-		# from before the list was kept has none, so it's replaced once.
-		if ! openssl x509 -checkend 2592000 -noout -in "$cert" >/dev/null 2>&1; then
-			echo "The TLS certificate in infra/$dir/ expires within 30 days (or can't be read); replacing it."
-		elif [ "$(names "$(cat "$dir/sans" 2>/dev/null)")" != "$(names "$sans")" ]; then
-			echo "The TLS certificate in infra/$dir/ isn't for the names $sans; replacing it."
+	if [ -f "$dir/ca.pem" ]; then
+		missing= stale=
+		for f in $files; do [ -f "$f" ] || missing=$f; done
+		# A run interrupted while moving the new files in can leave a host's
+		# copy of the CA different from DIR/ca.pem, which the services trust.
+		for h in $hosts; do cmp -s "$dir/$h/ca.pem" "$dir/ca.pem" || stale=$dir/$h/ca.pem; done
+		if [ -n "$missing" ]; then
+			# A file was deleted, or the directory is from before #158 (one
+			# certificate for all of the Redis hosts).
+			echo "infra/$missing is missing; replacing the TLS certificates in infra/$dir/."
+		elif [ -n "$stale" ]; then
+			echo "infra/$stale isn't infra/$dir/ca.pem; replacing the TLS certificates in infra/$dir/."
 		else
-			return 0
+			command -v openssl >/dev/null || return 0
+			# The names are compared with the list the certificates were made
+			# from, not parsed out of them, as openssl versions print them
+			# differently (an IPv6 address in full, for one). A certificate
+			# from before the list was kept has none, so it's replaced once.
+			expiring=
+			for f in $files; do
+				case $f in *.key) continue ;; esac
+				openssl x509 -checkend 2592000 -noout -in "$f" >/dev/null 2>&1 || expiring=$f
+			done
+			# The keys must open with the password in .env: changed there,
+			# they're re-made with it.
+			locked=
+			TLS_KEY_PASSWORD=$(setting "$7")
+			export TLS_KEY_PASSWORD
+			for f in $files; do
+				case $f in *.crt) continue ;; esac
+				openssl pkey -in "$f" -passin env:TLS_KEY_PASSWORD -noout 2>/dev/null || locked=$f
+			done
+			unset TLS_KEY_PASSWORD
+			if [ -n "$locked" ]; then
+				echo "infra/$locked doesn't open with $7 from infra/.env; replacing the TLS certificates in infra/$dir/."
+			elif [ -n "$expiring" ]; then
+				echo "The TLS certificate infra/$expiring expires within 30 days (or can't be read); replacing the ones in infra/$dir/."
+			elif [ "$(names "$(cat "$dir/sans" 2>/dev/null)")" != "$(names "$sans")" ]; then
+				echo "The TLS certificates in infra/$dir/ aren't for the names $sans; replacing them."
+			else
+				return 0
+			fi
 		fi
 		renew=1
 	fi
@@ -119,25 +174,50 @@ certs() {
 		umask 077
 		openssl req -x509 -newkey rsa:3072 -nodes -days 825 -subj "/CN=PulseSync $cn CA" \
 			-keyout "$tmp/ca.key" -out "$tmp/ca.pem" 2>/dev/null
-		openssl req -new -newkey rsa:3072 -nodes -subj "/CN=$name" \
-			-keyout "$tmp/server.key" -out "$tmp/server.csr" 2>/dev/null
-		printf '%s\n' "subjectAltName=$sans" "basicConstraints=critical,CA:FALSE" \
-			"keyUsage=critical,digitalSignature,keyEncipherment" "extendedKeyUsage=serverAuth,clientAuth" >"$tmp/ext"
-		openssl x509 -req -days 825 -in "$tmp/server.csr" -CA "$tmp/ca.pem" -CAkey "$tmp/ca.key" \
-			-set_serial "0x$(openssl rand -hex 16)" -extfile "$tmp/ext" -out "$tmp/server.crt" 2>/dev/null
-		openssl pkcs8 -topk8 -v2 aes-256-cbc -in "$tmp/server.key" -passout env:TLS_KEY_PASSWORD -out "$tmp/server.key.enc"
+		# sign OUT CN SANS: an encrypted key OUT.key and a certificate OUT.crt.
+		sign() {
+			openssl req -new -newkey rsa:3072 -nodes -subj "/CN=$2" \
+				-keyout "$1.plain" -out "$1.csr" 2>/dev/null
+			printf '%s\n' "subjectAltName=$3" "basicConstraints=critical,CA:FALSE" \
+				"keyUsage=critical,digitalSignature,keyEncipherment" "extendedKeyUsage=serverAuth,clientAuth" >"$1.ext"
+			openssl x509 -req -days 825 -in "$1.csr" -CA "$tmp/ca.pem" -CAkey "$tmp/ca.key" \
+				-set_serial "0x$(openssl rand -hex 16)" -extfile "$1.ext" -out "$1.crt" 2>/dev/null
+			openssl pkcs8 -topk8 -v2 aes-256-cbc -in "$1.plain" -passout env:TLS_KEY_PASSWORD -out "$1.key"
+			rm -f "$1.plain" "$1.csr" "$1.ext"
+		}
+		if [ -n "$hosts" ]; then
+			for h in $hosts; do
+				mkdir "$tmp/$h"
+				hs=DNS:$h.pulsesync.internal
+				case " $published " in *" $h "*) hs=$hs,$extra ;; esac
+				sign "$tmp/$h/$name" "$h.pulsesync.internal" "$hs"
+				cp "$tmp/ca.pem" "$tmp/$h/ca.pem"
+			done
+		else
+			sign "$tmp/server" "$name" "$sans"
+		fi
 	)
 	unset TLS_KEY_PASSWORD
 	mkdir -p "$dir"
 	printf '%s\n' "$sans" >"$tmp/sans"
-	# Readable by the containers' users: ca.pem is public and the key is encrypted.
-	if [ "$name" = kafka ]; then
-		cat "$tmp/server.key.enc" "$tmp/server.crt" >"$tmp/out"
-		chmod 644 "$tmp/ca.pem" "$tmp/out" "$tmp/sans"
+	# Readable by the containers' users: ca.pem is public and the keys are encrypted.
+	chmod 644 "$tmp/ca.pem" "$tmp/sans"
+	if [ -n "$hosts" ]; then
+		for h in $hosts; do
+			chmod 644 "$tmp/$h"/*
+			chmod 755 "$tmp/$h"
+			rm -rf "${dir:?}/$h"
+			mv "$tmp/$h" "$dir/$h"
+		done
+		# The key and certificate all the hosts shared before #158.
+		rm -f "$dir/$name.key" "$dir/$name.crt"
+	elif [ "$name" = kafka ]; then
+		cat "$tmp/server.key" "$tmp/server.crt" >"$tmp/out"
+		chmod 644 "$tmp/out"
 		mv "$tmp/out" "$dir/kafka.pem"
 	else
-		chmod 644 "$tmp/ca.pem" "$tmp/server.crt" "$tmp/server.key.enc" "$tmp/sans"
-		mv "$tmp/server.key.enc" "$dir/$name.key"
+		chmod 644 "$tmp/server.crt" "$tmp/server.key"
+		mv "$tmp/server.key" "$dir/$name.key"
 		mv "$tmp/server.crt" "$dir/$name.crt"
 	fi
 	mv "$tmp/ca.pem" "$dir/ca.pem"
@@ -146,12 +226,100 @@ certs() {
 	[ -z "$renew" ] || renewed="$renewed $dir"
 }
 
+# The SHA-256 hashes of the Redis users' passwords (#158), which the servers
+# and Sentinels check logins against (`user ... #<hash>`), so a container
+# holds in plaintext only the passwords it logs in with itself, which compose
+# gives it as secrets. Also the TLS key password's hash, which the scripts
+# check their key password against. Rewritten on every run, so a changed
+# password takes effect: every Redis container loads the whole file, so a
+# changed hash makes `make up` recreate all of them (compose doesn't
+# recreate a container for a changed secret).
+#
+# The hash must be of exactly what compose passes on, and the TLS keys are
+# encrypted with the value as written in .env, so quotes and Windows line
+# endings, which compose strips, are refused. Compose also takes a variable
+# set in the shell over infra/.env, so one that's set and differs is
+# refused. Values must be letters and digits, as the scripts write them into
+# config files unquoted, and at least 24 of them: the hashes are visible to
+# anyone who can run `docker inspect`, and a short password could be found
+# from its hash.
+redis_secret_hash() {
+	v=$(setting "$1")
+	# Refused rather than stripped, as compose strips them but not every
+	# reader of .env does: the keys are encrypted with the line as written.
+	case $v in
+	*"$(printf '\r')"*)
+		# printf, not echo: dash's echo would turn the \r into a carriage return.
+		printf '%s\n' "init-env.sh: infra/.env has Windows line endings; convert it (e.g. sed -i 's/\\r\$//' infra/.env)" >&2
+		exit 1
+		;;
+	*\"* | *\'*)
+		echo "init-env.sh: $1 in infra/.env is quoted; write it without quotes" >&2
+		exit 1
+		;;
+	*" #"* | *"	#"*)
+		echo "init-env.sh: $1 in infra/.env has a comment after it; put the comment on a line of its own" >&2
+		exit 1
+		;;
+	"" | *[!A-Za-z0-9]*)
+		echo "init-env.sh: $1 in infra/.env must be letters and digits only" >&2
+		exit 1
+		;;
+	esac
+	if [ ${#v} -lt 24 ]; then
+		echo "init-env.sh: $1 in infra/.env must be at least 24 characters (it's hashed where docker inspect shows it)" >&2
+		exit 1
+	fi
+	eval "shell_set=\${$1+x} shell_value=\${$1:-}"
+	if [ -n "$shell_set" ] && [ "$shell_value" != "$v" ]; then
+		echo "init-env.sh: $1 is set in your shell and differs from infra/.env; compose would use the shell's. Unset it (unset $1)" >&2
+		exit 1
+	fi
+	command -v openssl >/dev/null || {
+		echo "init-env.sh: openssl is needed to hash the Redis passwords" >&2
+		exit 1
+	}
+	printf '%s' "$v" | openssl dgst -sha256 -r | cut -d ' ' -f 1
+}
+# Each assignment on its own, so set -e stops here if one fails. Before the
+# certificates, whose keys are encrypted with REDIS_TLS_KEY_PASSWORD.
+h_pulsesync=$(redis_secret_hash REDIS_PASSWORD)
+h_replication=$(redis_secret_hash REDIS_REPLICATION_PASSWORD)
+h_sentinel=$(redis_secret_hash REDIS_SENTINEL_PASSWORD)
+h_peer=$(redis_secret_hash REDIS_SENTINEL_PEER_PASSWORD)
+h_healthcheck=$(redis_secret_hash REDIS_HEALTHCHECK_PASSWORD)
+h_tls_key=$(redis_secret_hash REDIS_TLS_KEY_PASSWORD)
 certs kafka-tls kafka Kafka DNS:kafka-1,DNS:kafka-2,DNS:kafka-3 \
 	KAFKA_TLS_SANS DNS:localhost,IP:127.0.0.1 KAFKA_TLS_KEY_PASSWORD
-# One certificate for both Redis servers and the three Sentinels.
-certs redis-tls redis Redis \
-	DNS:redis.pulsesync.internal,DNS:redis-replica.pulsesync.internal,DNS:redis-sentinel-1.pulsesync.internal,DNS:redis-sentinel-2.pulsesync.internal,DNS:redis-sentinel-3.pulsesync.internal \
-	REDIS_TLS_SANS DNS:localhost,IP:127.0.0.1 REDIS_TLS_KEY_PASSWORD
+# A key and certificate per Redis server and Sentinel (#158). Only the two
+# servers are published (on the host's ports), so only they get
+# REDIS_TLS_SANS's names.
+certs redis-tls redis Redis "" REDIS_TLS_SANS DNS:localhost,IP:127.0.0.1 REDIS_TLS_KEY_PASSWORD \
+	"redis redis-replica redis-sentinel-1 redis-sentinel-2 redis-sentinel-3" "redis redis-replica"
+
+# The hash of the CA's file, in its own file: everything that trusts the
+# Redis CA loads it (the Redis containers and the services), so new
+# certificates make `make up` recreate them all. A container keeps the files
+# it was started with, even once they're replaced on the host, and a
+# restarted one could then no longer mount its directory.
+h_ca=$(openssl dgst -sha256 -r <redis-tls/ca.pem | cut -d ' ' -f 1)
+(
+	umask 077
+	printf '%s\n' \
+		"# Written by infra/init-env.sh from infra/.env on every run; don't edit (#158)." \
+		"REDIS_PULSESYNC_SHA256=$h_pulsesync" \
+		"REDIS_REPLICATION_SHA256=$h_replication" \
+		"REDIS_SENTINEL_SHA256=$h_sentinel" \
+		"REDIS_PEER_SHA256=$h_peer" \
+		"REDIS_HEALTHCHECK_SHA256=$h_healthcheck" \
+		"REDIS_TLS_KEY_SHA256=$h_tls_key" >"$tmp/users.env"
+	printf '%s\n' \
+		"# Written by infra/init-env.sh on every run; don't edit (#158)." \
+		"REDIS_TLS_CA_SHA256=$h_ca" >"$tmp/ca.env"
+)
+chmod 644 "$tmp/ca.env"
+mv "$tmp/users.env" redis-tls/users.env
+mv "$tmp/ca.env" redis-tls/ca.env
 
 # A running server still serves the old certificate, which the new CA doesn't
 # trust, so stop here rather than let `make up` fail on a healthcheck.

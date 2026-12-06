@@ -18,18 +18,16 @@ name: pulsesync
 # Mounts shared by several services. The source must exist (infra/init-env.sh
 # creates kafka-tls/ and redis-tls/), so a missing file is an error, not a
 # new directory.
+# The Redis CA, for the services. Whatever mounts it also loads
+# redis-tls/ca.env (*redis-ca-env), the CA's hash, so new certificates make
+# `make up` recreate it: a container keeps the file it was started with.
+x-redis-ca-env: &redis-ca-env
+  - path: ./redis-tls/ca.env
+    required: true
 x-redis-ca: &redis-ca
   type: bind
   source: ./redis-tls/ca.pem
   target: /etc/redis/tls/ca.pem
-  read_only: true
-  bind:
-    create_host_path: false
-# The Redis servers' and Sentinels' certificate, its encrypted key and the CA.
-x-redis-tls: &redis-tls
-  type: bind
-  source: ./redis-tls
-  target: /etc/redis/tls
   read_only: true
   bind:
     create_host_path: false
@@ -256,23 +254,36 @@ services:
   #
   # Every connection to them uses TLS, verified against infra/redis-tls/ca.pem,
   # and each kind of client logs in as its own Redis user (see "Redis
-  # security" in README.md). The healthchecks log in as pulsesync.
+  # security" in README.md). Each container gets only the passwords it logs
+  # in with, as secrets (#158), and checks the other users' logins against
+  # the hashes in redis-tls/users.env, which `make up` (init-env.sh) writes.
+  # Every Redis container loads all the hashes, and the CA's (ca.env), so
+  # changing any password or the certificates recreates all of them: compose
+  # doesn't recreate a container when only a secret or a mounted file
+  # changes. Each mounts only its own key and certificate, from
+  # redis-tls/<service>/. The healthchecks log in as healthcheck, which may
+  # only PING. They connect to 127.0.0.1 expecting the container's own name,
+  # which every certificate has (a Sentinel's has no other).
   redis:
     <<: &redis-node
       image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
       entrypoint: ["/bin/sh", "-e", "/etc/redis/pulsesync/node.sh"]
       healthcheck:
-        test: ["CMD-SHELL", "redis-cli --tls --cacert /etc/redis/tls/ca.pem --user pulsesync ping | grep -q PONG"]
+        test: ["CMD-SHELL", "REDISCLI_AUTH=$$(cat /run/secrets/redis_healthcheck_password) redis-cli --tls --cacert /etc/redis/tls/ca.pem --tls-expected-peer-name \"$$REDIS_ANNOUNCE_HOST\" --user healthcheck ping | grep -q PONG"]
         interval: 5s
         timeout: 5s
         retries: 12
       restart: on-failure
+      env_file: &redis-users
+        - path: ./redis-tls/users.env
+          required: true
+        - path: ./redis-tls/ca.env
+          required: true
+      secrets:
+        - redis_replication_password
+        - redis_healthcheck_password
+        - redis_tls_key_password
     environment:
-      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
-      REDIS_REPLICATION_PASSWORD: ${REDIS_REPLICATION_PASSWORD:?}
-      REDIS_SENTINEL_PASSWORD: ${REDIS_SENTINEL_PASSWORD:?}
-      REDIS_TLS_KEY_PASSWORD: ${REDIS_TLS_KEY_PASSWORD:?}
-      REDISCLI_AUTH: ${REDIS_PASSWORD:?}
       REDIS_ANNOUNCE_HOST: redis.pulsesync.internal
     networks:
       default:
@@ -282,16 +293,16 @@ services:
     volumes:
       - redis-data:/data
       - ./redis/node.sh:/etc/redis/pulsesync/node.sh:ro
-      - *redis-tls
+      - type: bind
+        source: ./redis-tls/redis
+        target: /etc/redis/tls
+        read_only: true
+        bind:
+          create_host_path: false
 
   redis-replica:
     <<: *redis-node
     environment:
-      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
-      REDIS_REPLICATION_PASSWORD: ${REDIS_REPLICATION_PASSWORD:?}
-      REDIS_SENTINEL_PASSWORD: ${REDIS_SENTINEL_PASSWORD:?}
-      REDIS_TLS_KEY_PASSWORD: ${REDIS_TLS_KEY_PASSWORD:?}
-      REDISCLI_AUTH: ${REDIS_PASSWORD:?}
       REDIS_ANNOUNCE_HOST: redis-replica.pulsesync.internal
       # Only on its first start; after that, the role Sentinel last gave it.
       REDIS_REPLICA_OF: redis.pulsesync.internal
@@ -303,7 +314,12 @@ services:
     volumes:
       - redis-replica-data:/data
       - ./redis/node.sh:/etc/redis/pulsesync/node.sh:ro
-      - *redis-tls
+      - type: bind
+        source: ./redis-tls/redis-replica
+        target: /etc/redis/tls
+        read_only: true
+        bind:
+          create_host_path: false
     depends_on:
       redis:
         condition: service_healthy
@@ -314,22 +330,23 @@ services:
       image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
       entrypoint: ["/bin/sh", "-e", "/etc/redis/pulsesync/sentinel.sh"]
       healthcheck:
-        test: ["CMD-SHELL", "redis-cli --tls --cacert /etc/redis/tls/ca.pem -p 26379 --user pulsesync ping | grep -q PONG"]
+        test: ["CMD-SHELL", "REDISCLI_AUTH=$$(cat /run/secrets/redis_healthcheck_password) redis-cli --tls --cacert /etc/redis/tls/ca.pem --tls-expected-peer-name \"$$SENTINEL_ANNOUNCE_HOST\" -p 26379 --user healthcheck ping | grep -q PONG"]
         interval: 5s
         timeout: 5s
         retries: 12
       restart: on-failure
+      env_file: *redis-users
+      secrets:
+        - redis_sentinel_password
+        - redis_sentinel_peer_password
+        - redis_healthcheck_password
+        - redis_tls_key_password
       # The first start's config names the primary by hostname, which must
       # resolve.
       depends_on:
         redis:
           condition: service_healthy
     environment:
-      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
-      REDIS_SENTINEL_PASSWORD: ${REDIS_SENTINEL_PASSWORD:?}
-      REDIS_SENTINEL_PEER_PASSWORD: ${REDIS_SENTINEL_PEER_PASSWORD:?}
-      REDIS_TLS_KEY_PASSWORD: ${REDIS_TLS_KEY_PASSWORD:?}
-      REDISCLI_AUTH: ${REDIS_PASSWORD:?}
       REDIS_MASTER_NAME: &redis-master-name pulsesync
       # Only on its first start; after that, the primary it last knew of.
       REDIS_PRIMARY_HOST: &redis-primary-host redis.pulsesync.internal
@@ -340,16 +357,16 @@ services:
     volumes:
       - redis-sentinel-1-data:/data
       - ./redis/sentinel.sh:/etc/redis/pulsesync/sentinel.sh:ro
-      - *redis-tls
+      - type: bind
+        source: ./redis-tls/redis-sentinel-1
+        target: /etc/redis/tls
+        read_only: true
+        bind:
+          create_host_path: false
 
   redis-sentinel-2:
     <<: *redis-sentinel
     environment:
-      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
-      REDIS_SENTINEL_PASSWORD: ${REDIS_SENTINEL_PASSWORD:?}
-      REDIS_SENTINEL_PEER_PASSWORD: ${REDIS_SENTINEL_PEER_PASSWORD:?}
-      REDIS_TLS_KEY_PASSWORD: ${REDIS_TLS_KEY_PASSWORD:?}
-      REDISCLI_AUTH: ${REDIS_PASSWORD:?}
       REDIS_MASTER_NAME: *redis-master-name
       REDIS_PRIMARY_HOST: *redis-primary-host
       SENTINEL_ANNOUNCE_HOST: redis-sentinel-2.pulsesync.internal
@@ -359,16 +376,16 @@ services:
     volumes:
       - redis-sentinel-2-data:/data
       - ./redis/sentinel.sh:/etc/redis/pulsesync/sentinel.sh:ro
-      - *redis-tls
+      - type: bind
+        source: ./redis-tls/redis-sentinel-2
+        target: /etc/redis/tls
+        read_only: true
+        bind:
+          create_host_path: false
 
   redis-sentinel-3:
     <<: *redis-sentinel
     environment:
-      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
-      REDIS_SENTINEL_PASSWORD: ${REDIS_SENTINEL_PASSWORD:?}
-      REDIS_SENTINEL_PEER_PASSWORD: ${REDIS_SENTINEL_PEER_PASSWORD:?}
-      REDIS_TLS_KEY_PASSWORD: ${REDIS_TLS_KEY_PASSWORD:?}
-      REDISCLI_AUTH: ${REDIS_PASSWORD:?}
       REDIS_MASTER_NAME: *redis-master-name
       REDIS_PRIMARY_HOST: *redis-primary-host
       SENTINEL_ANNOUNCE_HOST: redis-sentinel-3.pulsesync.internal
@@ -378,7 +395,12 @@ services:
     volumes:
       - redis-sentinel-3-data:/data
       - ./redis/sentinel.sh:/etc/redis/pulsesync/sentinel.sh:ro
-      - *redis-tls
+      - type: bind
+        source: ./redis-tls/redis-sentinel-3
+        target: /etc/redis/tls
+        read_only: true
+        bind:
+          create_host_path: false
 
   timescaledb:
     image: timescale/timescaledb:2.32.1-pg18@sha256:70e6526ad8e31e3f4833f2c5863b50b92d7a6bee4d432ad1f660e2c6dd956d94
@@ -526,6 +548,7 @@ services:
         condition: service_healthy
       timescaledb:
         condition: service_healthy
+    env_file: *redis-ca-env
     environment:
       LOG_LEVEL: ${WORKERS_LOG_LEVEL:-info}
       # Must match ingest's, or the workers drop frames ingest accepted.
@@ -588,6 +611,7 @@ services:
         condition: service_healthy
       timescaledb:
         condition: service_healthy
+    env_file: *redis-ca-env
     environment:
       LOG_LEVEL: ${ALERTS_LOG_LEVEL:-info}
       LOG_HASH_KEY: ${LOG_HASH_KEY:-}
@@ -854,6 +878,21 @@ services:
       interval: 5s
       timeout: 5s
       retries: 12
+
+# The Redis passwords each Redis container logs in with (#158), from
+# infra/.env. Compose copies each into /run/secrets/ in the containers that
+# list it, so none is in a container's environment.
+secrets:
+  redis_replication_password:
+    environment: REDIS_REPLICATION_PASSWORD
+  redis_sentinel_password:
+    environment: REDIS_SENTINEL_PASSWORD
+  redis_sentinel_peer_password:
+    environment: REDIS_SENTINEL_PEER_PASSWORD
+  redis_healthcheck_password:
+    environment: REDIS_HEALTHCHECK_PASSWORD
+  redis_tls_key_password:
+    environment: REDIS_TLS_KEY_PASSWORD
 
 volumes:
   kafka-1-data:
