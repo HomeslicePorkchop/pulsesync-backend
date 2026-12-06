@@ -34,6 +34,7 @@ import (
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/recipients"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/redisconn/redisconntest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/stacktest"
 )
 
@@ -77,11 +78,7 @@ func integrationStackOn(t *testing.T, topic string) stack {
 		}
 		return def
 	}
-	rdb := redis.NewClient(&redis.Options{Addr: redisAddr, Password: setting("REDIS_PASSWORD", "")})
-	t.Cleanup(func() { _ = rdb.Close() })
-	if err := rdb.Ping(t.Context()).Err(); err != nil {
-		t.Fatalf("connect to Redis: %v", err)
-	}
+	rdb := redisconntest.Primary(t, redisAddr, setting("REDIS_PASSWORD", ""))
 	// Built from the settings, never printed: it carries the password.
 	dsn := (&url.URL{
 		Scheme:   "postgres",

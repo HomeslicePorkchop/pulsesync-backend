@@ -12,6 +12,7 @@ import (
 
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/redisconn"
 )
 
 // defaultFCMEndpoint is FCM's HTTP v1 API.
@@ -31,10 +32,10 @@ type Config struct {
 	// Group is the Kafka consumer group (ALERTS_GROUP). Every instance in the
 	// group shares the alerts partitions.
 	Group string
-	// RedisAddr is the Redis server's host:port (REDIS_ADDR).
-	RedisAddr string
-	// RedisPassword is Redis's password (REDIS_PASSWORD). It never prints.
-	RedisPassword config.Secret
+	// Redis is how to reach Redis (REDIS_ADDR, REDIS_USERNAME,
+	// REDIS_PASSWORD, REDIS_TLS_CA_FILE, REDIS_SENTINEL_ADDRS,
+	// REDIS_SENTINEL_MASTER).
+	Redis redisconn.Config
 	// DatabaseURL is the Postgres connection string the recipients are read
 	// from (DATABASE_URL). It carries a password, so it never prints.
 	DatabaseURL config.Secret
@@ -82,16 +83,16 @@ func LoadConfig() (Config, error) {
 		MetricsAddr:       env("ALERTS_METRICS_ADDR", ":9105"),
 		KafkaBrokers:      strings.Split(env("KAFKA_BROKERS", "kafka:9092"), ","),
 		Group:             env("ALERTS_GROUP", "alerts"),
-		RedisAddr:         env("REDIS_ADDR", "redis:6379"),
-		RedisPassword:     config.Secret(os.Getenv("REDIS_PASSWORD")),
 		DatabaseURL:       config.Secret(os.Getenv("DATABASE_URL")),
 		FirebaseProjectID: strings.TrimSpace(os.Getenv("FIREBASE_PROJECT_ID")),
 		CredentialsFile:   strings.TrimSpace(os.Getenv("FCM_CREDENTIALS_FILE")),
 		FCMEndpoint:       strings.TrimRight(env("FCM_ENDPOINT", defaultFCMEndpoint), "/"),
 	}
+	var err error
+	if cfg.Redis, err = redisconn.LoadConfig(); err != nil {
+		return Config{}, fmt.Errorf("alerts: %w", err)
+	}
 	switch {
-	case len(cfg.RedisPassword) == 0:
-		return Config{}, errors.New("alerts: REDIS_PASSWORD is required")
 	case len(cfg.DatabaseURL) == 0:
 		return Config{}, errors.New("alerts: DATABASE_URL is required")
 	case cfg.FirebaseProjectID == "":
@@ -104,7 +105,6 @@ func LoadConfig() (Config, error) {
 	default:
 		return Config{}, fmt.Errorf("alerts: FCM_CREDENTIALS must be empty (use FCM_CREDENTIALS_FILE's key, or run dry) or adc, got %q", v)
 	}
-	var err error
 	if cfg.Kafka, err = kafkaauth.LoadConfig(); err != nil {
 		return Config{}, fmt.Errorf("alerts: %w", err)
 	}

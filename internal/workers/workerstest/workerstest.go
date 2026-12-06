@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/redisconn/redisconntest"
 )
 
 // The workers' names, which this package can't import from them: their own
@@ -52,8 +52,9 @@ const (
 // next frame starts it afresh.
 //
 // env is the parsed infra/.env, for the Redis and Kafka passwords;
-// WORKERS_TEST_REDIS_ADDR and KAFKA_TEST_BROKERS, which `make test-integration`
-// sets, say where they are. Without them the state is left, and logged.
+// WORKERS_TEST_REDIS_ADDR (both Redis servers, either of which may be the
+// primary) and KAFKA_TEST_BROKERS, which `make test-integration` sets, say
+// where they are. Without them the state is left, and logged.
 func ForgetDevices(t testing.TB, env map[string]string, devices ...string) {
 	t.Helper()
 	setting := func(k, def string) string {
@@ -94,7 +95,11 @@ func ForgetDevices(t testing.TB, env map[string]string, devices ...string) {
 		}
 		ctx, cancel = context.WithTimeout(context.Background(), stepTimeout)
 		defer cancel()
-		rdb := redis.NewClient(&redis.Options{Addr: redisAddr, Password: password})
+		rdb, err := redisconntest.Dial(ctx, redisAddr, password)
+		if err != nil {
+			t.Errorf("forget devices %v: %v", devices, err)
+			return
+		}
 		defer func() { _ = rdb.Close() }()
 		pipe := rdb.Pipeline()
 		for _, id := range devices {

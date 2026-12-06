@@ -14,7 +14,23 @@
 name: pulsesync
 
 # Mounts shared by several services. The source must exist (infra/init-env.sh
-# creates kafka-tls/), so a missing file is an error, not a new directory.
+# creates kafka-tls/ and redis-tls/), so a missing file is an error, not a
+# new directory.
+x-redis-ca: &redis-ca
+  type: bind
+  source: ./redis-tls/ca.pem
+  target: /etc/redis/tls/ca.pem
+  read_only: true
+  bind:
+    create_host_path: false
+# The Redis servers' and Sentinels' certificate, its encrypted key and the CA.
+x-redis-tls: &redis-tls
+  type: bind
+  source: ./redis-tls
+  target: /etc/redis/tls
+  read_only: true
+  bind:
+    create_host_path: false
 x-kafka-ca: &kafka-ca
   type: bind
   source: ./kafka-tls/ca.pem
@@ -150,20 +166,144 @@ services:
     entrypoint: ["/bin/sh", "-e", "/etc/kafka/pulsesync/init.sh"]
     restart: "no"
 
+  # Redis runs as two servers, started as primary (redis) and replica
+  # (redis-replica), and three Sentinels that promote the replica when the
+  # primary stops (#139). Either server may be the primary later: the
+  # services ask the Sentinels which one is. See "Redis failover" in
+  # README.md.
+  #
+  # The servers and Sentinels know each other by the dotted aliases below,
+  # not the service names. Once a container stops, looking up its name goes
+  # to the host's resolver, and Docker Desktop on Windows takes about 3 s to
+  # refuse a single-label name such as redis, against 0.1 s for a dotted
+  # one. A Sentinel looks names up on its one thread, so 3 s each time puts
+  # it in TILT mode, where it does nothing for 30 s: no failover.
+  #
+  # Every connection to them uses TLS, verified against infra/redis-tls/ca.pem,
+  # and each kind of client logs in as its own Redis user (see "Redis
+  # security" in README.md). The healthchecks log in as pulsesync.
   redis:
-    image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
-    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?}", "--appendonly", "yes"]
+    <<: &redis-node
+      image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+      entrypoint: ["/bin/sh", "-e", "/etc/redis/pulsesync/node.sh"]
+      healthcheck:
+        test: ["CMD-SHELL", "redis-cli --tls --cacert /etc/redis/tls/ca.pem --user pulsesync ping | grep -q PONG"]
+        interval: 5s
+        timeout: 5s
+        retries: 12
+      restart: on-failure
     environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+      REDIS_REPLICATION_PASSWORD: ${REDIS_REPLICATION_PASSWORD:?}
+      REDIS_SENTINEL_PASSWORD: ${REDIS_SENTINEL_PASSWORD:?}
+      REDIS_TLS_KEY_PASSWORD: ${REDIS_TLS_KEY_PASSWORD:?}
       REDISCLI_AUTH: ${REDIS_PASSWORD:?}
+      REDIS_ANNOUNCE_HOST: redis.pulsesync.internal
+    networks:
+      default:
+        aliases: [redis.pulsesync.internal]
     ports:
       - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
     volumes:
       - redis-data:/data
-    healthcheck:
-      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
-      interval: 5s
-      timeout: 5s
-      retries: 12
+      - ./redis/node.sh:/etc/redis/pulsesync/node.sh:ro
+      - *redis-tls
+
+  redis-replica:
+    <<: *redis-node
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+      REDIS_REPLICATION_PASSWORD: ${REDIS_REPLICATION_PASSWORD:?}
+      REDIS_SENTINEL_PASSWORD: ${REDIS_SENTINEL_PASSWORD:?}
+      REDIS_TLS_KEY_PASSWORD: ${REDIS_TLS_KEY_PASSWORD:?}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?}
+      REDIS_ANNOUNCE_HOST: redis-replica.pulsesync.internal
+      # Only on its first start; after that, the role Sentinel last gave it.
+      REDIS_REPLICA_OF: redis.pulsesync.internal
+    networks:
+      default:
+        aliases: [redis-replica.pulsesync.internal]
+    ports:
+      - "127.0.0.1:${REDIS_REPLICA_HOST_PORT:-6380}:6379"
+    volumes:
+      - redis-replica-data:/data
+      - ./redis/node.sh:/etc/redis/pulsesync/node.sh:ro
+      - *redis-tls
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # Each Sentinel's state is in its config file, in its volume.
+  redis-sentinel-1:
+    <<: &redis-sentinel
+      image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+      entrypoint: ["/bin/sh", "-e", "/etc/redis/pulsesync/sentinel.sh"]
+      healthcheck:
+        test: ["CMD-SHELL", "redis-cli --tls --cacert /etc/redis/tls/ca.pem -p 26379 --user pulsesync ping | grep -q PONG"]
+        interval: 5s
+        timeout: 5s
+        retries: 12
+      restart: on-failure
+      # The first start's config names the primary by hostname, which must
+      # resolve.
+      depends_on:
+        redis:
+          condition: service_healthy
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+      REDIS_SENTINEL_PASSWORD: ${REDIS_SENTINEL_PASSWORD:?}
+      REDIS_SENTINEL_PEER_PASSWORD: ${REDIS_SENTINEL_PEER_PASSWORD:?}
+      REDIS_TLS_KEY_PASSWORD: ${REDIS_TLS_KEY_PASSWORD:?}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?}
+      REDIS_MASTER_NAME: &redis-master-name pulsesync
+      # Only on its first start; after that, the primary it last knew of.
+      REDIS_PRIMARY_HOST: &redis-primary-host redis.pulsesync.internal
+      SENTINEL_ANNOUNCE_HOST: redis-sentinel-1.pulsesync.internal
+    networks:
+      default:
+        aliases: [redis-sentinel-1.pulsesync.internal]
+    volumes:
+      - redis-sentinel-1-data:/data
+      - ./redis/sentinel.sh:/etc/redis/pulsesync/sentinel.sh:ro
+      - *redis-tls
+
+  redis-sentinel-2:
+    <<: *redis-sentinel
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+      REDIS_SENTINEL_PASSWORD: ${REDIS_SENTINEL_PASSWORD:?}
+      REDIS_SENTINEL_PEER_PASSWORD: ${REDIS_SENTINEL_PEER_PASSWORD:?}
+      REDIS_TLS_KEY_PASSWORD: ${REDIS_TLS_KEY_PASSWORD:?}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?}
+      REDIS_MASTER_NAME: *redis-master-name
+      REDIS_PRIMARY_HOST: *redis-primary-host
+      SENTINEL_ANNOUNCE_HOST: redis-sentinel-2.pulsesync.internal
+    networks:
+      default:
+        aliases: [redis-sentinel-2.pulsesync.internal]
+    volumes:
+      - redis-sentinel-2-data:/data
+      - ./redis/sentinel.sh:/etc/redis/pulsesync/sentinel.sh:ro
+      - *redis-tls
+
+  redis-sentinel-3:
+    <<: *redis-sentinel
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+      REDIS_SENTINEL_PASSWORD: ${REDIS_SENTINEL_PASSWORD:?}
+      REDIS_SENTINEL_PEER_PASSWORD: ${REDIS_SENTINEL_PEER_PASSWORD:?}
+      REDIS_TLS_KEY_PASSWORD: ${REDIS_TLS_KEY_PASSWORD:?}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?}
+      REDIS_MASTER_NAME: *redis-master-name
+      REDIS_PRIMARY_HOST: *redis-primary-host
+      SENTINEL_ANNOUNCE_HOST: redis-sentinel-3.pulsesync.internal
+    networks:
+      default:
+        aliases: [redis-sentinel-3.pulsesync.internal]
+    volumes:
+      - redis-sentinel-3-data:/data
+      - ./redis/sentinel.sh:/etc/redis/pulsesync/sentinel.sh:ro
+      - *redis-tls
 
   timescaledb:
     image: timescale/timescaledb:2.32.1-pg18@sha256:70e6526ad8e31e3f4833f2c5863b50b92d7a6bee4d432ad1f660e2c6dd956d94
@@ -306,7 +446,11 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
-      redis:
+      redis-sentinel-1:
+        condition: service_healthy
+      redis-sentinel-2:
+        condition: service_healthy
+      redis-sentinel-3:
         condition: service_healthy
       timescaledb:
         condition: service_healthy
@@ -321,7 +465,12 @@ services:
       KAFKA_SASL_USERNAME: workers
       KAFKA_SASL_PASSWORD: ${KAFKA_WORKERS_PASSWORD:?}
       KAFKA_TLS_CA_FILE: /etc/kafka/tls/ca.pem
-      REDIS_ADDR: redis:6379
+      # The Sentinels say which Redis server is the primary (#139).
+      REDIS_SENTINEL_ADDRS: redis-sentinel-1.pulsesync.internal:26379,redis-sentinel-2.pulsesync.internal:26379,redis-sentinel-3.pulsesync.internal:26379
+      REDIS_SENTINEL_MASTER: pulsesync
+      # Over TLS, as the pulsesync user.
+      REDIS_TLS_CA_FILE: /etc/redis/tls/ca.pem
+      REDIS_USERNAME: pulsesync
       REDIS_PASSWORD: ${REDIS_PASSWORD:?}
       # Thresholds are read from here (#7).
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
@@ -334,6 +483,7 @@ services:
       WORKERS_HEARTBEAT_MAX_LAG: ${WORKERS_HEARTBEAT_MAX_LAG:-30s}
     volumes:
       - *kafka-ca
+      - *redis-ca
     healthcheck:
       test: ["CMD", "/workers", "healthcheck"]
       interval: 5s
@@ -359,7 +509,11 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
-      redis:
+      redis-sentinel-1:
+        condition: service_healthy
+      redis-sentinel-2:
+        condition: service_healthy
+      redis-sentinel-3:
         condition: service_healthy
       timescaledb:
         condition: service_healthy
@@ -371,7 +525,12 @@ services:
       KAFKA_SASL_USERNAME: alerts
       KAFKA_SASL_PASSWORD: ${KAFKA_ALERTS_PASSWORD:?}
       KAFKA_TLS_CA_FILE: /etc/kafka/tls/ca.pem
-      REDIS_ADDR: redis:6379
+      # The Sentinels say which Redis server is the primary (#139).
+      REDIS_SENTINEL_ADDRS: redis-sentinel-1.pulsesync.internal:26379,redis-sentinel-2.pulsesync.internal:26379,redis-sentinel-3.pulsesync.internal:26379
+      REDIS_SENTINEL_MASTER: pulsesync
+      # Over TLS, as the pulsesync user.
+      REDIS_TLS_CA_FILE: /etc/redis/tls/ca.pem
+      REDIS_USERNAME: pulsesync
       REDIS_PASSWORD: ${REDIS_PASSWORD:?}
       # Recipients are read from here (#9).
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
@@ -390,6 +549,7 @@ services:
       ALERTS_DEDUPE_FOR: ${ALERTS_DEDUPE_FOR:-24h}
     volumes:
       - *kafka-ca
+      - *redis-ca
       # FCM_CREDENTIALS_FILE in infra/.env: the absolute path of the Firebase
       # service account's JSON key, outside the repo. Without it, /dev/null is
       # mounted and the service runs dry (see infra/README.md). A path that
@@ -623,6 +783,10 @@ services:
 volumes:
   kafka-data:
   redis-data:
+  redis-replica-data:
+  redis-sentinel-1-data:
+  redis-sentinel-2-data:
+  redis-sentinel-3-data:
   timescaledb-data:
   prometheus-data:
   alertmanager-data:

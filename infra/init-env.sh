@@ -2,9 +2,9 @@
 # Creates infra/.env from .env.example if it doesn't exist, replacing each
 # "generate" placeholder with a random value. An existing file is kept, its
 # permissions are tightened, and any generated setting added to .env.example
-# since it was created is appended with a new random value. Then creates
-# Kafka's TLS certificates in kafka-tls/ if they're missing or about to expire
-# (#79).
+# since it was created is appended with a new random value. Then creates the
+# TLS certificates for Kafka in kafka-tls/ (#79) and for Redis in redis-tls/
+# (#139) if they're missing or about to expire.
 #
 # The data volumes remember the credentials and Kafka cluster ID they were
 # created with, so if you delete .env, wipe the volumes too (see README.md).
@@ -54,59 +54,87 @@ else
 	echo "Created infra/.env with generated credentials."
 fi
 
-# Kafka's TLS certificates: a CA (ca.pem), which clients trust, and the
-# broker's certificate and key signed by it (kafka.pem). The CA's key is
-# deleted once the broker's certificate is signed, so nothing else can be
-# signed with it; to change the names or renew, delete kafka-tls/ and re-run.
-# The broker's key is encrypted with KAFKA_TLS_KEY_PASSWORD, so the file can be
-# readable by the broker's uid in the container. They're also replaced once the
-# broker's certificate expires within 30 days.
-renew=
-if [ -f kafka-tls/ca.pem ] && [ -f kafka-tls/kafka.pem ]; then
-	command -v openssl >/dev/null || exit 0
-	openssl x509 -checkend 2592000 -noout -in kafka-tls/kafka.pem >/dev/null 2>&1 && exit 0
-	echo "Kafka's TLS certificate in infra/kafka-tls/ expires within 30 days (or can't be read); replacing it."
-	renew=1
-fi
-command -v openssl >/dev/null || {
-	echo "init-env.sh: openssl is needed to create Kafka's TLS certificates" >&2
-	exit 1
-}
+# TLS certificates, for Kafka (#79) and for Redis and its Sentinels (#139):
+# in each directory, a CA (ca.pem), which clients trust, and the server's
+# certificate signed by it. The CA's key is deleted once the server's
+# certificate is signed, so nothing else can be signed with it; to change the
+# names or renew, delete the directory and re-run. The server's key is
+# encrypted with a password from .env, so the file can be readable by the
+# server's uid in the container. They're also replaced once the server's
+# certificate expires within 30 days.
+#
+# Kafka's kafka.pem holds the encrypted key and the certificate. Redis's are
+# separate files, redis.key and redis.crt, as Redis reads them.
 setting() { sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$1[[:space:]]*=//p" .env | tail -n 1; }
-KAFKA_TLS_KEY_PASSWORD=$(setting KAFKA_TLS_KEY_PASSWORD)
-# The default matches .env.example's, for a .env created before it was added.
-sans=$(setting KAFKA_TLS_SANS)
-sans=${sans:-DNS:kafka,DNS:localhost,IP:127.0.0.1}
-if [ -z "$KAFKA_TLS_KEY_PASSWORD" ]; then
-	echo "init-env.sh: KAFKA_TLS_KEY_PASSWORD must be set in infra/.env" >&2
-	exit 1
-fi
-export KAFKA_TLS_KEY_PASSWORD
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'rm -rf "$tmp"; exit 130' INT TERM HUP
-(
-	umask 077
-	openssl req -x509 -newkey rsa:3072 -nodes -days 825 -subj "/CN=PulseSync Kafka CA" \
-		-keyout "$tmp/ca.key" -out "$tmp/ca.pem" 2>/dev/null
-	openssl req -new -newkey rsa:3072 -nodes -subj "/CN=kafka" \
-		-keyout "$tmp/kafka.key" -out "$tmp/kafka.csr" 2>/dev/null
-	printf '%s\n' "subjectAltName=$sans" "basicConstraints=critical,CA:FALSE" \
-		"keyUsage=critical,digitalSignature,keyEncipherment" "extendedKeyUsage=serverAuth,clientAuth" >"$tmp/ext"
-	openssl x509 -req -days 825 -in "$tmp/kafka.csr" -CA "$tmp/ca.pem" -CAkey "$tmp/ca.key" \
-		-set_serial "0x$(openssl rand -hex 16)" -extfile "$tmp/ext" -out "$tmp/kafka.crt" 2>/dev/null
-	openssl pkcs8 -topk8 -v2 aes-256-cbc -in "$tmp/kafka.key" -passout env:KAFKA_TLS_KEY_PASSWORD -out "$tmp/kafka.key.enc"
-	cat "$tmp/kafka.key.enc" "$tmp/kafka.crt" >"$tmp/kafka.pem"
-)
-mkdir -p kafka-tls
-# Readable by the containers' users: ca.pem is public and kafka.pem's key is encrypted.
-chmod 644 "$tmp/ca.pem" "$tmp/kafka.pem"
-mv "$tmp/ca.pem" kafka-tls/ca.pem
-mv "$tmp/kafka.pem" kafka-tls/kafka.pem
-echo "Created Kafka's TLS certificates in infra/kafka-tls/."
-# A running broker still serves the old certificate, which the new CA doesn't
-# trust, so stop here rather than let `make up` fail on Kafka's healthcheck.
-if [ -n "$renew" ]; then
-	echo "init-env.sh: Kafka's TLS certificates were replaced. Run \`make down\`, then \`make up\` again." >&2
+renewed=
+
+# certs DIR NAME CN SANS_SETTING DEFAULT_SANS KEY_PASSWORD_SETTING
+certs() {
+	dir=$1 name=$2 cn=$3
+	cert=$dir/$name.crt
+	[ "$name" = kafka ] && cert=$dir/kafka.pem
+	renew=
+	if [ -f "$dir/ca.pem" ] && [ -f "$cert" ]; then
+		command -v openssl >/dev/null || return 0
+		openssl x509 -checkend 2592000 -noout -in "$cert" >/dev/null 2>&1 && return 0
+		echo "The TLS certificate in infra/$dir/ expires within 30 days (or can't be read); replacing it."
+		renew=1
+	fi
+	command -v openssl >/dev/null || {
+		echo "init-env.sh: openssl is needed to create the TLS certificates in infra/$dir/" >&2
+		exit 1
+	}
+	# The default matches .env.example's, for a .env created before it was added.
+	sans=$(setting "$4")
+	sans=${sans:-$5}
+	TLS_KEY_PASSWORD=$(setting "$6")
+	if [ -z "$TLS_KEY_PASSWORD" ]; then
+		echo "init-env.sh: $6 must be set in infra/.env" >&2
+		exit 1
+	fi
+	export TLS_KEY_PASSWORD
+	rm -rf "${tmp:?}"/*
+	(
+		umask 077
+		openssl req -x509 -newkey rsa:3072 -nodes -days 825 -subj "/CN=PulseSync $cn CA" \
+			-keyout "$tmp/ca.key" -out "$tmp/ca.pem" 2>/dev/null
+		openssl req -new -newkey rsa:3072 -nodes -subj "/CN=$name" \
+			-keyout "$tmp/server.key" -out "$tmp/server.csr" 2>/dev/null
+		printf '%s\n' "subjectAltName=$sans" "basicConstraints=critical,CA:FALSE" \
+			"keyUsage=critical,digitalSignature,keyEncipherment" "extendedKeyUsage=serverAuth,clientAuth" >"$tmp/ext"
+		openssl x509 -req -days 825 -in "$tmp/server.csr" -CA "$tmp/ca.pem" -CAkey "$tmp/ca.key" \
+			-set_serial "0x$(openssl rand -hex 16)" -extfile "$tmp/ext" -out "$tmp/server.crt" 2>/dev/null
+		openssl pkcs8 -topk8 -v2 aes-256-cbc -in "$tmp/server.key" -passout env:TLS_KEY_PASSWORD -out "$tmp/server.key.enc"
+	)
+	unset TLS_KEY_PASSWORD
+	mkdir -p "$dir"
+	# Readable by the containers' users: ca.pem is public and the key is encrypted.
+	if [ "$name" = kafka ]; then
+		cat "$tmp/server.key.enc" "$tmp/server.crt" >"$tmp/out"
+		chmod 644 "$tmp/ca.pem" "$tmp/out"
+		mv "$tmp/out" "$dir/kafka.pem"
+	else
+		chmod 644 "$tmp/ca.pem" "$tmp/server.crt" "$tmp/server.key.enc"
+		mv "$tmp/server.key.enc" "$dir/$name.key"
+		mv "$tmp/server.crt" "$dir/$name.crt"
+	fi
+	mv "$tmp/ca.pem" "$dir/ca.pem"
+	echo "Created TLS certificates in infra/$dir/."
+	[ -z "$renew" ] || renewed="$renewed $dir"
+}
+
+certs kafka-tls kafka Kafka KAFKA_TLS_SANS DNS:kafka,DNS:localhost,IP:127.0.0.1 KAFKA_TLS_KEY_PASSWORD
+# One certificate for both Redis servers and the three Sentinels.
+certs redis-tls redis Redis REDIS_TLS_SANS \
+	DNS:redis.pulsesync.internal,DNS:redis-replica.pulsesync.internal,DNS:redis-sentinel-1.pulsesync.internal,DNS:redis-sentinel-2.pulsesync.internal,DNS:redis-sentinel-3.pulsesync.internal,DNS:localhost,IP:127.0.0.1 \
+	REDIS_TLS_KEY_PASSWORD
+
+# A running server still serves the old certificate, which the new CA doesn't
+# trust, so stop here rather than let `make up` fail on a healthcheck.
+if [ -n "$renewed" ]; then
+	echo "init-env.sh: the TLS certificates in$renewed were replaced. Run \`make down\`, then \`make up\` again." >&2
 	exit 1
 fi

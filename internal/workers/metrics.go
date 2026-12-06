@@ -42,6 +42,7 @@ type metrics struct {
 	caughtUpErrors    prometheus.Counter
 	caughtUpFallbacks prometheus.Counter
 	commitErrors      prometheus.Counter
+	unreplicated      prometheus.Counter
 }
 
 func newMetrics() *metrics {
@@ -168,6 +169,10 @@ func newMetrics() *metrics {
 			Name: "workers_commit_errors_total",
 			Help: "Batches whose offsets couldn't be committed; they're delivered again later, and until then the heartbeat sweep's caught-up time can't pass them.",
 		}),
+		unreplicated: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "workers_redis_unreplicated_batches_total",
+			Help: "Batches committed without the Redis replica confirming it holds their writes: it didn't within 500 ms (it's down or far behind), after which batches don't wait for it for 10 s. If the primary stops before the replica has them, these batches' window samples are lost. Only counted when Redis is reached through Sentinel.",
+		}),
 		caughtUpErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "workers_heartbeat_caught_up_errors_total",
 			Help: "Failed checks of how far the workers have caught up (Kafka admin requests); the sweep goes by the last time found.",
@@ -180,7 +185,7 @@ func newMetrics() *metrics {
 	m.reg.MustRegister(m.windowed, m.duplicates, m.invalid, m.redisErrors, m.redisRejected, m.capTrimmed, m.consumeDelay, m.batchDuration,
 		m.batchSize, m.backlog, m.backlogErrors, m.groupErrors,
 		m.alerts, m.cleared, m.closeErrors, m.suppressed, m.late, m.produceErrors, m.detectDelay, m.rules, m.thresholdErrors, m.thresholdsNotified,
-		m.disconnects, m.reconnects, m.disconnectDelay, m.heartbeatErrors, m.caughtUpLag, m.caughtUpErrors, m.caughtUpFallbacks, m.commitErrors,
+		m.disconnects, m.reconnects, m.disconnectDelay, m.heartbeatErrors, m.caughtUpLag, m.caughtUpErrors, m.caughtUpFallbacks, m.commitErrors, m.unreplicated,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }

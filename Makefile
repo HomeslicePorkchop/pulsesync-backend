@@ -34,10 +34,15 @@ host_port = $(call env_setting,$(1),$(2),[0-9]+)
 kong_port       := $(call host_port,KONG_PROXY_HOST_PORT,8000)
 prometheus_port := $(call host_port,PROMETHEUS_HOST_PORT,9090)
 redis_port      := $(call host_port,REDIS_HOST_PORT,6379)
+redis_replica_port := $(call host_port,REDIS_REPLICA_HOST_PORT,6380)
 kafka_port      := $(call host_port,KAFKA_HOST_PORT,9094)
 INGEST_TEST_URL         ?= http://127.0.0.1:$(kong_port)
 TEST_PROMETHEUS_URL     ?= http://127.0.0.1:$(prometheus_port)
-WORKERS_TEST_REDIS_ADDR ?= 127.0.0.1:$(redis_port)
+# Both Redis servers: the tests use whichever is the primary (#139).
+WORKERS_TEST_REDIS_ADDR ?= 127.0.0.1:$(redis_port),127.0.0.1:$(redis_replica_port)
+# The CA of the Redis servers' TLS certificate, created by `make up`. The
+# tests connect as the user pulsesync, with REDIS_PASSWORD from infra/.env.
+REDIS_TEST_CA_FILE      ?= $(CURDIR)/infra/redis-tls/ca.pem
 KAFKA_TEST_BROKERS      ?= 127.0.0.1:$(kafka_port)
 # The CA of Kafka's TLS certificate, created by `make up`. The tests connect
 # as the user integration-tests, with KAFKA_TESTS_PASSWORD from infra/.env
@@ -82,7 +87,7 @@ test:
 ## test-integration: run the tests that need the stack from `make up` (real Kong, Kafka, Postgres, Redis, ingest, persist, workers, api and alerts)
 test-integration:
 	INGEST_TEST_URL=$(INGEST_TEST_URL) TEST_PROMETHEUS_URL=$(TEST_PROMETHEUS_URL) \
-		WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) \
+		WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) REDIS_TEST_CA_FILE="$(REDIS_TEST_CA_FILE)" \
 		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) KAFKA_TEST_CA_FILE="$(KAFKA_TEST_CA_FILE)" API_TEST_URL=$(API_TEST_URL) INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
 		go test -count=1 -run Integration ./...
 

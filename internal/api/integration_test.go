@@ -33,6 +33,7 @@ import (
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkaauth/kafkaauthtest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/promtest"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/redisconn/redisconntest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/stacktest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/workers/workerstest"
 )
@@ -935,8 +936,7 @@ func TestIntegrationAlertConditionsOnTheLiveFeed(t *testing.T) {
 	if s.redisAddr == "" {
 		t.Skip("WORKERS_TEST_REDIS_ADDR isn't set; can't bring the condition's close forward")
 	}
-	rdb := redis.NewClient(&redis.Options{Addr: s.redisAddr, Password: s.redisPassword})
-	t.Cleanup(func() { _ = rdb.Close() })
+	rdb := redisconntest.Primary(t, s.redisAddr, s.redisPassword)
 	patient, _, device := s.testPatient(t)
 	conditionKey := "alert:{" + patient + "}:spo2:critical:0s"
 	t.Cleanup(func() {

@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pulsesyncv1 "github.com/HomeslicePorkchop/pulsesync-backend/gen/go/pulsesync/v1"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/redisconn/redisconntest"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/telemetry"
 )
 
@@ -203,11 +204,12 @@ func TestWriteFinishesTheBatchAtShutdown(t *testing.T) {
 
 func TestLoadConfig(t *testing.T) {
 	t.Setenv("REDIS_PASSWORD", "secret")
+	t.Setenv("REDIS_TLS_CA_FILE", redisconntest.CAFile(t))
 	t.Setenv("DATABASE_URL", "postgres://u:dbsecret@db/x")
 	t.Setenv("KAFKA_SASL_USERNAME", "svc")
 	t.Setenv("KAFKA_SASL_PASSWORD", "SECRETPW")
 	t.Setenv("KAFKA_TLS_CA_FILE", "/etc/kafka/tls/ca.pem")
-	for _, k := range []string{"WORKERS_METRICS_ADDR", "KAFKA_BROKERS", "WORKERS_GROUP", "REDIS_ADDR", "WORKERS_BATCH_SIZE", "WORKERS_WINDOW",
+	for _, k := range []string{"WORKERS_METRICS_ADDR", "KAFKA_BROKERS", "WORKERS_GROUP", "REDIS_ADDR", "REDIS_SENTINEL_ADDRS", "REDIS_SENTINEL_MASTER", "WORKERS_BATCH_SIZE", "WORKERS_WINDOW",
 		"WORKERS_MAX_SKEW", "WORKERS_THRESHOLDS_REFRESH", "WORKERS_ALERT_MAX_AGE", "WORKERS_ALERT_CLEAR_AFTER", "WORKERS_HEARTBEAT_TIMEOUT", "WORKERS_HEARTBEAT_INTERVAL", "WORKERS_HEARTBEAT_MAX_LAG", "WORKERS_THRESHOLDS_CACHE_MAX_AGE"} {
 		t.Setenv(k, "")
 	}
@@ -215,7 +217,7 @@ func TestLoadConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.MetricsAddr != ":9103" || cfg.Group != "workers" || cfg.RedisAddr != "redis:6379" ||
+	if cfg.MetricsAddr != ":9103" || cfg.Group != "workers" || cfg.Redis.Addr != "redis:6379" || cfg.Redis.Replicated() ||
 		cfg.BatchSize != 1000 || cfg.Window != time.Minute || cfg.MaxSkew != 5*time.Minute ||
 		cfg.ThresholdsRefresh != 30*time.Second || cfg.AlertMaxAge != 30*time.Second || cfg.AlertClearAfter != time.Minute ||
 		cfg.HeartbeatTimeout != 5*time.Second || cfg.HeartbeatInterval != time.Second || cfg.HeartbeatMaxLag != 30*time.Second ||
@@ -231,6 +233,7 @@ func TestLoadConfig(t *testing.T) {
 func TestLoadConfigRejectsBadValues(t *testing.T) {
 	for name, env := range map[string][2]string{
 		"no password":       {"REDIS_PASSWORD", ""},
+		"no Redis CA":       {"REDIS_TLS_CA_FILE", ""},
 		"batch 0":           {"WORKERS_BATCH_SIZE", "0"},
 		"batch too big":     {"WORKERS_BATCH_SIZE", "10001"},
 		"window too long":   {"WORKERS_WINDOW", "11m"},
@@ -249,6 +252,7 @@ func TestLoadConfigRejectsBadValues(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("REDIS_PASSWORD", "secret")
+			t.Setenv("REDIS_TLS_CA_FILE", redisconntest.CAFile(t))
 			t.Setenv("DATABASE_URL", "postgres://db")
 			t.Setenv("KAFKA_SASL_USERNAME", "svc")
 			t.Setenv("KAFKA_SASL_PASSWORD", "SECRETPW")

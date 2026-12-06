@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/redisconn/redisconntest"
 )
 
 // TestDedupeCoversMaxAge checks the service refuses a dedupe window shorter
@@ -12,6 +14,7 @@ import (
 func TestDedupeCoversMaxAge(t *testing.T) {
 	for dedupe, ok := range map[string]bool{"7m": true, "6m59s": false, "6m": false} {
 		t.Setenv("REDIS_PASSWORD", "x")
+		t.Setenv("REDIS_TLS_CA_FILE", redisconntest.CAFile(t))
 		t.Setenv("DATABASE_URL", "postgres://x")
 		t.Setenv("FIREBASE_PROJECT_ID", "p")
 		t.Setenv("KAFKA_SASL_USERNAME", "alerts")
@@ -29,6 +32,7 @@ func TestDedupeCoversMaxAge(t *testing.T) {
 func TestMaxAlertAge(t *testing.T) {
 	for v, want := range map[string]time.Duration{"": 6 * time.Minute, "90s": 150 * time.Second, "0s": 0, "25h": 0, "soon": 0} {
 		t.Setenv("REDIS_PASSWORD", "x")
+		t.Setenv("REDIS_TLS_CA_FILE", redisconntest.CAFile(t))
 		t.Setenv("DATABASE_URL", "postgres://x")
 		t.Setenv("FIREBASE_PROJECT_ID", "p")
 		t.Setenv("KAFKA_SASL_USERNAME", "alerts")
@@ -58,6 +62,7 @@ func TestFCMCredentialsSetting(t *testing.T) {
 		t.Run(fmt.Sprintf("%q", tc.v), func(t *testing.T) {
 			v, want := tc.v, tc.want
 			t.Setenv("REDIS_PASSWORD", "x")
+			t.Setenv("REDIS_TLS_CA_FILE", redisconntest.CAFile(t))
 			t.Setenv("DATABASE_URL", "postgres://x")
 			t.Setenv("FIREBASE_PROJECT_ID", "p")
 			t.Setenv("KAFKA_SASL_USERNAME", "alerts")
