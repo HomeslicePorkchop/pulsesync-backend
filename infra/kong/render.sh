@@ -57,6 +57,55 @@ if [ "$count" -eq 1 ]; then
 fi
 export DASHBOARD_ORIGINS_YAML="$origins"
 
+# Behind a load balancer, which client address Kong uses (#147): Kong takes it
+# from KONG_REAL_IP_HEADER, but only on connections from KONG_TRUSTED_IPS.
+# All empty (the default), Kong uses the connecting address. Empty settings
+# are unset, leaving Kong's defaults.
+for v in KONG_TRUSTED_IPS KONG_REAL_IP_HEADER KONG_REAL_IP_RECURSIVE; do
+	eval "n=\${$v:-}"
+	[ -n "$n" ] || unset "$v"
+done
+if [ -n "${KONG_TRUSTED_IPS:-}" ]; then
+	# Every address a client can connect from must be untrusted, or it could
+	# send any IP in the header and dodge the per-IP limits.
+	case "$KONG_TRUSTED_IPS" in
+	*[!0-9A-Fa-f.:/,]* | ,* | *, | *,,*)
+		fail "KONG_TRUSTED_IPS must be a comma-separated list of addresses or CIDR ranges, such as 35.191.0.0/16,130.211.0.0/22"
+		;;
+	esac
+	set -f
+	old_ifs=$IFS
+	IFS=,
+	for a in $KONG_TRUSTED_IPS; do
+		printf '%s\n' "$a" | grep -Eqx '([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?|[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(/[0-9]{1,3})?' ||
+			fail "KONG_TRUSTED_IPS must list addresses or CIDR ranges such as 35.191.0.0/16, got \"$a\""
+		# Far wider than any load balancer's ranges (Google's are /16 and
+		# /22), and wide enough to take in clients: e.g. 0.0.0.0/1 and
+		# 128.0.0.0/1 trust every IPv4 address between them.
+		case "$a" in
+		*/*)
+			least=8
+			case "$a" in *:*) least=32 ;; esac
+			[ "${a##*/}" -ge "$least" ] ||
+				fail "KONG_TRUSTED_IPS ranges must be /$least or narrower, got \"$a\""
+			;;
+		esac
+	done
+	IFS=$old_ifs
+	set +f
+	# Kong's default header, X-Real-IP, is one Google's load balancer passes
+	# through from the client unchanged, so the header must be chosen.
+	[ -n "${KONG_REAL_IP_HEADER:-}" ] || fail "KONG_REAL_IP_HEADER must be set with KONG_TRUSTED_IPS, e.g. X-Forwarded-For"
+	case "$KONG_REAL_IP_HEADER" in
+	*[!A-Za-z0-9-]*) fail "KONG_REAL_IP_HEADER must be a header name such as X-Forwarded-For" ;;
+	esac
+	# Off, Kong takes the header's last address, which behind Google's load
+	# balancer is the balancer's own: every client would share one budget.
+	[ "${KONG_REAL_IP_RECURSIVE:-}" = on ] || fail "KONG_REAL_IP_RECURSIVE must be on with KONG_TRUSTED_IPS"
+elif [ -n "${KONG_REAL_IP_HEADER:-}${KONG_REAL_IP_RECURSIVE:-}" ]; then
+	fail "KONG_REAL_IP_HEADER and KONG_REAL_IP_RECURSIVE do nothing without KONG_TRUSTED_IPS"
+fi
+
 umask 077
 awk '{
 	gsub(/\$\{SIM_FLEET_API_KEY\}/, ENVIRON["SIM_FLEET_API_KEY"])

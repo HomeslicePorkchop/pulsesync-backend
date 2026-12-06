@@ -96,9 +96,9 @@ services:
             config:
               allowed_payload_size: 96
               size_unit: kilobytes
-          # Per client IP, separate from the fleets' telemetry limit. Kong
-          # sees the connecting address, so behind a load balancer (#15) it
-          # needs trusted_ips and real_ip_header to see the client's.
+          # Per client IP, separate from the fleets' telemetry limit: the
+          # connecting address, or behind a load balancer the client's, as
+          # KONG_TRUSTED_IPS and KONG_REAL_IP_* set (#147, infra/README.md).
           - name: rate-limiting
             config:
               minute: ${API_RATE_LIMIT}

@@ -471,6 +471,12 @@ services:
       DASHBOARD_ORIGINS: ${DASHBOARD_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
       API_RATE_LIMIT: ${API_RATE_LIMIT:-600}
       API_LIVE_RATE_LIMIT: ${API_LIVE_RATE_LIMIT:-30}
+      # Behind a load balancer (#147): the addresses Kong takes the client's
+      # IP from a header for (see infra/README.md). Empty, Kong uses the
+      # connecting address; render.sh checks them.
+      KONG_TRUSTED_IPS: ${KONG_TRUSTED_IPS:-}
+      KONG_REAL_IP_HEADER: ${KONG_REAL_IP_HEADER:-}
+      KONG_REAL_IP_RECURSIVE: ${KONG_REAL_IP_RECURSIVE:-}
       # Reject large bodies with 413 before Kong buffers them. This is the
       # largest any route takes (the API's follows lists, #9); each route
       # sets its own, smaller limit in kong.yml (ingest's is 8 KiB). Kong's
