@@ -55,28 +55,45 @@ else
 fi
 
 # Kafka's TLS certificates: a CA (ca.pem), which clients trust, and the
-# broker's certificate and key signed by it (kafka.pem). The CA's key is
-# deleted once the broker's certificate is signed, so nothing else can be
-# signed with it; to change the names or renew, delete kafka-tls/ and re-run.
-# The broker's key is encrypted with KAFKA_TLS_KEY_PASSWORD, so the file can be
-# readable by the broker's uid in the container. They're also replaced once the
-# broker's certificate expires within 30 days.
+# brokers' certificate and key signed by it (kafka.pem), shared by the three
+# nodes, with the names it was made for (sans). The CA's key is deleted once
+# the certificate is signed, so nothing else can be signed with it; to renew,
+# delete kafka-tls/ and re-run. The key is encrypted with
+# KAFKA_TLS_KEY_PASSWORD, so the file can be readable by the brokers' uid in
+# the containers. They're also replaced once the certificate expires within 30
+# days, or its names aren't the ones below.
+setting() { sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$1[[:space:]]*=//p" .env | tail -n 1; }
+# names prints the comma-separated names in $1 one per line, sorted, without
+# spaces, quotes or a Windows line ending's CR, so two lists compare equal
+# however they're written.
+names() { printf '%s\n' "$1" | tr -d " \"'\r" | tr , '\n' | sed '/^$/d' | LC_ALL=C sort -u; }
+# The nodes' own names are always included (#137): they reach each other by
+# them, so a certificate without them stops the cluster forming.
+# KAFKA_TLS_SANS adds the names clients use; the default matches
+# .env.example's, for a .env created before it was added.
+sans=$(setting KAFKA_TLS_SANS | tr -d " \"'\r")
+sans=DNS:kafka-1,DNS:kafka-2,DNS:kafka-3,${sans:-DNS:localhost,IP:127.0.0.1}
 renew=
 if [ -f kafka-tls/ca.pem ] && [ -f kafka-tls/kafka.pem ]; then
 	command -v openssl >/dev/null || exit 0
-	openssl x509 -checkend 2592000 -noout -in kafka-tls/kafka.pem >/dev/null 2>&1 && exit 0
-	echo "Kafka's TLS certificate in infra/kafka-tls/ expires within 30 days (or can't be read); replacing it."
+	# The names are compared with the list the certificate was made from,
+	# not parsed out of it, as openssl versions print them differently (an
+	# IPv6 address in full, for one). A certificate from before the list was
+	# kept has none, so it's replaced once.
+	if ! openssl x509 -checkend 2592000 -noout -in kafka-tls/kafka.pem >/dev/null 2>&1; then
+		echo "Kafka's TLS certificate in infra/kafka-tls/ expires within 30 days (or can't be read); replacing it."
+	elif [ "$(names "$(cat kafka-tls/sans 2>/dev/null)")" != "$(names "$sans")" ]; then
+		echo "Kafka's TLS certificate in infra/kafka-tls/ isn't for the names $sans; replacing it."
+	else
+		exit 0
+	fi
 	renew=1
 fi
 command -v openssl >/dev/null || {
 	echo "init-env.sh: openssl is needed to create Kafka's TLS certificates" >&2
 	exit 1
 }
-setting() { sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$1[[:space:]]*=//p" .env | tail -n 1; }
 KAFKA_TLS_KEY_PASSWORD=$(setting KAFKA_TLS_KEY_PASSWORD)
-# The default matches .env.example's, for a .env created before it was added.
-sans=$(setting KAFKA_TLS_SANS)
-sans=${sans:-DNS:kafka,DNS:localhost,IP:127.0.0.1}
 if [ -z "$KAFKA_TLS_KEY_PASSWORD" ]; then
 	echo "init-env.sh: KAFKA_TLS_KEY_PASSWORD must be set in infra/.env" >&2
 	exit 1
@@ -99,12 +116,14 @@ trap 'rm -rf "$tmp"; exit 130' INT TERM HUP
 	cat "$tmp/kafka.key.enc" "$tmp/kafka.crt" >"$tmp/kafka.pem"
 )
 mkdir -p kafka-tls
+printf '%s\n' "$sans" >"$tmp/sans"
 # Readable by the containers' users: ca.pem is public and kafka.pem's key is encrypted.
-chmod 644 "$tmp/ca.pem" "$tmp/kafka.pem"
+chmod 644 "$tmp/ca.pem" "$tmp/kafka.pem" "$tmp/sans"
 mv "$tmp/ca.pem" kafka-tls/ca.pem
 mv "$tmp/kafka.pem" kafka-tls/kafka.pem
+mv "$tmp/sans" kafka-tls/sans
 echo "Created Kafka's TLS certificates in infra/kafka-tls/."
-# A running broker still serves the old certificate, which the new CA doesn't
+# Running brokers still serve the old certificate, which the new CA doesn't
 # trust, so stop here rather than let `make up` fail on Kafka's healthcheck.
 if [ -n "$renew" ]; then
 	echo "init-env.sh: Kafka's TLS certificates were replaced. Run \`make down\`, then \`make up\` again." >&2

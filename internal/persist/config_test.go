@@ -18,7 +18,7 @@ func TestLoadConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.MetricsAddr != ":9102" || fmt.Sprint(cfg.KafkaBrokers) != "[kafka:9092]" || cfg.Group != "persist" || cfg.AlertsGroup != "persist-alerts" || cfg.BatchSize != 1000 || cfg.MaxSkew.String() != "5m0s" || cfg.UnhealthyAfter.String() != "2m0s" {
+	if cfg.MetricsAddr != ":9102" || fmt.Sprint(cfg.KafkaBrokers) != "[kafka-1:9092 kafka-2:9092 kafka-3:9092]" || cfg.Group != "persist" || cfg.AlertsGroup != "persist-alerts" || cfg.BatchSize != 1000 || cfg.MaxSkew.String() != "5m0s" || cfg.UnhealthyAfter.String() != "2m0s" {
 		t.Errorf("unexpected defaults: %+v", cfg)
 	}
 	if s := fmt.Sprintf("%v %+v", cfg, cfg); strings.Contains(s, "SECRETPW") {

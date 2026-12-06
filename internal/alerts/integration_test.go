@@ -110,7 +110,9 @@ func integrationStackOn(t *testing.T, topic string) stack {
 	t.Cleanup(kafka.Close)
 	adm := kadm.NewClient(kafka)
 	if create {
-		if _, err := adm.CreateTopic(t.Context(), 1, 1, nil, topic); err != nil {
+		// -1: the brokers' default of 3 replicas, which their min.insync.replicas
+		// of 2 needs for acks=all writes (#137).
+		if _, err := adm.CreateTopic(t.Context(), 1, -1, nil, topic); err != nil {
 			t.Fatalf("create topic %s: %v", topic, err)
 		}
 		t.Cleanup(func() { _, _ = adm.DeleteTopics(context.Background(), topic) })
