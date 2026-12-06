@@ -244,7 +244,7 @@ func TestIntegrationKafkaUISeesOnlyTheServicesTopics(t *testing.T) {
 	s := integrationStack(t)
 	adm := kadm.NewClient(s.client(t, kafkaauthtest.Tests(t, s.env)...))
 	topic := fmt.Sprintf("it-kafkaauth-%08x", rand.Uint32()) //nolint:gosec // a test topic name
-	if _, err := adm.CreateTopic(t.Context(), 1, 1, nil, topic); err != nil {
+	if _, err := adm.CreateTopic(t.Context(), 1, -1, nil, topic); err != nil {
 		t.Fatalf("create topic %s: %v", topic, err)
 	}
 	t.Cleanup(func() { _, _ = adm.DeleteTopics(context.Background(), topic) })
@@ -268,7 +268,7 @@ func TestIntegrationTestsUserIsLimited(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	topic := fmt.Sprintf("kafkaauth-%08x", rand.Uint32()) //nolint:gosec // a test topic name
-	resp, err := adm.CreateTopic(ctx, 1, 1, nil, topic)
+	resp, err := adm.CreateTopic(ctx, 1, -1, nil, topic)
 	if err == nil {
 		err = resp.Err
 	}
@@ -284,17 +284,21 @@ func TestIntegrationTestsUserIsLimited(t *testing.T) {
 // TestIntegrationAdminCantLogInOnClientListeners checks the super user admin
 // has no SCRAM password, so it can't log in on INTERNAL or EXTERNAL even
 // with its real password; only on BROKER, with PLAIN (#103). It runs Kafka's
-// own client in the broker's container, which reaches INTERNAL (kafka:9092)
-// and EXTERNAL (its port 9094, advertised as localhost:KAFKA_HOST_PORT) and
+// own client in kafka-1's container, which reaches INTERNAL (kafka-1:9092)
+// and EXTERNAL (its port 9094, advertised as localhost:KAFKA_1_HOST_PORT) and
 // holds admin's password, so the test doesn't need it. The integration tests' user, logging in the same way,
 // shows the check itself works.
 func TestIntegrationAdminCantLogInOnClientListeners(t *testing.T) {
 	s := integrationStack(t)
 	// The client goes on to the address EXTERNAL advertises, which is
 	// reachable in the container only if it's the port it listens on.
-	// Compose prefers the shell's KAFKA_HOST_PORT to infra/.env's.
-	if port := stacktest.HostPort(s.env, "KAFKA_HOST_PORT", "9094"); port != "9094" {
-		t.Skipf("KAFKA_HOST_PORT is %s: EXTERNAL advertises a port the broker's container doesn't listen on", port)
+	// Compose prefers the shell's KAFKA_1_HOST_PORT to infra/.env's. The
+	// other nodes' EXTERNAL addresses (localhost:9096 and 9097 by default)
+	// lead nowhere from kafka-1's container; Kafka's client reports them but
+	// still succeeds once it has logged in to the one it bootstraps from, and
+	// an authentication failure there fails it (#137).
+	if port := stacktest.HostPort(s.env, "KAFKA_1_HOST_PORT", "9094"); port != "9094" {
+		t.Skipf("KAFKA_1_HOST_PORT is %s: EXTERNAL advertises a port the broker's container doesn't listen on", port)
 	}
 	// Not a skip: this is the only check of admin's access, and the stack
 	// it runs against is already up.
@@ -312,7 +316,7 @@ func TestIntegrationAdminCantLogInOnClientListeners(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, docker, "compose", "-f", composeFile, "exec", "-T", "kafka", "sh", "-c", loginScript) //nolint:gosec // fixed command
+		cmd := exec.CommandContext(ctx, docker, "compose", "-f", composeFile, "exec", "-T", "kafka-1", "sh", "-c", loginScript) //nolint:gosec // fixed command
 		cmd.Stdin = strings.NewReader(user + "\n" + password + "\n" + addr + "\n")
 		out, err := cmd.CombinedOutput()
 		var exit *exec.ExitError
@@ -322,7 +326,7 @@ func TestIntegrationAdminCantLogInOnClientListeners(t *testing.T) {
 		return string(out), err == nil
 	}
 	testsPassword := kafkaauthtest.Password(t, s.env, "KAFKA_TESTS_PASSWORD")
-	for _, listener := range []struct{ name, addr string }{{"INTERNAL", "kafka:9092"}, {"EXTERNAL", "localhost:9094"}} {
+	for _, listener := range []struct{ name, addr string }{{"INTERNAL", "kafka-1:9092"}, {"EXTERNAL", "localhost:9094"}} {
 		t.Run(listener.name, func(t *testing.T) {
 			t.Parallel()
 			if out, ok := login(t, "integration-tests", testsPassword, listener.addr); !ok {

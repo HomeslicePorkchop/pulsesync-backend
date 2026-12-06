@@ -39,8 +39,17 @@ secret() {
 PULSESYNC_ADMIN_PASSWORD=$(secret PULSESYNC_ADMIN_PASSWORD)
 export PULSESYNC_ADMIN_PASSWORD
 
-topics() { "$bin/kafka-topics.sh" --bootstrap-server kafka:9095 --command-config "$cfg" "$@"; }
-create() { topics --create --if-not-exists --topic "$1" --partitions "$2" --replication-factor 1; }
+# Every node, so the tools find one that answers. (Compose only starts
+# kafka-init once all three are healthy.)
+bootstrap=kafka-1:9095,kafka-2:9095,kafka-3:9095
+topics() { "$bin/kafka-topics.sh" --bootstrap-server "$bootstrap" --command-config "$cfg" "$@"; }
+# A replica on each of the three nodes, and a write acknowledged once two
+# have it (#137). Set on the topic, not only as the brokers' default, so it
+# stays with the topic.
+create() {
+	topics --create --if-not-exists --topic "$1" --partitions "$2" --replication-factor 3 \
+		--config min.insync.replicas=2
+}
 
 create telemetry "$TELEMETRY_PARTITIONS"
 create alerts "$ALERTS_PARTITIONS"
@@ -66,6 +75,20 @@ partitions alerts ALERTS_PARTITIONS
 partitions alert-clears ALERTS_PARTITIONS
 partitions device-status DEVICE_STATUS_PARTITIONS
 
+# replicas TOPIC warns if TOPIC doesn't have 3 replicas, e.g. one created by
+# hand or before #137 on data carried over: it's lost with its node, and the
+# brokers' min.insync.replicas of 2 refuses its acks=all writes. Not an
+# error, like partitions; see "Kafka nodes" in infra/README.md.
+replicas() {
+	have=$(echo "$described" | sed -n "s/^Topic: $1[[:space:]].*ReplicationFactor: \([0-9]*\).*/\1/p")
+	if [ "$have" != 3 ]; then
+		echo "init.sh: WARNING: topic $1 has ${have:-an unknown number of} replicas, not 3, so its writes fail. kafka-init never changes an existing topic: see \"Moving to three Kafka nodes\" in infra/README.md." >&2
+	fi
+}
+for t in telemetry alerts alert-clears device-status; do
+	replicas "$t"
+done
+
 umask 077
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -86,8 +109,8 @@ listed() {
 	return "$rc"
 }
 
-configs() { "$bin/kafka-configs.sh" --bootstrap-server kafka:9095 --command-config "$cfg" "$@"; }
-acls() { "$bin/kafka-acls.sh" --bootstrap-server kafka:9095 --command-config "$cfg" "$@"; }
+configs() { "$bin/kafka-configs.sh" --bootstrap-server "$bootstrap" --command-config "$cfg" "$@"; }
+acls() { "$bin/kafka-acls.sh" --bootstrap-server "$bootstrap" --command-config "$cfg" "$@"; }
 
 # user NAME SETTING sets NAME's SCRAM-SHA-512 password to SETTING's value
 # (see secret). It's passed in a file, not on the command line, where other
@@ -173,14 +196,15 @@ allow kafka-ui cluster kafka-cluster Describe,DescribeConfigs
 
 # The integration tests (`make test-integration`) read and write the
 # services' topics as each service would, create and delete their own it-*
-# topics and consumer groups, and follow the workers' group. Never created
+# topics and consumer groups, and follow the workers' and the alert service's
+# groups (the failover test checks the alert service consumes, #137). Never created
 # where KAFKA_TESTS_PASSWORD is empty, as it should be in a shared deployment:
 # this user can write forged telemetry.
 user integration-tests KAFKA_TESTS_PASSWORD optional
 allow integration-tests topic telemetry,alerts,alert-clears,device-status Read,Write
 allow integration-tests topic it- Create,Delete,Read,Write prefixed
 allow integration-tests group it- Read,Delete prefixed
-allow integration-tests group workers Describe
+allow integration-tests group workers,alerts Describe
 
 # The benchmarks' alert recorder (pulsesync-sim-bench's alertwatch) reads the
 # alerts topic without a consumer group, to time each alert's delivery.

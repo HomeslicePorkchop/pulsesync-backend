@@ -37,85 +37,148 @@ x-kafka-admin: &kafka-admin
   bind:
     create_host_path: false
 
+# The settings every Kafka node shares; each node adds its ID and addresses.
+# Clients authenticate with SASL over TLS, and the authorizer lets each one
+# use only the topics and consumer group it needs (#79; see the "Kafka
+# security" section of README.md). Users, passwords and ACLs are set by
+# kafka-init, and stored in the cluster's metadata, so they apply on every
+# node.
+x-kafka-env: &kafka-env
+  CLUSTER_ID: ${KAFKA_CLUSTER_ID:?}
+  # Three nodes, each both broker and KRaft controller (no ZooKeeper), so the
+  # cluster keeps working with any one of them stopped (#137): the controller
+  # quorum needs two of the three voters, and every topic has 3 replicas, of
+  # which 2 must have a write before it's acknowledged.
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  # INTERNAL is for containers on the compose network, EXTERNAL for
+  # services run on the host (e.g. `go run ./cmd/ingest`); both take the
+  # services' SCRAM users. BROKER is for traffic between brokers and for
+  # the admin tools (kafka-init, the healthcheck), as admin. CONTROLLER is
+  # the controller quorum's, between the nodes.
+  KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:9094,BROKER://:9095
+  # Every listener uses TLS, so services can run on other hosts (#15), and
+  # CONTROLLER and BROKER, which cross the network between nodes, don't
+  # carry admin's password in the clear.
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:SASL_SSL,CONTROLLER:SASL_SSL,EXTERNAL:SASL_SSL,BROKER:SASL_SSL
+  KAFKA_INTER_BROKER_LISTENER_NAME: BROKER
+  # Clients use SCRAM, whose credentials Kafka stores. A node can't log in
+  # to the others or the controller with SCRAM before any credential exists,
+  # so BROKER and CONTROLLER use PLAIN with admin, the only user their login
+  # modules list.
+  KAFKA_SASL_ENABLED_MECHANISMS: SCRAM-SHA-512
+  KAFKA_LISTENER_NAME_INTERNAL_SCRAM___SHA___512_SASL_JAAS_CONFIG: org.apache.kafka.common.security.scram.ScramLoginModule required;
+  KAFKA_LISTENER_NAME_EXTERNAL_SCRAM___SHA___512_SASL_JAAS_CONFIG: org.apache.kafka.common.security.scram.ScramLoginModule required;
+  KAFKA_LISTENER_NAME_BROKER_SASL_ENABLED_MECHANISMS: PLAIN
+  KAFKA_LISTENER_NAME_CONTROLLER_SASL_ENABLED_MECHANISMS: PLAIN
+  KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
+  KAFKA_SASL_MECHANISM_CONTROLLER_PROTOCOL: PLAIN
+  KAFKA_LISTENER_NAME_BROKER_PLAIN_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="${KAFKA_ADMIN_PASSWORD:?}" user_admin="${KAFKA_ADMIN_PASSWORD:?}";
+  KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="${KAFKA_ADMIN_PASSWORD:?}" user_admin="${KAFKA_ADMIN_PASSWORD:?}";
+  # Clients must log in again this often, so a changed password, or a user
+  # kafka-init removed, ends their sessions within 10 minutes; by default a
+  # logged-in connection lasts until it closes (#15). franz-go and Kafka's
+  # own clients reauthenticate without dropping the connection.
+  KAFKA_CONNECTIONS_MAX_REAUTH_MS: 600000
+  # Certificates from infra/kafka-tls/, created by init-env.sh. The nodes
+  # share one certificate, for all their names.
+  KAFKA_SSL_KEYSTORE_TYPE: PEM
+  KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/tls/kafka.pem
+  KAFKA_SSL_KEY_PASSWORD: ${KAFKA_TLS_KEY_PASSWORD:?}
+  KAFKA_SSL_TRUSTSTORE_TYPE: PEM
+  KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/tls/ca.pem
+  # Anything not allowed by an ACL is denied; admin may do anything.
+  KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
+  KAFKA_SUPER_USERS: User:admin
+  KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
+  # For the healthcheck's admin.properties. Not KAFKA_*, which the image
+  # would copy into server.properties.
+  PULSESYNC_ADMIN_PASSWORD: ${KAFKA_ADMIN_PASSWORD:?}
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+  # Topics are created explicitly by kafka-init with the right partition counts.
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  # Every topic, including the internal ones and the tests' own, has 3
+  # replicas, and a write with acks=all (as every producer here uses) is
+  # acknowledged once 2 have it: with one node stopped, writes go on, and an
+  # acknowledged write survives losing any one node (#137).
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  # The consumers' 2 s session timeout (internal/kafkagroup, #14) is
+  # below the default minimum of 6 s, which the broker would refuse.
+  KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS: 2000
+
+x-kafka-node: &kafka-node
+  image: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+  healthcheck:
+    # admin.properties reads admin's password from PULSESYNC_ADMIN_PASSWORD,
+    # or from the file PULSESYNC_ADMIN_PASSWORD_FILE names (README.md), not
+    # both. Checks the node's own BROKER listener; an unreachable other node
+    # is reported but doesn't fail the check.
+    test: ["CMD-SHELL", "if [ -n \"$${PULSESYNC_ADMIN_PASSWORD_FILE:-}\" ]; then if [ -n \"$${PULSESYNC_ADMIN_PASSWORD:-}\" ]; then echo 'set PULSESYNC_ADMIN_PASSWORD or PULSESYNC_ADMIN_PASSWORD_FILE, not both' >&2; exit 1; fi; PULSESYNC_ADMIN_PASSWORD=$$(cat \"$$PULSESYNC_ADMIN_PASSWORD_FILE\") || exit 1; export PULSESYNC_ADMIN_PASSWORD; fi; /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server \"$$PULSESYNC_KAFKA_HOST:9095\" --command-config /etc/kafka/pulsesync/admin.properties >/dev/null 2>&1"]
+    interval: 5s
+    timeout: 20s
+    retries: 24
+    start_period: 10s
+
+# Every service that uses Kafka waits for all three nodes at startup.
+x-kafka-ready: &kafka-ready
+  kafka-1:
+    condition: service_healthy
+  kafka-2:
+    condition: service_healthy
+  kafka-3:
+    condition: service_healthy
+
 services:
-  # Clients authenticate with SASL over TLS, and the authorizer lets each one
-  # use only the topics and consumer group it needs (#79; see the "Kafka
-  # security" section of README.md). Users, passwords and ACLs are set by
-  # kafka-init.
-  kafka:
-    image: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+  # The Kafka cluster: three nodes, alike but for their ID, name and host
+  # port. Host processes reach node N's EXTERNAL listener at
+  # localhost:KAFKA_N_HOST_PORT.
+  kafka-1:
+    <<: *kafka-node
     environment:
-      # Single node acting as both broker and KRaft controller (no ZooKeeper).
-      CLUSTER_ID: ${KAFKA_CLUSTER_ID:?}
+      <<: *kafka-env
       KAFKA_NODE_ID: 1
-      KAFKA_PROCESS_ROLES: broker,controller
-      # Only reachable inside the container, as the broker and controller
-      # are one process.
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
-      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      # INTERNAL is for containers on the compose network, EXTERNAL for
-      # services run on the host (e.g. `go run ./cmd/ingest`); both take the
-      # services' SCRAM users. BROKER is for traffic between brokers and for
-      # the admin tools (kafka-init, the healthcheck), as admin.
-      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://127.0.0.1:9093,EXTERNAL://:9094,BROKER://:9095
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:${KAFKA_HOST_PORT:-9094},BROKER://kafka:9095
-      # Every listener a client can reach from another host uses TLS, so
-      # services can run on other hosts (#15). This is a single broker: a
-      # second one would need CONTROLLER on SASL_SSL (it carries admin's
-      # password) and a certificate from a new CA (see README.md).
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:SASL_SSL,CONTROLLER:SASL_PLAINTEXT,EXTERNAL:SASL_SSL,BROKER:SASL_SSL
-      KAFKA_INTER_BROKER_LISTENER_NAME: BROKER
-      # Clients use SCRAM, whose credentials Kafka stores. The broker can't
-      # log in to itself or the controller with SCRAM before any credential
-      # exists, so BROKER and CONTROLLER use PLAIN with admin, the only user
-      # their login modules list.
-      KAFKA_SASL_ENABLED_MECHANISMS: SCRAM-SHA-512
-      KAFKA_LISTENER_NAME_INTERNAL_SCRAM___SHA___512_SASL_JAAS_CONFIG: org.apache.kafka.common.security.scram.ScramLoginModule required;
-      KAFKA_LISTENER_NAME_EXTERNAL_SCRAM___SHA___512_SASL_JAAS_CONFIG: org.apache.kafka.common.security.scram.ScramLoginModule required;
-      KAFKA_LISTENER_NAME_BROKER_SASL_ENABLED_MECHANISMS: PLAIN
-      KAFKA_LISTENER_NAME_CONTROLLER_SASL_ENABLED_MECHANISMS: PLAIN
-      KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
-      KAFKA_SASL_MECHANISM_CONTROLLER_PROTOCOL: PLAIN
-      KAFKA_LISTENER_NAME_BROKER_PLAIN_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="${KAFKA_ADMIN_PASSWORD:?}" user_admin="${KAFKA_ADMIN_PASSWORD:?}";
-      KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="${KAFKA_ADMIN_PASSWORD:?}" user_admin="${KAFKA_ADMIN_PASSWORD:?}";
-      # Certificates from infra/kafka-tls/, created by init-env.sh.
-      KAFKA_SSL_KEYSTORE_TYPE: PEM
-      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/tls/kafka.pem
-      KAFKA_SSL_KEY_PASSWORD: ${KAFKA_TLS_KEY_PASSWORD:?}
-      KAFKA_SSL_TRUSTSTORE_TYPE: PEM
-      KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/tls/ca.pem
-      # Anything not allowed by an ACL is denied; admin may do anything.
-      KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
-      KAFKA_SUPER_USERS: User:admin
-      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
-      # For the healthcheck's admin.properties. Not KAFKA_*, which the image
-      # would copy into server.properties.
-      PULSESYNC_ADMIN_PASSWORD: ${KAFKA_ADMIN_PASSWORD:?}
-      KAFKA_LOG_DIRS: /var/lib/kafka/data
-      # Topics are created explicitly by kafka-init with the right partition counts.
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      # The consumers' 2 s session timeout (internal/kafkagroup, #14) is
-      # below the default minimum of 6 s, which the broker would refuse.
-      KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS: 2000
+      PULSESYNC_KAFKA_HOST: kafka-1
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-1:9092,EXTERNAL://localhost:${KAFKA_1_HOST_PORT:-9094},BROKER://kafka-1:9095
     ports:
-      - "127.0.0.1:${KAFKA_HOST_PORT:-9094}:9094"
+      - "127.0.0.1:${KAFKA_1_HOST_PORT:-9094}:9094"
     volumes:
-      - kafka-data:/var/lib/kafka/data
+      - kafka-1-data:/var/lib/kafka/data
       - *kafka-tls
       - *kafka-admin
-    healthcheck:
-      # admin.properties reads admin's password from PULSESYNC_ADMIN_PASSWORD,
-      # or from the file PULSESYNC_ADMIN_PASSWORD_FILE names (README.md), not
-      # both.
-      test: ["CMD-SHELL", "if [ -n \"$${PULSESYNC_ADMIN_PASSWORD_FILE:-}\" ]; then if [ -n \"$${PULSESYNC_ADMIN_PASSWORD:-}\" ]; then echo 'set PULSESYNC_ADMIN_PASSWORD or PULSESYNC_ADMIN_PASSWORD_FILE, not both' >&2; exit 1; fi; PULSESYNC_ADMIN_PASSWORD=$$(cat \"$$PULSESYNC_ADMIN_PASSWORD_FILE\") || exit 1; export PULSESYNC_ADMIN_PASSWORD; fi; /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9095 --command-config /etc/kafka/pulsesync/admin.properties >/dev/null 2>&1"]
-      interval: 5s
-      timeout: 10s
-      retries: 24
-      start_period: 10s
+
+  kafka-2:
+    <<: *kafka-node
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      PULSESYNC_KAFKA_HOST: kafka-2
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:9092,EXTERNAL://localhost:${KAFKA_2_HOST_PORT:-9096},BROKER://kafka-2:9095
+    ports:
+      - "127.0.0.1:${KAFKA_2_HOST_PORT:-9096}:9094"
+    volumes:
+      - kafka-2-data:/var/lib/kafka/data
+      - *kafka-tls
+      - *kafka-admin
+
+  kafka-3:
+    <<: *kafka-node
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      PULSESYNC_KAFKA_HOST: kafka-3
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:9092,EXTERNAL://localhost:${KAFKA_3_HOST_PORT:-9097},BROKER://kafka-3:9095
+    ports:
+      - "127.0.0.1:${KAFKA_3_HOST_PORT:-9097}:9094"
+    volumes:
+      - kafka-3-data:/var/lib/kafka/data
+      - *kafka-tls
+      - *kafka-admin
 
   # One-shot jobs (profile "init") are run by `make up` with `docker compose
   # run` after the services are healthy. They aren't part of plain `up`,
@@ -127,8 +190,7 @@ services:
     profiles: [init]
     image: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
     depends_on:
-      kafka:
-        condition: service_healthy
+      <<: *kafka-ready
     environment:
       TELEMETRY_PARTITIONS: ${TELEMETRY_PARTITIONS:-12}
       ALERTS_PARTITIONS: ${ALERTS_PARTITIONS:-12}
@@ -218,8 +280,7 @@ services:
     image: localhost/${COMPOSE_PROJECT_NAME:-pulsesync}/ingest:dev
     pull_policy: never
     depends_on:
-      kafka:
-        condition: service_healthy
+      <<: *kafka-ready
       timescaledb:
         condition: service_healthy
     environment:
@@ -228,7 +289,7 @@ services:
       INGEST_MAX_SKEW: ${TELEMETRY_MAX_SKEW:-5m}
       # Empty means a random key per process (a warning is logged).
       LOG_HASH_KEY: ${LOG_HASH_KEY:-}
-      KAFKA_BROKERS: kafka:9092
+      KAFKA_BROKERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
       # Kafka user ingest (#79): see "Kafka security" in README.md.
       KAFKA_SASL_USERNAME: ingest
       KAFKA_SASL_PASSWORD: ${KAFKA_INGEST_PASSWORD:?}
@@ -263,8 +324,7 @@ services:
     image: localhost/${COMPOSE_PROJECT_NAME:-pulsesync}/persist:dev
     pull_policy: never
     depends_on:
-      kafka:
-        condition: service_healthy
+      <<: *kafka-ready
       timescaledb:
         condition: service_healthy
     environment:
@@ -272,7 +332,7 @@ services:
       # Must match ingest's, or persist drops frames ingest accepted.
       PERSIST_MAX_SKEW: ${TELEMETRY_MAX_SKEW:-5m}
       LOG_HASH_KEY: ${LOG_HASH_KEY:-}
-      KAFKA_BROKERS: kafka:9092
+      KAFKA_BROKERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
       # Kafka user persist (#79): see "Kafka security" in README.md.
       KAFKA_SASL_USERNAME: persist
       KAFKA_SASL_PASSWORD: ${KAFKA_PERSIST_PASSWORD:?}
@@ -304,8 +364,7 @@ services:
     image: localhost/${COMPOSE_PROJECT_NAME:-pulsesync}/workers:dev
     pull_policy: never
     depends_on:
-      kafka:
-        condition: service_healthy
+      <<: *kafka-ready
       redis:
         condition: service_healthy
       timescaledb:
@@ -316,7 +375,7 @@ services:
       WORKERS_MAX_SKEW: ${TELEMETRY_MAX_SKEW:-5m}
       WORKERS_WINDOW: ${WORKERS_WINDOW:-60s}
       LOG_HASH_KEY: ${LOG_HASH_KEY:-}
-      KAFKA_BROKERS: kafka:9092
+      KAFKA_BROKERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
       # Kafka user workers (#79): see "Kafka security" in README.md.
       KAFKA_SASL_USERNAME: workers
       KAFKA_SASL_PASSWORD: ${KAFKA_WORKERS_PASSWORD:?}
@@ -357,8 +416,7 @@ services:
     image: localhost/${COMPOSE_PROJECT_NAME:-pulsesync}/alerts:dev
     pull_policy: never
     depends_on:
-      kafka:
-        condition: service_healthy
+      <<: *kafka-ready
       redis:
         condition: service_healthy
       timescaledb:
@@ -366,7 +424,7 @@ services:
     environment:
       LOG_LEVEL: ${ALERTS_LOG_LEVEL:-info}
       LOG_HASH_KEY: ${LOG_HASH_KEY:-}
-      KAFKA_BROKERS: kafka:9092
+      KAFKA_BROKERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
       # Kafka user alerts (#79): see "Kafka security" in README.md.
       KAFKA_SASL_USERNAME: alerts
       KAFKA_SASL_PASSWORD: ${KAFKA_ALERTS_PASSWORD:?}
@@ -425,8 +483,7 @@ services:
     image: localhost/${COMPOSE_PROJECT_NAME:-pulsesync}/api:dev
     pull_policy: never
     depends_on:
-      kafka:
-        condition: service_healthy
+      <<: *kafka-ready
       timescaledb:
         condition: service_healthy
     environment:
@@ -434,7 +491,7 @@ services:
       LOG_HASH_KEY: ${LOG_HASH_KEY:-}
       # Must match ingest's, or the live feed drops frames ingest accepted.
       API_MAX_SKEW: ${TELEMETRY_MAX_SKEW:-5m}
-      KAFKA_BROKERS: kafka:9092
+      KAFKA_BROKERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
       # Kafka user api (#79): see "Kafka security" in README.md.
       KAFKA_SASL_USERNAME: api
       KAFKA_SASL_PASSWORD: ${KAFKA_API_PASSWORD:?}
@@ -600,10 +657,9 @@ services:
     profiles: [debug]
     image: redpandadata/console:v3.15.0@sha256:aa055a971965606f89c00cc2367e38c95f93f0cb3a4ff96701cbb117af8e23f8
     depends_on:
-      kafka:
-        condition: service_healthy
+      <<: *kafka-ready
     environment:
-      KAFKA_BROKERS: kafka:9092
+      KAFKA_BROKERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
       KAFKA_SASL_ENABLED: "true"
       KAFKA_SASL_MECHANISM: SCRAM-SHA-512
       KAFKA_SASL_USERNAME: kafka-ui
@@ -621,7 +677,9 @@ services:
       retries: 12
 
 volumes:
-  kafka-data:
+  kafka-1-data:
+  kafka-2-data:
+  kafka-3-data:
   redis-data:
   timescaledb-data:
   prometheus-data:

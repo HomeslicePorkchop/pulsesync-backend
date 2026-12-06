@@ -136,8 +136,8 @@ jobs:
       - name: check topics and migrations
         run: |
           topics() {
-            docker compose -f infra/docker-compose.yml exec -T kafka \
-              /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9095 \
+            docker compose -f infra/docker-compose.yml exec -T kafka-1 \
+              /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9095,kafka-2:9095,kafka-3:9095 \
               --command-config /etc/kafka/pulsesync/admin.properties "$@"
           }
           topics --list --exclude-internal | sort | tr '\n' ' ' | tee /dev/stderr \
@@ -145,9 +145,32 @@ jobs:
           for t in telemetry:12 alerts:12 alert-clears:12 device-status:12; do
             # Not grep -q: it stops reading at the first match, which breaks the
             # pipe and would fail this step if pipefail were ever enabled.
-            topics --describe --topic "${t%:*}" | grep "PartitionCount: ${t#*:}" >/dev/null \
+            described=$(topics --describe --topic "${t%:*}")
+            grep "PartitionCount: ${t#*:}" <<<"$described" >/dev/null \
               || { echo "topic ${t%:*} should have ${t#*:} partitions"; exit 1; }
+            # Three replicas, all in sync, and acks=all writes need two (#137).
+            grep "ReplicationFactor: 3" <<<"$described" | grep "min.insync.replicas=2" >/dev/null \
+              || { echo "topic ${t%:*} should have 3 replicas and min.insync.replicas=2"; exit 1; }
+            if grep "Partition: " <<<"$described" | grep -Ev "Isr: [0-9]+,[0-9]+,[0-9]+([[:space:]]|$)" >/dev/null; then
+              echo "topic ${t%:*} has a partition without 3 in-sync replicas:"; echo "$described"; exit 1
+            fi
           done
+          # The consumer groups' offsets: 3 replicas from the brokers'
+          # settings, all in sync. Created when a group first looks for its
+          # coordinator, which the services' health checks don't wait for, so
+          # it may take a few seconds to appear.
+          described=
+          for _ in $(seq 30); do
+            described=$(topics --describe --topic __consumer_offsets 2>/dev/null) && break
+            described=
+            sleep 1
+          done
+          [ -n "${described:-}" ] || { echo "__consumer_offsets doesn't exist 30 s after make up"; exit 1; }
+          grep "ReplicationFactor: 3" <<<"$described" >/dev/null \
+            || { echo "__consumer_offsets should have 3 replicas:"; echo "$described" | head -n 1; exit 1; }
+          if grep "Partition: " <<<"$described" | grep -Ev "Isr: [0-9]+,[0-9]+,[0-9]+([[:space:]]|$)" >/dev/null; then
+            echo "__consumer_offsets has a partition without 3 in-sync replicas"; exit 1
+          fi
           docker compose -f infra/docker-compose.yml exec -T timescaledb \
             sh -c 'psql -v ON_ERROR_STOP=1 -qAt -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT dirty FROM schema_migrations"' \
             | grep -qx f
@@ -172,8 +195,16 @@ jobs:
       - name: integration tests
         run: make test-integration
 
+      # Kills each Kafka node in turn: telemetry and alerts must keep
+      # flowing, and the node must rejoin every partition's in-sync replicas
+      # once started (#137). After the integration tests, which it would
+      # disturb.
+      - name: Kafka failover
+        run: make test-failover
+
+      # Also when the job times out, which cancels it rather than failing.
       - name: service logs
-        if: failure()
+        if: failure() || cancelled()
         run: docker compose -f infra/docker-compose.yml --profile init --profile app logs --no-color --tail 100
 
       - name: make down

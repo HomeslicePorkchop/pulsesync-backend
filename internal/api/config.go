@@ -67,7 +67,7 @@ func LoadConfig() (Config, error) {
 		Addr:              env("API_ADDR", ":8082"),
 		MetricsAddr:       env("API_METRICS_ADDR", ":9104"),
 		DatabaseURL:       config.Secret(os.Getenv("DATABASE_URL")),
-		KafkaBrokers:      strings.Split(env("KAFKA_BROKERS", "kafka:9092"), ","),
+		KafkaBrokers:      strings.Split(env("KAFKA_BROKERS", "kafka-1:9092,kafka-2:9092,kafka-3:9092"), ","),
 		FirebaseProjectID: env("FIREBASE_PROJECT_ID", ""),
 		LiveOrigins:       strings.Split(env("API_LIVE_ORIGINS", "localhost:5173,127.0.0.1:5173"), ","),
 	}
