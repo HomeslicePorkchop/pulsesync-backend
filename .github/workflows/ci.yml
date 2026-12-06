@@ -93,8 +93,9 @@ jobs:
     # runner, took 5-6 of the job's 10-14 minutes (#126).
     needs: docker
     runs-on: ubuntu-latest
-    # About 14 minutes before the app failover test (#138) added about 6.
-    timeout-minutes: 35
+    # About 14 minutes before the app failover test (#138) added about 6,
+    # and the TimescaleDB failover tests (#140) about 4 more.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -172,8 +173,9 @@ jobs:
           if grep "Partition: " <<<"$described" | grep -Ev "Isr: [0-9]+,[0-9]+,[0-9]+([[:space:]]|$)" >/dev/null; then
             echo "__consumer_offsets has a partition without 3 in-sync replicas"; exit 1
           fi
-          docker compose -f infra/docker-compose.yml exec -T timescaledb \
-            sh -c 'psql -v ON_ERROR_STOP=1 -qAt -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT dirty FROM schema_migrations"' \
+          # On whichever node is the primary (#140).
+          docker compose -f infra/docker-compose.yml exec -T timescaledb-1 \
+            sh /etc/patroni/psql.sh -v ON_ERROR_STOP=1 -qAt -c "SELECT dirty FROM schema_migrations" \
             | grep -qx f
 
       # The Kafka UI is opt-in (profile debug) and TimescaleDB mustn't report
@@ -181,15 +183,15 @@ jobs:
       - name: check kafka-ui is off and timescaledb telemetry is off
         run: |
           # Listed first so a failing ps fails the step, and checked for
-          # timescaledb so a wrong project name can't pass with no containers.
+          # timescaledb-1 so a wrong project name can't pass with no containers.
           services=$(docker compose -p pulsesync ps -a --format '{{.Service}}')
-          grep -x timescaledb <<<"$services" >/dev/null \
+          grep -x timescaledb-1 <<<"$services" >/dev/null \
             || { echo "no pulsesync containers found; wrong project name?"; exit 1; }
           if grep -x kafka-ui <<<"$services" >/dev/null; then
             echo "kafka-ui container found in project pulsesync; it should only start with --profile debug"; exit 1
           fi
-          docker compose -f infra/docker-compose.yml exec -T timescaledb \
-            sh -c 'psql -v ON_ERROR_STOP=1 -qAt -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SHOW timescaledb.telemetry_level"' \
+          docker compose -f infra/docker-compose.yml exec -T timescaledb-1 \
+            sh /etc/patroni/psql.sh -v ON_ERROR_STOP=1 -qAt -c "SHOW timescaledb.telemetry_level" \
             | grep -qx off
 
       # Tests that drive the running services (ingest through Kong, and persist) against real Kafka and Postgres.
@@ -202,6 +204,13 @@ jobs:
       # started. After the integration tests, which it would disturb.
       - name: failover
         run: make test-failover
+
+      # Kills, then freezes, the TimescaleDB primary under load: the standby
+      # must take over with nothing stored lost, and the old primary rejoin
+      # (#140). Logs how long writes were unavailable. Then loses etcd's
+      # quorum: the primary must keep taking writes.
+      - name: TimescaleDB failover
+        run: make test-db-failover
 
       # Also when the job times out, which cancels it rather than failing.
       - name: service logs

@@ -109,7 +109,7 @@ BREAKING_AGAINST ?= main
 PROMETHEUS_IMAGE   := $(shell sed -n 's/^ *image: *\(prom\/prometheus:.*\)$$/\1/p' infra/docker-compose.yml)
 ALERTMANAGER_IMAGE := $(shell sed -n 's/^ *image: *\(prom\/alertmanager:.*\)$$/\1/p' infra/docker-compose.yml)
 
-.PHONY: all build $(SERVICES) test test-integration test-failover lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking monitoring-check up down seed-sim seed-staff alert-timeline docker cloud-registry cloud-push clean
+.PHONY: all build $(SERVICES) test test-integration test-failover test-db-failover db-roles lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking monitoring-check up down seed-sim seed-staff alert-timeline docker cloud-registry cloud-push clean
 
 all: build
 
@@ -139,6 +139,12 @@ test-failover:
 	INGEST_TEST_URL=$(INGEST_TEST_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) REDIS_TEST_CA_FILE="$(REDIS_TEST_CA_FILE)" \
 		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) KAFKA_TEST_CA_FILE="$(KAFKA_TEST_CA_FILE)" INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
 		go test -count=1 -v -timeout 150m -run Failover ./internal/failover/
+
+## test-db-failover: kill, then freeze, the TimescaleDB primary of the stack from `make up` under load, check the standby takes over, nothing stored is lost, threshold edits reach the workers, and the old primary rejoins, printing the failover time; then check the primary keeps running with etcd's quorum lost (#140; stops and starts containers, so not alongside other tests)
+test-db-failover:
+	INGEST_TEST_URL=$(INGEST_TEST_URL) TEST_PROMETHEUS_URL=$(TEST_PROMETHEUS_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) REDIS_TEST_CA_FILE="$(REDIS_TEST_CA_FILE)" \
+		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) KAFKA_TEST_CA_FILE="$(KAFKA_TEST_CA_FILE)" INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
+		go test -count=1 -v -timeout 20m -run "Failover|Failsafe" ./internal/dbfailover/
 
 ## vet: run go vet
 vet:
@@ -223,6 +229,7 @@ up:
 	$(check_project_name)
 	$(check_images)
 	@sh infra/init-env.sh
+# Also runs etcd-init, before the TimescaleDB nodes start (#140).
 	$(COMPOSE) up -d --wait --wait-timeout 180
 	$(COMPOSE) run --rm kafka-init
 	$(COMPOSE) run --rm migrate
@@ -236,6 +243,12 @@ up:
 # nginx keeps the health checker's shared memory across one.
 	$(COMPOSE) up -d --force-recreate --no-deps --wait --wait-timeout 120 kong
 
+# The psql targets run psql in a running TimescaleDB node's container, and
+# it connects to whichever node is the primary (infra/timescaledb/psql.sh,
+# #140), so they work with either node stopped.
+db_node = "$$($(COMPOSE) ps --status running --format '{{.Service}}' timescaledb-1 timescaledb-2 2>/dev/null | head -n 1 | grep . || echo timescaledb-1)"
+db_psql = sh /etc/patroni/psql.sh
+
 ## seed-sim: register SIM_DEVICES simulated devices and patients (default 100) in SIM_WARDS wards (default 4); ingest sees new ones within 30 s
 # As in seed-staff, the values reach psql through the environment, so shell
 # syntax in them isn't run (make functions such as $(shell ...) in a value
@@ -244,8 +257,8 @@ seed-sim: export SIM_DEVICES := $(SIM_DEVICES)
 seed-sim: export SIM_PREFIX := $(SIM_PREFIX)
 seed-sim: export SIM_WARDS := $(SIM_WARDS)
 seed-sim:
-	$(COMPOSE) exec -T -e SIM_DEVICES -e SIM_PREFIX -e SIM_WARDS timescaledb \
-		sh -c 'psql -q -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v n="$$SIM_DEVICES" -v prefix="$$SIM_PREFIX" -v wards="$$SIM_WARDS"' < infra/seed-sim.sql
+	$(COMPOSE) exec -T -e SIM_DEVICES -e SIM_PREFIX -e SIM_WARDS $(db_node) \
+		sh -c '$(db_psql) -q -v n="$$SIM_DEVICES" -v prefix="$$SIM_PREFIX" -v wards="$$SIM_WARDS"' < infra/seed-sim.sql
 
 ## seed-staff: allow a Firebase user to use the API: make seed-staff STAFF_UID=<Firebase UID> STAFF_EMAIL=<email> [STAFF_ROLE=clinician|viewer]
 # The values reach psql through the environment, so shell syntax in them
@@ -255,15 +268,19 @@ seed-staff: export STAFF_EMAIL := $(STAFF_EMAIL)
 seed-staff: export STAFF_ROLE := $(STAFF_ROLE)
 seed-staff:
 	@test -n "$$STAFF_UID" && test -n "$$STAFF_EMAIL" || { echo "usage: make seed-staff STAFF_UID=<Firebase UID> STAFF_EMAIL=<email> [STAFF_ROLE=clinician|viewer]"; exit 2; }
-	$(COMPOSE) exec -T -e STAFF_UID -e STAFF_EMAIL -e STAFF_ROLE timescaledb \
-		sh -c 'psql -q -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v uid="$$STAFF_UID" -v email="$$STAFF_EMAIL" -v role="$$STAFF_ROLE"' < infra/seed-staff.sql
+	$(COMPOSE) exec -T -e STAFF_UID -e STAFF_EMAIL -e STAFF_ROLE $(db_node) \
+		sh -c '$(db_psql) -q -v uid="$$STAFF_UID" -v email="$$STAFF_EMAIL" -v role="$$STAFF_ROLE"' < infra/seed-staff.sql
 
 ## alert-timeline: print one alert's hops, sent_at to each phone's received_at: make alert-timeline [ALERT_ID=<id>] (default: the latest dispatched threshold alert)
 # As in seed-staff, the ID reaches psql through the environment.
 alert-timeline: export ALERT_ID := $(ALERT_ID)
 alert-timeline:
-	@$(COMPOSE) exec -T -e ALERT_ID timescaledb \
-		sh -c 'psql -q -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v id="$$ALERT_ID"' < infra/alert-timeline.sql
+	@$(COMPOSE) exec -T -e ALERT_ID $(db_node) \
+		sh -c '$(db_psql) -q -v id="$$ALERT_ID"' < infra/alert-timeline.sql
+
+## db-roles: show which TimescaleDB node is the primary, and the standby's lag (patronictl list)
+db-roles:
+	@$(COMPOSE) exec -T $(db_node) patronictl -c /etc/patroni/patroni.yml list
 
 ## down: stop local infrastructure (data volumes are kept; see infra/README.md to wipe them).
 ## Uses the project name only, so it works even if infra/.env is missing.

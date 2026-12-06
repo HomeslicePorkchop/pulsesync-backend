@@ -161,6 +161,105 @@ x-kafka-ready: &kafka-ready
   kafka-3:
     condition: service_healthy
 
+# TimescaleDB runs as two nodes managed by Patroni (#140): one is the
+# primary, the other a streaming standby that Patroni promotes if the primary
+# stops. Patroni keeps the cluster's state (which node leads) in a 3-node
+# etcd, so it survives losing any one etcd node. See the "TimescaleDB
+# failover" section of infra/README.md.
+x-etcd-node: &etcd-node
+  image: quay.io/coreos/etcd:v3.6.17@sha256:316f5d367455f75a327f9dc72f669cbf645651859fa2e272f692a1f2dee6f5c9
+  healthcheck:
+    # The image has no shell. Once etcd-init has turned authentication on,
+    # etcd refuses anonymous requests, so the check logs in as healthcheck
+    # (ETCDCTL_USER), a user with no role: its read of the key "health" is
+    # denied once it has gone through the cluster, which etcdctl counts as
+    # healthy. Before, the login is skipped.
+    test: ["CMD", "etcdctl", "endpoint", "health", "--endpoints=http://localhost:2379"]
+    interval: 5s
+    timeout: 5s
+    retries: 12
+
+# etcd is only on the internal network dbctl, with etcd-init and the
+# TimescaleDB nodes, and no port is published: its peer port (2380) has no
+# login, so the services' network (Kong included) mustn't reach it. Clients
+# of its client port (2379) log in (etcd-init.py).
+x-etcd-env: &etcd-env
+  ETCD_INITIAL_CLUSTER: etcd-1=http://etcd-1:2380,etcd-2=http://etcd-2:2380,etcd-3=http://etcd-3:2380
+  ETCD_INITIAL_CLUSTER_STATE: new
+  ETCD_INITIAL_CLUSTER_TOKEN: pulsesync
+  ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+  ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+  ETCD_DATA_DIR: /var/lib/etcd/data
+  ETCDCTL_USER: healthcheck:${ETCD_HEALTHCHECK_PASSWORD:?}
+
+x-etcd-ready: &etcd-ready
+  etcd-1:
+    condition: service_healthy
+  etcd-2:
+    condition: service_healthy
+  etcd-3:
+    condition: service_healthy
+
+x-timescaledb-node: &timescaledb-node
+  # Timescale's image with Patroni (the plain timescale/timescaledb has none).
+  image: &timescaledb-image timescale/timescaledb-ha:pg18.7-ts2.32.2@sha256:fdb43fcb02ad5ed9026e7f7ab7b9d564d6c50b51ee5a4177a717e3bc5946e1ec
+  # Patroni starts, stops and configures PostgreSQL (patroni.yml), so the
+  # image's entrypoint, which would run initdb itself, isn't used.
+  entrypoint: ["patroni", "/etc/patroni/patroni.yml"]
+  healthcheck:
+    # 200 once PostgreSQL is running, as the primary or a streaming standby.
+    # Patroni's REST API listens only on dbctl (PATRONI_RESTAPI_LISTEN).
+    test: ["CMD-SHELL", "curl -fsS -o /dev/null \"http://$$PATRONI_RESTAPI_LISTEN/health\""]
+    interval: 5s
+    timeout: 5s
+    retries: 24
+    start_period: 30s
+
+# The settings both nodes share; each adds its name and addresses.
+x-timescaledb-env: &timescaledb-env
+  # For post-bootstrap.sh, which creates POSTGRES_DB, and psql.sh.
+  POSTGRES_USER: ${POSTGRES_USER:?}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+  POSTGRES_DB: ${POSTGRES_DB:?}
+  # The services connect as the superuser, as they did to the single node.
+  PATRONI_SUPERUSER_USERNAME: ${POSTGRES_USER:?}
+  PATRONI_SUPERUSER_PASSWORD: ${POSTGRES_PASSWORD:?}
+  PATRONI_REPLICATION_USERNAME: replicator
+  PATRONI_REPLICATION_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD:?}
+  # Patroni's REST API listens only on dbctl, at each node's dbctl-only alias
+  # (PATRONI_RESTAPI_LISTEN), so the services can't reach it. Reading it
+  # (health, roles) needs no password; changing anything (switchover,
+  # restart, reinitialize) does (see patroni.yml).
+  PATRONI_RESTAPI_USERNAME: patroni
+  PATRONI_RESTAPI_PASSWORD: ${PATRONI_RESTAPI_PASSWORD:?}
+  # Patroni only reads the etcd3 user from the environment if the hosts are
+  # set there too.
+  PATRONI_ETCD3_HOSTS: etcd-1:2379,etcd-2:2379,etcd-3:2379
+  PATRONI_ETCD3_USERNAME: patroni
+  PATRONI_ETCD3_PASSWORD: ${ETCD_PATRONI_PASSWORD:?}
+
+x-timescaledb-config: &timescaledb-config
+  type: bind
+  source: ./timescaledb
+  target: /etc/patroni
+  read_only: true
+  bind:
+    create_host_path: false
+
+# Every service that uses the database waits for both nodes at startup.
+x-timescaledb-ready: &timescaledb-ready
+  timescaledb-1:
+    condition: service_healthy
+  timescaledb-2:
+    condition: service_healthy
+
+# The services reach whichever node is the primary: libpq-style multi-host,
+# where pgx connects to each in turn and keeps the first that accepts writes
+# (#140). After a failover, their pools' connections to the old primary fail
+# and new ones find the new primary, with no restart. connect_timeout bounds
+# a try at a node that doesn't answer.
+x-database-url: &database-url postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb-1:5432,timescaledb-2:5432/${POSTGRES_DB}?sslmode=disable&target_session_attrs=read-write&connect_timeout=5
+
 services:
   # The Kafka cluster: three nodes, alike but for their ID, name and host
   # port. Host processes reach node N's EXTERNAL listener at
@@ -434,27 +533,119 @@ services:
       retries: 12
     restart: on-failure
 
-  timescaledb:
-    image: timescale/timescaledb:2.32.1-pg18@sha256:70e6526ad8e31e3f4833f2c5863b50b92d7a6bee4d432ad1f660e2c6dd956d94
-    # The image reports usage telemetry to Timescale by default (#78). Set on
-    # the command line, unlike TIMESCALEDB_TELEMETRY, which is only written to
-    # postgresql.conf when the database is first created.
-    command: ["postgres", "-c", "timescaledb.telemetry_level=off"]
+  # The etcd cluster Patroni keeps its state in (#140), alike but for their
+  # names.
+  etcd-1:
+    <<: *etcd-node
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:?}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
-      POSTGRES_DB: ${POSTGRES_DB:?}
+      <<: *etcd-env
+      ETCD_NAME: etcd-1
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd-1:2380
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd-1:2379
+    volumes:
+      - etcd-1-data:/var/lib/etcd
+    networks: [dbctl]
+
+  etcd-2:
+    <<: *etcd-node
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: etcd-2
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd-2:2380
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd-2:2379
+    volumes:
+      - etcd-2-data:/var/lib/etcd
+    networks: [dbctl]
+
+  etcd-3:
+    <<: *etcd-node
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: etcd-3
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd-3:2380
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd-3:2379
+    volumes:
+      - etcd-3-data:/var/lib/etcd
+    networks: [dbctl]
+
+  # Sets etcd's users and turns its authentication on (timescaledb/etcd-init.py),
+  # then exits. Safe to re-run, so it runs on every `up`, and the TimescaleDB
+  # nodes start only once it has succeeded: however the stack is started,
+  # Patroni never runs against an etcd anyone can write. It waits for etcd to
+  # start, not to be healthy: the health check logs in with
+  # ETCD_HEALTHCHECK_PASSWORD, which only etcd-init sets, so after that
+  # changes in infra/.env etcd is unhealthy until etcd-init has run.
+  etcd-init:
+    image: *timescaledb-image
+    depends_on:
+      etcd-1:
+        condition: service_started
+      etcd-2:
+        condition: service_started
+      etcd-3:
+        condition: service_started
+    entrypoint: ["python3", "/etc/patroni/etcd-init.py"]
+    environment:
+      ETCD_ROOT_PASSWORD: ${ETCD_ROOT_PASSWORD:?}
+      ETCD_PATRONI_PASSWORD: ${ETCD_PATRONI_PASSWORD:?}
+      ETCD_HEALTHCHECK_PASSWORD: ${ETCD_HEALTHCHECK_PASSWORD:?}
+    volumes:
+      - *timescaledb-config
+    networks: [dbctl]
+    restart: "no"
+
+  # The two TimescaleDB nodes (#140), alike but for their names and host
+  # ports. Either may be the primary: `make db-roles` shows which. Host
+  # processes reach node 1 at localhost:POSTGRES_HOST_PORT and node 2 at
+  # localhost:POSTGRES_2_HOST_PORT; list both, with
+  # target_session_attrs=read-write, to reach the primary.
+  timescaledb-1:
+    <<: *timescaledb-node
+    depends_on:
+      <<: *etcd-ready
+      etcd-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *timescaledb-env
+      PATRONI_NAME: timescaledb-1
+      PATRONI_RESTAPI_LISTEN: timescaledb-1-ctl:8008
+      PATRONI_RESTAPI_CONNECT_ADDRESS: timescaledb-1-ctl:8008
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: timescaledb-1:5432
     ports:
       - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
-      # PostgreSQL 18 images keep PGDATA under /var/lib/postgresql/18/docker.
-      - timescaledb-data:/var/lib/postgresql
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
-      interval: 5s
-      timeout: 5s
-      retries: 24
-      start_period: 10s
+      - timescaledb-1-data:/home/postgres/pgdata
+      - *timescaledb-config
+    # default for the services, dbctl for etcd and Patroni's REST API: the
+    # alias resolves only on dbctl, so the API listens only there.
+    networks:
+      default:
+      dbctl:
+        aliases: [timescaledb-1-ctl]
+
+  timescaledb-2:
+    <<: *timescaledb-node
+    depends_on:
+      <<: *etcd-ready
+      etcd-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *timescaledb-env
+      PATRONI_NAME: timescaledb-2
+      PATRONI_RESTAPI_LISTEN: timescaledb-2-ctl:8008
+      PATRONI_RESTAPI_CONNECT_ADDRESS: timescaledb-2-ctl:8008
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: timescaledb-2:5432
+    ports:
+      - "127.0.0.1:${POSTGRES_2_HOST_PORT:-5433}:5432"
+    volumes:
+      - timescaledb-2-data:/home/postgres/pgdata
+      - *timescaledb-config
+    # default for the services, dbctl for etcd and Patroni's REST API: the
+    # alias resolves only on dbctl, so the API listens only there.
+    networks:
+      default:
+      dbctl:
+        aliases: [timescaledb-2-ctl]
 
   # Applies the SQL migrations in /migrations, then exits. Already-applied
   # migrations are skipped.
@@ -462,13 +653,14 @@ services:
     profiles: [init]
     image: migrate/migrate:v4.20.1@sha256:76cc2074cb6642631f34a898ced71e6aeaa6b1a4d78c4daa743275a22e0c5be7
     depends_on:
-      timescaledb:
-        condition: service_healthy
+      <<: *timescaledb-ready
     volumes:
       - ../migrations:/migrations:ro
+    # The pgx5 driver, unlike postgres (lib/pq), takes both nodes and finds
+    # the primary, as the services' DATABASE_URL does.
     command:
       - -path=/migrations
-      - -database=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
+      - -database=pgx5://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb-1:5432,timescaledb-2:5432/${POSTGRES_DB}?sslmode=disable&target_session_attrs=read-write&connect_timeout=5
       - up
     restart: "no"
 
@@ -491,9 +683,7 @@ services:
     image: ${PULSESYNC_IMAGE_REPO:-localhost/${COMPOSE_PROJECT_NAME:-pulsesync}}/ingest:${PULSESYNC_IMAGE_TAG:-dev}
     pull_policy: ${PULSESYNC_PULL_POLICY:-never}
     depends_on:
-      <<: *kafka-ready
-      timescaledb:
-        condition: service_healthy
+      <<: [*kafka-ready, *timescaledb-ready]
     environment:
       LOG_LEVEL: ${INGEST_LOG_LEVEL:-info}
       # Shared with persist, which must judge frames the same way.
@@ -505,7 +695,7 @@ services:
       KAFKA_SASL_USERNAME: ingest
       KAFKA_SASL_PASSWORD: ${KAFKA_INGEST_PASSWORD:?}
       KAFKA_TLS_CA_FILE: /etc/kafka/tls/ca.pem
-      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
+      DATABASE_URL: *database-url
       # Kong adds it to every request it forwards; any other caller on the
       # compose network gets 403 (#80).
       INGEST_GATEWAY_KEY: ${INGEST_GATEWAY_KEY:?}
@@ -541,9 +731,7 @@ services:
     image: ${PULSESYNC_IMAGE_REPO:-localhost/${COMPOSE_PROJECT_NAME:-pulsesync}}/persist:${PULSESYNC_IMAGE_TAG:-dev}
     pull_policy: ${PULSESYNC_PULL_POLICY:-never}
     depends_on:
-      <<: *kafka-ready
-      timescaledb:
-        condition: service_healthy
+      <<: [*kafka-ready, *timescaledb-ready]
     environment:
       LOG_LEVEL: ${PERSIST_LOG_LEVEL:-info}
       # Must match ingest's, or persist drops frames ingest accepted.
@@ -554,7 +742,7 @@ services:
       KAFKA_SASL_USERNAME: persist
       KAFKA_SASL_PASSWORD: ${KAFKA_PERSIST_PASSWORD:?}
       KAFKA_TLS_CA_FILE: /etc/kafka/tls/ca.pem
-      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
+      DATABASE_URL: *database-url
     volumes:
       - *kafka-ca
     healthcheck:
@@ -585,14 +773,12 @@ services:
     image: ${PULSESYNC_IMAGE_REPO:-localhost/${COMPOSE_PROJECT_NAME:-pulsesync}}/workers:${PULSESYNC_IMAGE_TAG:-dev}
     pull_policy: ${PULSESYNC_PULL_POLICY:-never}
     depends_on:
-      <<: *kafka-ready
+      <<: [*kafka-ready, *timescaledb-ready]
       redis-sentinel-1:
         condition: service_healthy
       redis-sentinel-2:
         condition: service_healthy
       redis-sentinel-3:
-        condition: service_healthy
-      timescaledb:
         condition: service_healthy
     env_file: *redis-ca-env
     environment:
@@ -614,7 +800,7 @@ services:
       REDIS_USERNAME: pulsesync
       REDIS_PASSWORD: ${REDIS_PASSWORD:?}
       # Thresholds are read from here (#7).
-      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
+      DATABASE_URL: *database-url
       WORKERS_ALERT_MAX_AGE: ${WORKERS_ALERT_MAX_AGE:-30s}
       WORKERS_ALERT_CLEAR_AFTER: ${WORKERS_ALERT_CLEAR_AFTER:-60s}
       WORKERS_ALERT_RENOTIFY: ${WORKERS_ALERT_RENOTIFY:-5m}
@@ -652,14 +838,12 @@ services:
     image: ${PULSESYNC_IMAGE_REPO:-localhost/${COMPOSE_PROJECT_NAME:-pulsesync}}/alerts:${PULSESYNC_IMAGE_TAG:-dev}
     pull_policy: ${PULSESYNC_PULL_POLICY:-never}
     depends_on:
-      <<: *kafka-ready
+      <<: [*kafka-ready, *timescaledb-ready]
       redis-sentinel-1:
         condition: service_healthy
       redis-sentinel-2:
         condition: service_healthy
       redis-sentinel-3:
-        condition: service_healthy
-      timescaledb:
         condition: service_healthy
     env_file: *redis-ca-env
     environment:
@@ -678,7 +862,7 @@ services:
       REDIS_USERNAME: pulsesync
       REDIS_PASSWORD: ${REDIS_PASSWORD:?}
       # Recipients are read from here (#9).
-      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
+      DATABASE_URL: *database-url
       FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-pulsesync-48c25}
       # The key mounted below; an empty file (no key set) means dry run.
       FCM_CREDENTIALS_FILE: /run/secrets/fcm-service-account.json
@@ -734,9 +918,7 @@ services:
     image: ${PULSESYNC_IMAGE_REPO:-localhost/${COMPOSE_PROJECT_NAME:-pulsesync}}/api:${PULSESYNC_IMAGE_TAG:-dev}
     pull_policy: ${PULSESYNC_PULL_POLICY:-never}
     depends_on:
-      <<: *kafka-ready
-      timescaledb:
-        condition: service_healthy
+      <<: [*kafka-ready, *timescaledb-ready]
     environment:
       LOG_LEVEL: ${API_LOG_LEVEL:-info}
       LOG_HASH_KEY: ${LOG_HASH_KEY:-}
@@ -747,7 +929,7 @@ services:
       KAFKA_SASL_USERNAME: api
       KAFKA_SASL_PASSWORD: ${KAFKA_API_PASSWORD:?}
       KAFKA_TLS_CA_FILE: /etc/kafka/tls/ca.pem
-      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable
+      DATABASE_URL: *database-url
       FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-pulsesync-48c25}
       API_LIVE_ORIGINS: ${API_LIVE_ORIGINS:-localhost:5173,127.0.0.1:5173}
       # Must match the workers', so the live feed finds every alert condition
@@ -997,6 +1179,17 @@ secrets:
   redis_tls_key_password:
     environment: REDIS_TLS_KEY_PASSWORD
 
+networks:
+  default:
+  # etcd's network (#140): only etcd, etcd-init and the TimescaleDB nodes are
+  # on it, and it has no route out.
+  dbctl:
+    internal: true
+  # redis-ratelimit's, which only Kong joins (#138); internal, so no route
+  # out of it.
+  ratelimit:
+    internal: true
+
 volumes:
   kafka-1-data:
   kafka-2-data:
@@ -1006,13 +1199,11 @@ volumes:
   redis-sentinel-1-data:
   redis-sentinel-2-data:
   redis-sentinel-3-data:
-  timescaledb-data:
+  etcd-1-data:
+  etcd-2-data:
+  etcd-3-data:
+  timescaledb-1-data:
+  timescaledb-2-data:
   prometheus-data:
   alertmanager-data:
   grafana-data:
-
-networks:
-  # redis-ratelimit's, which only Kong joins (#138); internal, so no route
-  # out of it.
-  ratelimit:
-    internal: true

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -186,14 +185,8 @@ func (s *stack) pickDevices(t *testing.T, n int) {
 	if partitions == 0 {
 		t.Fatalf("topic %s has no partitions: %v", telemetryTopic, md.Topics[telemetryTopic].Err)
 	}
-	// Built from the settings, never printed: it carries the password.
-	dsn := (&url.URL{
-		Scheme:   "postgres",
-		User:     url.UserPassword(s.setting("POSTGRES_USER"), s.setting("POSTGRES_PASSWORD")),
-		Host:     "127.0.0.1:" + stacktest.HostPort(s.env, "POSTGRES_HOST_PORT", "5432"),
-		Path:     s.setting("POSTGRES_DB"),
-		RawQuery: "sslmode=disable",
-	}).String()
+	// Never printed: it carries the password.
+	dsn := stacktest.PostgresDSN(s.env, s.setting("POSTGRES_USER"), s.setting("POSTGRES_PASSWORD"), s.setting("POSTGRES_DB"))
 	db, err := pgx.Connect(t.Context(), dsn)
 	if err != nil {
 		t.Fatal("connect to TimescaleDB failed")

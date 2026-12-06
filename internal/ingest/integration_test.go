@@ -3,10 +3,11 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -100,20 +101,6 @@ func (s stack) query(q string) (v float64, ok bool, err error) {
 	return promtest.Query(context.Background(), s.promURL, q)
 }
 
-// get sends a GET to path through Kong, ignoring the reply.
-func (s stack) get(t *testing.T, path string) {
-	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, s.url+path, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-}
-
 // post sends a frame with the fleet's API key.
 func (s stack) post(t *testing.T, contentType string, body []byte) (int, string) {
 	t.Helper()
@@ -161,14 +148,8 @@ func (s stack) metric(t *testing.T, sample string) float64 {
 // last (the highest-numbered sim-dev-N), and its patient.
 func lastSimDevice(t *testing.T, s stack) (device, patient string) {
 	t.Helper()
-	// Built from the settings, never printed: it carries the password.
-	dsn := (&url.URL{
-		Scheme:   "postgres",
-		User:     url.UserPassword(s.setting("POSTGRES_USER"), s.setting("POSTGRES_PASSWORD")),
-		Host:     "127.0.0.1:" + stacktest.HostPort(s.env, "POSTGRES_HOST_PORT", "5432"),
-		Path:     s.setting("POSTGRES_DB"),
-		RawQuery: "sslmode=disable",
-	}).String()
+	// Never printed: it carries the password.
+	dsn := stacktest.PostgresDSN(s.env, s.setting("POSTGRES_USER"), s.setting("POSTGRES_PASSWORD"), s.setting("POSTGRES_DB"))
 	db, err := pgx.Connect(t.Context(), dsn)
 	if err != nil {
 		t.Fatal("connect to TimescaleDB failed")
@@ -478,56 +459,113 @@ func TestIntegrationKongRejectsLargeBodies(t *testing.T) {
 	}
 }
 
+// kongHealthScript prints the Admin API's health of the upstream named by
+// UPSTREAM, from inside a Kong container: the Admin API listens only there
+// (on 127.0.0.1), and the image has resty but no curl or wget.
+const kongHealthScript = `local http = require "resty.http"
+local res, err = http.new():request_uri("http://127.0.0.1:8001/upstreams/" .. os.getenv("UPSTREAM") .. "/health")
+if not res then ngx.log(ngx.ERR, err) ngx.exit(1) end
+if res.status ~= 200 then ngx.log(ngx.ERR, res.status, " ", res.body) ngx.exit(1) end
+ngx.print(res.body)`
+
+// kongAddresses returns the addresses the Kong container kong has for
+// upstream's targets, and how many of them pass its health check, as its
+// Admin API reports them.
+func kongAddresses(t *testing.T, kong, upstream string) (addresses, healthy int, err error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", "exec", "-e", "UPSTREAM="+upstream, kong, //nolint:gosec // fixed command
+		"resty", "-e", kongHealthScript).Output()
+	if ee := (*exec.ExitError)(nil); errors.As(err, &ee) {
+		// What the script logged (the Admin API's reply), not only "exit status 1".
+		return 0, 0, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(ee.Stderr)))
+	} else if err != nil {
+		return 0, 0, err
+	}
+	var health struct {
+		Data []struct {
+			Data struct {
+				Addresses []struct {
+					Health string `json:"health"`
+				} `json:"addresses"`
+			} `json:"data"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out, &health); err != nil {
+		return 0, 0, fmt.Errorf("%w: %s", err, out)
+	}
+	for _, target := range health.Data {
+		for _, a := range target.Data.Addresses {
+			addresses++
+			if a.Health == "HEALTHY" {
+				healthy++
+			}
+		}
+	}
+	return addresses, healthy, nil
+}
+
 // TestIntegrationKongUpstreamsHaveEveryInstance checks that every Kong
 // instance balances across every ingest and API instance Prometheus scrapes,
 // each passing its health check (#58, #138). Kong probes /healthz on the port
 // it proxies to.
+//
+// Each Kong's health comes from its Admin API, not from its Prometheus
+// metric kong_upstream_target_health: Kong 3.9 exports that only from nginx
+// workers that have themselves proxied a request since Kong started, and
+// Prometheus's connection to a Kong stays with one of them, so the metric
+// could be missing whatever Kong's health (#140).
 func TestIntegrationKongUpstreamsHaveEveryInstance(t *testing.T) {
 	s := integrationStack(t)
-	// A Kong instance reports an upstream's health once it has proxied a
-	// request through it. lb takes turns between the Kong instances, so each
-	// path is sent again every poll, in runs as long as the most Kongs lb
-	// takes (four), until every Kong reports. The API answers these without
-	// a token with 401.
-	send := map[string]func(){
-		"ingest.upstream":   func() { s.post(t, "application/x-protobuf", marshal(t, s.liveFrame())) },
-		"api.upstream":      func() { s.get(t, "/v1/me") },
-		"api-live.upstream": func() { s.get(t, "/v1/live") },
+	docker, err := exec.LookPath("docker")
+	if err != nil {
+		t.Fatal("docker isn't on PATH: this test asks each Kong's Admin API, inside its container, for its upstreams' health")
+	}
+	// INGEST_TEST_ENV_FILE is infra/.env, next to the compose file.
+	composeFile := filepath.Join(filepath.Dir(os.Getenv("INGEST_TEST_ENV_FILE")), "docker-compose.yml")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	out, err := exec.CommandContext(ctx, docker, "compose", "-f", composeFile, "ps", "-q", "kong").Output() //nolint:gosec // fixed command
+	cancel()
+	if err != nil {
+		t.Fatalf("listing the Kong containers: %v", err)
+	}
+	kongs := strings.Fields(string(out))
+	if len(kongs) == 0 {
+		t.Fatal("no Kong container is running; run `make up`")
+	}
+	// Every Kong Prometheus scrapes, up or not, must be running, so one that
+	// has exited isn't skipped.
+	targets, _, err := s.query(`count(up{job="kong"})`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if float64(len(kongs)) != targets {
+		t.Fatalf("%d Kong containers are running, but Prometheus has %v Kong targets: want every Kong running", len(kongs), targets)
 	}
 	for upstream, job := range map[string]string{"ingest.upstream": "ingest", "api.upstream": "api", "api-live.upstream": "api"} {
 		t.Run(upstream, func(t *testing.T) {
-			// Each Kong instance reports the upstream's addresses on its own
-			// series, labelled with its scrape target (instance).
-			perKong := `count by (instance) (kong_upstream_target_health{upstream="` + upstream + `"%s} == 1)`
-			instances := `count(up{job="` + job + `"} == 1)`
-			queries := map[string]string{
-				"instances": instances,
-				"kongs":     `count(up{job="kong"} == 1)`,
-				// Kong instances reporting every instance as a healthy
-				// address, and the most addresses any reports: a Kong with
-				// none healthy drops out of the first, so it must equal
-				// kongs.
-				"all healthy": `count(` + fmt.Sprintf(perKong, `,state="healthy"`) + ` == scalar(` + instances + `))`,
-				"addresses":   `max(` + fmt.Sprintf(perKong, "") + `)`,
-			}
 			deadline := time.Now().Add(30 * time.Second)
 			for {
-				for range 4 {
-					send[upstream]()
+				instances, _, err := s.query(`count(up{job="` + job + `"} == 1)`)
+				if err != nil {
+					t.Fatal(err)
 				}
-				got := map[string]float64{}
-				for name, q := range queries {
-					v, _, err := s.query(q)
+				var lacking []string
+				for _, kong := range kongs {
+					addresses, healthy, err := kongAddresses(t, kong, upstream)
 					if err != nil {
-						t.Fatal(err)
+						t.Fatalf("asking Kong %s for %s's health: %v", kong[:12], upstream, err)
 					}
-					got[name] = v
+					if float64(addresses) != instances || float64(healthy) != instances {
+						lacking = append(lacking, fmt.Sprintf("Kong %s: %d addresses, %d healthy", kong[:12], addresses, healthy))
+					}
 				}
-				if got["instances"] > 0 && got["kongs"] > 0 && got["all healthy"] == got["kongs"] && got["addresses"] == got["instances"] {
+				if instances > 0 && len(lacking) == 0 {
 					return
 				}
 				if time.Now().After(deadline) {
-					t.Fatalf("after 30 s, %v: want every Kong instance to report every instance of %s as a healthy address", got, job)
+					t.Fatalf("after 30 s, want every Kong to have each of the %v instances of %s Prometheus scrapes as a healthy address: %v", instances, job, lacking)
 				}
 				time.Sleep(time.Second)
 			}

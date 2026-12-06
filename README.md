@@ -32,6 +32,8 @@ make up      # start local infrastructure and the services built so far (see inf
 make down    # stop it
 make test-integration  # tests against the running stack from make up
 make test-failover     # kill each Kafka node in turn and check nothing stops (#137); not alongside other tests
+make test-db-failover  # kill the TimescaleDB primary under load and check nothing is lost (#140); not alongside other tests
+make db-roles          # which TimescaleDB node is the primary
 make docker  # build a container image per service
 ```
 
