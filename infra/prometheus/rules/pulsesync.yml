@@ -27,12 +27,13 @@ groups:
           summary: "Alertmanager can't deliver alerts to Discord"
           description: "Discord refused or failed Alertmanager's messages in the last 15 minutes, so alerts may not have reached the channel."
 
-      # Kong is the only way in for telemetry and the dashboard: without it,
-      # every device looks silent.
+      # Kong, behind lb, is the only way in for telemetry and the dashboard:
+      # without either, every device looks silent.
       # A stopped service container drops out of compose DNS, so its target
-      # and its up series disappear; Kong's target is static, so its up reads
+      # and its up series disappear; lb's target is static, so its up reads
       # 0. absent(up == 1) catches both. With no workers, every heartbeat
-      # alert below goes quiet too.
+      # alert below goes quiet too. Each service runs two copies (#138), so
+      # this fires only once every copy is gone.
       - alert: ServiceDown
         expr: |
           label_replace(absent(up{job="ingest"} == 1), "job", "ingest", "", "")
@@ -41,12 +42,29 @@ groups:
           or label_replace(absent(up{job="api"} == 1), "job", "api", "", "")
           or label_replace(absent(up{job="alerts"} == 1), "job", "alerts", "", "")
           or label_replace(absent(up{job="kong"} == 1), "job", "kong", "", "")
+          or label_replace(absent(up{job="lb"} == 1), "job", "lb", "", "")
         for: 1m
         labels:
           severity: critical
         annotations:
           summary: "No {{ $labels.job }} instance is up"
           description: "Prometheus has scraped no running {{ $labels.job }} instance for a minute."
+
+      # Every service runs two copies (#138), and a stopped or crashed copy
+      # drops out of DNS, so neither ServiceDown nor TargetDown sees one go:
+      # the stack then runs without its spare, and the next failure is an
+      # outage. Fires while a service has one copy up (none is ServiceDown).
+      # A copy restarts by itself within seconds (restart: on-failure), so 2
+      # minutes means it isn't coming back. Scaled to one on purpose, it
+      # fires too.
+      - alert: CopyMissing
+        expr: count by (job) (up{job=~"ingest|persist|workers|api|alerts|kong"} == 1) < 2
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Only one {{ $labels.job }} copy is up"
+          description: "Prometheus has scraped one running {{ $labels.job }} copy for 2 minutes, not two, so losing it would stop the service."
 
       - alert: TargetDown
         expr: up == 0

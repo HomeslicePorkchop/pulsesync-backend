@@ -40,6 +40,15 @@ type Config struct {
 	// gatewayHeader (INGEST_GATEWAY_KEY). Requests without it didn't come
 	// through Kong's fleet key check, so they're refused (#80).
 	GatewayKey config.Secret
+	// Drain is how long ingest keeps serving after it's told to stop, while
+	// its /healthz answers 503, before it closes its connections
+	// (INGEST_DRAIN, 0 to 1m; #138). Kong takes it out of the rotation
+	// after two failed probes 5 s apart (up to about 10 s), so it no longer
+	// sends a request on a kept-alive connection ingest is about to close,
+	// which it would answer with 502. The default applies everywhere, so
+	// set 0s to stop at once where no Kong is in front, as when running
+	// ingest by hand.
+	Drain time.Duration
 }
 
 // minGatewayKeyLen is the shortest INGEST_GATEWAY_KEY accepted, as for
@@ -75,6 +84,12 @@ func LoadConfig() (Config, error) {
 	}
 	if cfg.RegistryMaxAge, err = duration("INGEST_REGISTRY_MAX_AGE", 5*time.Minute); err != nil {
 		return Config{}, err
+	}
+	v := strings.TrimSpace(os.Getenv("INGEST_DRAIN"))
+	if v == "" {
+		cfg.Drain = 15 * time.Second
+	} else if cfg.Drain, err = time.ParseDuration(v); err != nil || cfg.Drain < 0 || cfg.Drain > time.Minute {
+		return Config{}, fmt.Errorf("ingest: INGEST_DRAIN must be a duration from 0s to 1m such as 15s, got %q", v)
 	}
 	if cfg.RegistryMaxAge <= cfg.RegistryRefresh {
 		return Config{}, fmt.Errorf("ingest: INGEST_REGISTRY_MAX_AGE (%s) must be longer than INGEST_REGISTRY_REFRESH (%s)", cfg.RegistryMaxAge, cfg.RegistryRefresh)

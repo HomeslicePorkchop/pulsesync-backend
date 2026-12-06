@@ -1,4 +1,4 @@
-package kafkafailover
+package failover
 
 import (
 	"bytes"
@@ -46,9 +46,10 @@ const (
 	// new leaders: the controller fences it after the brokers' session
 	// timeout (9 s by default), then moves leadership.
 	settleTimeout = 45 * time.Second
-	// probeTimeout bounds the wait for ingest's first accepted frame once the
-	// test sees new leaders: its producer learns of them only when a
-	// produce fails, so a first frame may still get 503.
+	// probeTimeout bounds the wait, once the test sees new leaders, for
+	// ingest to accept a frame on every telemetry partition, and then the
+	// critical frame: each copy's producer learns of them only when a
+	// produce fails (after up to 4 s), so a frame may still get 503.
 	probeTimeout = 20 * time.Second
 	// alertTimeout bounds the wait for the alert a critical frame raises,
 	// and then for the alert service to commit past it.
@@ -60,13 +61,15 @@ const (
 	composeTimeout = time.Minute
 	// httpTimeout bounds each POST to ingest.
 	httpTimeout = 10 * time.Second
-	// nodeBudget is the most one node's subtest takes: its waits, the
+	// nodeBudget is the most one node's subtest takes: its waits (the
+	// probes twice: the partitions', then the critical frame's), the
 	// cleanup's rejoin wait after a failed one, three compose calls, and a
-	// POST per partition (12 by default; 24 allowed for). A subtest isn't
+	// POST per partition (12 by default; 24 allowed for), plus the critical
+	// one and a last one past each probe's deadline. A subtest isn't
 	// started with less time left, so its cleanup restarts the node rather
 	// than the test binary's timeout (whose panic skips cleanups) leaving it
 	// stopped.
-	nodeBudget = settleTimeout + probeTimeout + 2*alertTimeout + 2*rejoinTimeout + 3*composeTimeout + 25*httpTimeout
+	nodeBudget = settleTimeout + 2*probeTimeout + 2*alertTimeout + 2*rejoinTimeout + 3*composeTimeout + 27*httpTimeout
 )
 
 type stack struct {
@@ -80,9 +83,9 @@ type stack struct {
 	// spread holds a simulated device, and its patient, for each of
 	// telemetry's partitions, by partition.
 	spread [][2]string
-	// critical holds a simulated device and patient for each node's
-	// critical frame, each patient different, so an earlier node's open
-	// condition doesn't suppress a later one's alert.
+	// critical holds a simulated device and patient for each stopped
+	// part's critical frame, each patient different, so an earlier one's
+	// open condition doesn't suppress a later one's alert.
 	critical [][2]string
 }
 
@@ -95,7 +98,10 @@ func (s *stack) setting(key string) string {
 	return s.env[key]
 }
 
-func failoverStack(t *testing.T) *stack {
+// failoverStack returns the stack from `make up`, with a simulated device on
+// each of telemetry's partitions and criticals more, each with a different
+// patient, for critical frames.
+func failoverStack(t *testing.T, criticals int) *stack {
 	t.Helper()
 	s := &stack{
 		url:     os.Getenv("INGEST_TEST_URL"),
@@ -133,7 +139,7 @@ func failoverStack(t *testing.T) *stack {
 	}
 	t.Cleanup(cl.Close)
 	s.adm = kadm.NewClient(cl)
-	s.pickDevices(t)
+	s.pickDevices(t, criticals)
 
 	// The critical frames open alert conditions in the workers' Redis, which
 	// would suppress a rerun's alerts for a minute.
@@ -166,9 +172,9 @@ func failoverStack(t *testing.T) *stack {
 	return s
 }
 
-// pickDevices fills s.spread and s.critical from the simulated devices
-// `make seed-sim` registered.
-func (s *stack) pickDevices(t *testing.T) {
+// pickDevices fills s.spread, and s.critical with n devices, from the
+// simulated devices `make seed-sim` registered.
+func (s *stack) pickDevices(t *testing.T, n int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	md, err := s.adm.Metadata(ctx, telemetryTopic)
@@ -221,14 +227,14 @@ func (s *stack) pickDevices(t *testing.T) {
 		if s.spread[p][0] == "" {
 			s.spread[p] = d
 			found++
-		} else if len(s.critical) < nodes && !patients[d[1]] {
+		} else if len(s.critical) < n && !patients[d[1]] {
 			s.critical = append(s.critical, d)
 			patients[d[1]] = true
 		}
 	}
-	if found < partitions || len(s.critical) < nodes {
+	if found < partitions || len(s.critical) < n {
 		t.Fatalf("%d simulated devices cover %d of %s's %d partitions and leave %d of %d for critical frames; run `make up` with more SIM_DEVICES",
-			len(all), found, telemetryTopic, partitions, len(s.critical), nodes)
+			len(all), found, telemetryTopic, partitions, len(s.critical), n)
 	}
 }
 
@@ -246,127 +252,38 @@ func (s *stack) compose(t *testing.T, args ...string) string {
 	return string(out)
 }
 
-// adminScript lists, as admin, the partitions of every topic (the internal
-// ones included, which the tests' user can't see) that have fewer in-sync
-// replicas than replicas, or than min.insync.replicas. admin.properties reads
-// admin's password as the nodes' healthcheck does.
-const adminScript = `set -eu
-if [ -n "${PULSESYNC_ADMIN_PASSWORD_FILE:-}" ]; then
-	PULSESYNC_ADMIN_PASSWORD=$(cat "$PULSESYNC_ADMIN_PASSWORD_FILE")
-	export PULSESYNC_ADMIN_PASSWORD
-fi
-for check in --under-replicated-partitions --under-min-isr-partitions; do
-	/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9095,kafka-2:9095,kafka-3:9095 \
-		--command-config /etc/kafka/pulsesync/admin.properties --describe "$check"
-done
-`
-
-// waitFullyReplicated waits until no partition of any topic lacks an
-// in-sync replica, asking through node's container, and fails the test if
-// that doesn't happen within timeout.
-func (s *stack) waitFullyReplicated(t *testing.T, node string, timeout time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		cmd := exec.CommandContext(ctx, "docker", "compose", "-f", s.composeFile, //nolint:gosec // fixed command
-			"exec", "-T", node, "sh", "-c", adminScript)
-		// The tools list the partitions on stdout; warnings go to stderr,
-		// which mustn't count as a partition.
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		out, err := cmd.Output()
-		cancel()
-		if err == nil && strings.TrimSpace(string(out)) == "" {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("partitions still lack in-sync replicas after %s (err %v):\n%s\nstderr:\n%s", timeout, err, out, &stderr)
-		}
-		time.Sleep(2 * time.Second)
-	}
-}
-
-// waitLeaders waits until every partition of the services' topics has a
-// leader other than node id, and fails the test if that doesn't happen
-// within settleTimeout.
-func (s *stack) waitLeaders(t *testing.T, id int32) {
-	t.Helper()
-	deadline := time.Now().Add(settleTimeout)
-	for {
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		md, err := s.adm.Metadata(ctx, topics...)
-		cancel()
-		last := ""
-		if err != nil {
-			last = err.Error()
-		}
-		for _, topic := range topics {
-			if last != "" {
-				break
-			}
-			td, found := md.Topics[topic]
-			if !found || td.Err != nil || len(td.Partitions) == 0 {
-				last = fmt.Sprintf("topic %s: %v", topic, td.Err)
-				break
-			}
-			for _, p := range td.Partitions.Sorted() {
-				if p.Err != nil || p.Leader < 0 || p.Leader == id {
-					last = fmt.Sprintf("%s/%d: leader %d, ISR %v, err %v", topic, p.Partition, p.Leader, p.ISR, p.Err)
-					break
-				}
-			}
-		}
-		if last == "" {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("node %d's partitions didn't get other leaders within %s; last seen %s", id, settleTimeout, last)
-		}
-		time.Sleep(time.Second)
-	}
-}
-
-// leads returns the telemetry partitions node id leads.
-func (s *stack) leads(t *testing.T, id int32) []int32 {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	md, err := s.adm.Metadata(ctx, telemetryTopic)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var led []int32
-	for _, p := range md.Topics[telemetryTopic].Partitions.Sorted() {
-		if p.Leader == id {
-			led = append(led, p.Partition)
-		}
-	}
-	return led
-}
-
 // post sends a frame through Kong with the fleet's API key and returns the
 // status code and reply.
 func (s *stack) post(t *testing.T, f *pulsesyncv1.TelemetryFrame) (int, string) {
 	t.Helper()
+	code, reply, err := s.postCtx(t.Context(), s.http, f)
+	if err != nil {
+		return 0, err.Error()
+	}
+	return code, reply
+}
+
+// postCtx is post for code that can't call t's methods, such as a
+// goroutine's: it returns an error instead, and sends through client.
+func (s *stack) postCtx(ctx context.Context, client *http.Client, f *pulsesyncv1.TelemetryFrame) (int, string, error) {
 	b, err := proto.Marshal(f)
 	if err != nil {
-		t.Fatal(err)
+		return 0, "", err
 	}
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, s.url+"/v1/telemetry", bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url+"/v1/telemetry", bytes.NewReader(b))
 	if err != nil {
-		t.Fatal(err)
+		return 0, "", err
 	}
 	req.Header.Set("Content-Type", "application/x-protobuf")
 	req.Header.Set("apikey", s.setting("SIM_FLEET_API_KEY"))
-	resp, err := s.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return 0, err.Error()
+		return 0, "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	var reply bytes.Buffer
 	_, _ = reply.ReadFrom(resp.Body)
-	return resp.StatusCode, strings.TrimSpace(reply.String())
+	return resp.StatusCode, strings.TrimSpace(reply.String()), nil
 }
 
 // frame is a normal frame from device d (device, patient), sent now, with a
@@ -385,7 +302,9 @@ func frame(d [2]string) *pulsesyncv1.TelemetryFrame {
 // alertsFromNow returns a client reading the alerts topic from its current end.
 func (s *stack) alertsFromNow(t *testing.T) *kgo.Client {
 	t.Helper()
-	ends, err := s.adm.ListEndOffsets(t.Context(), alertsTopic)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ends, err := s.adm.ListEndOffsets(ctx, alertsTopic)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,86 +367,4 @@ func (s *stack) waitConsumed(t *testing.T, r *kgo.Record) {
 	}
 	t.Fatalf("the alert service's group %s didn't commit past %s/%d@%d within %s; last seen %s",
 		alertsGroup, r.Topic, r.Partition, r.Offset, alertTimeout, last)
-}
-
-// TestFailoverKafkaNodeStopped kills each Kafka node in turn, as a crash
-// would, and checks that once its partitions have new leaders, ingest
-// accepts a frame on every telemetry partition, the ones it led included,
-// and a critical frame still raises an alert, which the alert service
-// consumes; then restarts it and checks every partition of every topic gets
-// back all its in-sync replicas with no other step (#137).
-func TestFailoverKafkaNodeStopped(t *testing.T) {
-	s := failoverStack(t)
-	s.waitFullyReplicated(t, "kafka-1", rejoinTimeout)
-	for i := range nodes {
-		id := int32(i + 1)
-		name := fmt.Sprintf("kafka-%d", id)
-		if deadline, ok := t.Deadline(); ok && time.Until(deadline) < nodeBudget {
-			t.Fatalf("%s left before the test's timeout, less than %s for %s: run with a longer -timeout", time.Until(deadline).Round(time.Second), nodeBudget, name)
-		}
-		// Another node to ask through while this one is down.
-		other := fmt.Sprintf("kafka-%d", id%nodes+1)
-		ok := t.Run(name, func(t *testing.T) {
-			led := s.leads(t, id)
-			if len(led) == 0 {
-				t.Logf("%s leads none of %s's partitions; checking the others still take frames", name, telemetryTopic)
-			}
-			// Registered before the kill, which may fail after it took
-			// effect, and run also if the test fails before restarting the
-			// node, so the next node isn't stopped alongside it. Starting a
-			// running node does nothing. t.Context() is done by then, so
-			// this waits with its own.
-			t.Cleanup(func() {
-				s.compose(t, "start", name)
-				s.waitFullyReplicated(t, other, rejoinTimeout)
-			})
-			s.compose(t, "kill", name)
-
-			s.waitLeaders(t, id)
-			alerts := s.alertsFromNow(t)
-			// Ingest's producer may still think the stopped node leads a
-			// partition until a produce there fails, so the first frame may
-			// get 503.
-			probe := time.Now().Add(probeTimeout)
-			for {
-				code, reply := s.post(t, frame(s.spread[led0(led)]))
-				if code == http.StatusAccepted {
-					break
-				}
-				if time.Now().After(probe) {
-					t.Fatalf("with %s stopped, ingest didn't accept a frame within %s: %d %q", name, probeTimeout, code, reply)
-				}
-				time.Sleep(500 * time.Millisecond)
-			}
-			// One frame on each telemetry partition, so every partition the
-			// stopped node led takes writes from its new leader.
-			for p, d := range s.spread {
-				if code, reply := s.post(t, frame(d)); code != http.StatusAccepted {
-					t.Errorf("with %s stopped, POST a frame on %s/%d (led by it: %t): %d %q, want 202",
-						name, telemetryTopic, p, slices.Contains(led, int32(p)), code, reply)
-				}
-			}
-			critical := frame(s.critical[i])
-			critical.Spo2Percent = proto.Float64(70)
-			if code, reply := s.post(t, critical); code != http.StatusAccepted {
-				t.Fatalf("with %s stopped, POST a critical frame: %d %q, want 202", name, code, reply)
-			}
-			s.waitConsumed(t, waitAlert(t, alerts, s.critical[i][1]))
-
-			s.compose(t, "start", name)
-			s.waitFullyReplicated(t, other, rejoinTimeout)
-		})
-		if !ok {
-			// The next node's results would only repeat this failure.
-			break
-		}
-	}
-}
-
-// led0 returns the first partition in led, or 0 if there's none.
-func led0(led []int32) int32 {
-	if len(led) == 0 {
-		return 0
-	}
-	return led[0]
 }

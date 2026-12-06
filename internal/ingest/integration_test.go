@@ -3,6 +3,7 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -97,6 +98,20 @@ func integrationStack(t *testing.T) stack {
 // returns its value; ok is false if it returned none.
 func (s stack) query(q string) (v float64, ok bool, err error) {
 	return promtest.Query(context.Background(), s.promURL, q)
+}
+
+// get sends a GET to path through Kong, ignoring the reply.
+func (s stack) get(t *testing.T, path string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, s.url+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
 }
 
 // post sends a frame with the fleet's API key.
@@ -406,6 +421,50 @@ func TestIntegrationKongCountsTheFleetRateLimit(t *testing.T) {
 	}
 }
 
+// TestIntegrationKongInstancesShareRateLimits checks that the Kong instances
+// count against one limit (#138): lb takes turns between them, so with
+// counters of their own the remaining count would go back up every other
+// request, and with Redis unreachable (Kong lets requests through unlimited)
+// the headers would be missing. The API's per-IP limit, counted per minute,
+// is used: the fleet's is per second, so its count starts again too often.
+// Other tests' requests from this address only make the count fall faster.
+func TestIntegrationKongInstancesShareRateLimits(t *testing.T) {
+	s := integrationStack(t)
+	// A minute's count starts again on the minute, so a sequence that
+	// crosses one is tried again.
+	var counts []int
+	for range 3 {
+		counts = counts[:0]
+		for range 6 {
+			// The API answers without a token with 401, after Kong counts it.
+			resp, err := http.Get(s.url + "/v1/me") //nolint:gosec,noctx // test URL from the environment
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			n, err := strconv.Atoi(resp.Header.Get("X-RateLimit-Remaining-Minute"))
+			if err != nil {
+				t.Fatalf("X-RateLimit-Remaining-Minute = %q (status %d): Kong didn't count the request; is redis-ratelimit up?",
+					resp.Header.Get("X-RateLimit-Remaining-Minute"), resp.StatusCode)
+			}
+			counts = append(counts, n)
+		}
+		falling := true
+		for i := 1; i < len(counts); i++ {
+			if counts[i] >= counts[i-1] {
+				falling = false
+			}
+		}
+		if falling {
+			return
+		}
+	}
+	if len(counts) > 0 && counts[len(counts)-1] == 0 {
+		t.Fatalf("X-RateLimit-Remaining-Minute reached 0 (%v): this address used up API_RATE_LIMIT this minute; run the test again in a minute", counts)
+	}
+	t.Errorf("X-RateLimit-Remaining-Minute over consecutive requests through lb: %v, want it to fall every time", counts)
+}
+
 func TestIntegrationKongRejectsLargeBodies(t *testing.T) {
 	s := integrationStack(t)
 	sample := `ingest_frames_rejected_total{reason="too_large"}`
@@ -419,30 +478,43 @@ func TestIntegrationKongRejectsLargeBodies(t *testing.T) {
 	}
 }
 
-// TestIntegrationKongUpstreamsHaveEveryInstance checks that Kong balances
-// across every ingest and API instance Prometheus scrapes, each passing its
-// health check (#58). Kong probes /healthz on the port it proxies to.
+// TestIntegrationKongUpstreamsHaveEveryInstance checks that every Kong
+// instance balances across every ingest and API instance Prometheus scrapes,
+// each passing its health check (#58, #138). Kong probes /healthz on the port
+// it proxies to.
 func TestIntegrationKongUpstreamsHaveEveryInstance(t *testing.T) {
 	s := integrationStack(t)
-	// Kong reports an upstream's health once it has proxied a request
-	// through it; the API answers these without a token with 401.
-	s.post(t, "application/x-protobuf", marshal(t, s.liveFrame()))
-	for _, path := range []string{"/v1/me", "/v1/live"} {
-		resp, err := http.Get(s.url + path) //nolint:gosec,noctx // test URL from the environment
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = resp.Body.Close()
+	// A Kong instance reports an upstream's health once it has proxied a
+	// request through it. lb takes turns between the Kong instances, so each
+	// path is sent again every poll, in runs as long as the most Kongs lb
+	// takes (four), until every Kong reports. The API answers these without
+	// a token with 401.
+	send := map[string]func(){
+		"ingest.upstream":   func() { s.post(t, "application/x-protobuf", marshal(t, s.liveFrame())) },
+		"api.upstream":      func() { s.get(t, "/v1/me") },
+		"api-live.upstream": func() { s.get(t, "/v1/live") },
 	}
 	for upstream, job := range map[string]string{"ingest.upstream": "ingest", "api.upstream": "api", "api-live.upstream": "api"} {
 		t.Run(upstream, func(t *testing.T) {
+			// Each Kong instance reports the upstream's addresses on its own
+			// series, labelled with its scrape target (instance).
+			perKong := `count by (instance) (kong_upstream_target_health{upstream="` + upstream + `"%s} == 1)`
+			instances := `count(up{job="` + job + `"} == 1)`
 			queries := map[string]string{
-				"instances": `count(up{job="` + job + `"} == 1)`,
-				"addresses": `count(kong_upstream_target_health{upstream="` + upstream + `"} == 1)`,
-				"healthy":   `count(kong_upstream_target_health{upstream="` + upstream + `",state="healthy"} == 1)`,
+				"instances": instances,
+				"kongs":     `count(up{job="kong"} == 1)`,
+				// Kong instances reporting every instance as a healthy
+				// address, and the most addresses any reports: a Kong with
+				// none healthy drops out of the first, so it must equal
+				// kongs.
+				"all healthy": `count(` + fmt.Sprintf(perKong, `,state="healthy"`) + ` == scalar(` + instances + `))`,
+				"addresses":   `max(` + fmt.Sprintf(perKong, "") + `)`,
 			}
 			deadline := time.Now().Add(30 * time.Second)
 			for {
+				for range 4 {
+					send[upstream]()
+				}
 				got := map[string]float64{}
 				for name, q := range queries {
 					v, _, err := s.query(q)
@@ -451,11 +523,11 @@ func TestIntegrationKongUpstreamsHaveEveryInstance(t *testing.T) {
 					}
 					got[name] = v
 				}
-				if got["instances"] > 0 && got["addresses"] == got["instances"] && got["healthy"] == got["instances"] {
+				if got["instances"] > 0 && got["kongs"] > 0 && got["all healthy"] == got["kongs"] && got["addresses"] == got["instances"] {
 					return
 				}
 				if time.Now().After(deadline) {
-					t.Fatalf("after 30 s, %v: want every instance of %s as a healthy address", got, job)
+					t.Fatalf("after 30 s, %v: want every Kong instance to report every instance of %s as a healthy address", got, job)
 				}
 				time.Sleep(time.Second)
 			}

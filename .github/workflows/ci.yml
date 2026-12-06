@@ -93,7 +93,8 @@ jobs:
     # runner, took 5-6 of the job's 10-14 minutes (#126).
     needs: docker
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # About 14 minutes before the app failover test (#138) added about 6.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -195,11 +196,11 @@ jobs:
       - name: integration tests
         run: make test-integration
 
-      # Kills each Kafka node in turn: telemetry and alerts must keep
-      # flowing, and the node must rejoin every partition's in-sync replicas
-      # once started (#137). After the integration tests, which it would
-      # disturb.
-      - name: Kafka failover
+      # Stops one copy of each app service and of Kong under load (#138),
+      # then kills each Kafka node (#137), in turn: telemetry and alerts must
+      # keep flowing with no false disconnects, and each must rejoin once
+      # started. After the integration tests, which it would disturb.
+      - name: failover
         run: make test-failover
 
       # Also when the job times out, which cancels it rather than failing.

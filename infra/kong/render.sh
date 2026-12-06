@@ -19,6 +19,11 @@ case "${INGEST_GATEWAY_KEY:-}" in
 "" | *[!A-Za-z0-9]*) fail "INGEST_GATEWAY_KEY must be set, using only letters and digits" ;;
 esac
 [ "${#INGEST_GATEWAY_KEY}" -ge 32 ] || fail "INGEST_GATEWAY_KEY must be at least 32 characters"
+# Kong's Redis user's password, for the shared rate-limit counters (#138).
+case "${KONG_REDIS_PASSWORD:-}" in
+"" | *[!A-Za-z0-9]*) fail "KONG_REDIS_PASSWORD must be set, using only letters and digits" ;;
+esac
+[ "${#KONG_REDIS_PASSWORD}" -ge 32 ] || fail "KONG_REDIS_PASSWORD must be at least 32 characters"
 for v in SIM_FLEET_RATE_LIMIT API_RATE_LIMIT API_LIVE_RATE_LIMIT; do
 	eval "n=\${$v:-}"
 	case "$n" in
@@ -94,14 +99,29 @@ if [ -n "${KONG_TRUSTED_IPS:-}" ]; then
 	IFS=$old_ifs
 	set +f
 	# Kong's default header, X-Real-IP, is one Google's load balancer passes
-	# through from the client unchanged, so the header must be chosen.
+	# through from the client unchanged, so the header must be chosen. It
+	# must be X-Forwarded-For: the only one lb adds its hop to (#138).
 	[ -n "${KONG_REAL_IP_HEADER:-}" ] || fail "KONG_REAL_IP_HEADER must be set with KONG_TRUSTED_IPS, e.g. X-Forwarded-For"
 	case "$KONG_REAL_IP_HEADER" in
-	*[!A-Za-z0-9-]*) fail "KONG_REAL_IP_HEADER must be a header name such as X-Forwarded-For" ;;
+	[Xx]-[Ff][Oo][Rr][Ww][Aa][Rr][Dd][Ee][Dd]-[Ff][Oo][Rr]) ;;
+	*) fail "KONG_REAL_IP_HEADER must be X-Forwarded-For, the header lb adds the balancer's address to" ;;
 	esac
 	# Off, Kong takes the header's last address, which behind Google's load
 	# balancer is the balancer's own: every client would share one budget.
 	[ "${KONG_REAL_IP_RECURSIVE:-}" = on ] || fail "KONG_REAL_IP_RECURSIVE must be on with KONG_TRUSTED_IPS"
+	# Kong is reached only through lb (#138): it publishes no port, so every
+	# request comes from lb's address, never a client's. lb's own address is
+	# trusted too, as found now: lb adds the address it was reached from (the
+	# load balancer's) to X-Forwarded-For, and Kong skips both trusted hops
+	# to the client's. Only lb's address, not the compose network's range,
+	# which takes in Docker's gateway: a client reaching lb through Docker's
+	# userland proxy would arrive from it, and could then pick its IP. If lb
+	# is recreated with a new address, Kong counts every request by it, as
+	# one client, until Kong is recreated too (`make up` does).
+	lb=$(getent ahostsv4 lb | awk 'NR == 1 { print $1 }')
+	printf '%s\n' "$lb" | grep -Eqx '([0-9]{1,3}\.){3}[0-9]{1,3}' ||
+		fail "can't find lb's address (got \"$lb\") to trust it: is lb running?"
+	export KONG_TRUSTED_IPS="$KONG_TRUSTED_IPS,$lb"
 elif [ -n "${KONG_REAL_IP_HEADER:-}${KONG_REAL_IP_RECURSIVE:-}" ]; then
 	fail "KONG_REAL_IP_HEADER and KONG_REAL_IP_RECURSIVE do nothing without KONG_TRUSTED_IPS"
 fi
@@ -110,6 +130,7 @@ umask 077
 awk '{
 	gsub(/\$\{SIM_FLEET_API_KEY\}/, ENVIRON["SIM_FLEET_API_KEY"])
 	gsub(/\$\{INGEST_GATEWAY_KEY\}/, ENVIRON["INGEST_GATEWAY_KEY"])
+	gsub(/\$\{KONG_REDIS_PASSWORD\}/, ENVIRON["KONG_REDIS_PASSWORD"])
 	gsub(/\$\{SIM_FLEET_RATE_LIMIT\}/, ENVIRON["SIM_FLEET_RATE_LIMIT"])
 	gsub(/\$\{API_RATE_LIMIT\}/, ENVIRON["API_RATE_LIMIT"])
 	gsub(/\$\{API_LIVE_RATE_LIMIT\}/, ENVIRON["API_LIVE_RATE_LIMIT"])

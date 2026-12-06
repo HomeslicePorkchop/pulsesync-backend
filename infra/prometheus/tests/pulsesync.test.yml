@@ -20,6 +20,8 @@ tests:
         values: '1x20'
       - series: 'up{job="kong", instance="kong:8100"}'
         values: '1x20'
+      - series: 'up{job="lb", instance="lb:8405"}'
+        values: '1x20'
     alert_rule_test:
       - eval_time: 1m
         alertname: ServiceDown
@@ -59,6 +61,8 @@ tests:
         values: '1x20'
       - series: 'up{job="kong", instance="kong:8100"}'
         values: '1x20'
+      - series: 'up{job="lb", instance="lb:8405"}'
+        values: '1x20'
     alert_rule_test:
       - eval_time: 45s
         alertname: ServiceDown
@@ -75,7 +79,7 @@ tests:
               summary: "No api instance is up"
               description: "Prometheus has scraped no running api instance for a minute."
 
-  # Kong's target is static: stopped, it stays listed, reading 0, which
+  # lb's target is static: stopped, it stays listed, reading 0, which
   # TargetDown also sees (Alertmanager inhibits it under ServiceDown).
   - interval: 15s
     input_series:
@@ -90,6 +94,8 @@ tests:
       - series: 'up{job="alerts", instance="alerts:9105"}'
         values: '1x20'
       - series: 'up{job="kong", instance="kong:8100"}'
+        values: '1x20'
+      - series: 'up{job="lb", instance="lb:8405"}'
         values: '1x4 0x16'
     alert_rule_test:
       - eval_time: 2m
@@ -98,10 +104,48 @@ tests:
       - eval_time: 2m30s
         alertname: ServiceDown
         exp_alerts:
-          - exp_labels: { severity: critical, job: kong }
+          - exp_labels: { severity: critical, job: lb }
             exp_annotations:
-              summary: "No kong instance is up"
-              description: "Prometheus has scraped no running kong instance for a minute."
+              summary: "No lb instance is up"
+              description: "Prometheus has scraped no running lb instance for a minute."
+
+  # Two copies of everything (#138); one kong copy vanishes from DNS at
+  # 1m15s, leaving one, and ingest is at one throughout. Neither is down.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="ingest", instance="ingest-1:9101"}'
+        values: '1x20'
+      - series: 'up{job="persist", instance="persist-1:9102"}'
+        values: '1x20'
+      - series: 'up{job="persist", instance="persist-2:9102"}'
+        values: '1x20'
+      - series: 'up{job="kong", instance="kong-1:8100"}'
+        values: '1x20'
+      # Prometheus marks a target that drops out of DNS stale at once.
+      - series: 'up{job="kong", instance="kong-2:8100"}'
+        values: '1x4 stale'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: CopyMissing
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: CopyMissing
+        exp_alerts:
+          - exp_labels: { severity: warning, job: ingest }
+            exp_annotations:
+              summary: "Only one ingest copy is up"
+              description: "Prometheus has scraped one running ingest copy for 2 minutes, not two, so losing it would stop the service."
+      - eval_time: 3m30s
+        alertname: CopyMissing
+        exp_alerts:
+          - exp_labels: { severity: warning, job: ingest }
+            exp_annotations:
+              summary: "Only one ingest copy is up"
+              description: "Prometheus has scraped one running ingest copy for 2 minutes, not two, so losing it would stop the service."
+          - exp_labels: { severity: warning, job: kong }
+            exp_annotations:
+              summary: "Only one kong copy is up"
+              description: "Prometheus has scraped one running kong copy for 2 minutes, not two, so losing it would stop the service."
 
   # The Watchdog fires whatever the series.
   - interval: 15s
