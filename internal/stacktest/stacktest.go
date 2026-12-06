@@ -7,6 +7,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -22,6 +23,21 @@ func HostPort(env map[string]string, key, def string) string {
 		v = env[key]
 	}
 	return cmp.Or(v, def)
+}
+
+// PostgresDSN returns the URL the tests reach TimescaleDB's primary at as
+// user, on database db (#140): both nodes' host ports (POSTGRES_HOST_PORT and
+// POSTGRES_2_HOST_PORT, as HostPort finds them), with
+// target_session_attrs=read-write, so pgx connects to whichever node is the
+// primary. It carries the password: never print it.
+func PostgresDSN(env map[string]string, user, password, db string) string {
+	return (&url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(user, password),
+		Host:     "127.0.0.1:" + HostPort(env, "POSTGRES_HOST_PORT", "5432") + ",127.0.0.1:" + HostPort(env, "POSTGRES_2_HOST_PORT", "5433"),
+		Path:     db,
+		RawQuery: "sslmode=disable&target_session_attrs=read-write&connect_timeout=5",
+	}).String()
 }
 
 // ReadEnvFile reads the settings in the env file at path (infra/.env) as

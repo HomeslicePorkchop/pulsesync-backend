@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -17,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -231,25 +233,83 @@ const stableListen = 30 * time.Second
 // listenOnce listens until the connection fails. listened reports whether it
 // got as far as listening.
 func (t *thresholds) listenOnce(ctx context.Context, pool *pgxpool.Pool) (listened bool, err error) {
-	pc, err := pool.Acquire(ctx)
+	// A connection of its own, not one from the pool: the pool would hand
+	// out an idle connection to the old primary after a failover, and its
+	// check of that connection waits as long as ctx allows, for ever if the
+	// old primary is frozen (#140). A new one tries each host in turn, each
+	// for at most DATABASE_URL's connect_timeout, and keeps the primary.
+	cfg := pool.Config().ConnConfig
+	if cfg.ConnectTimeout == 0 {
+		// Without one, a frozen first host would use up all of
+		// listenConnectTimeout, and the second would never be tried.
+		cfg.ConnectTimeout = listenPingTimeout
+	}
+	connectCtx, cancel := context.WithTimeout(ctx, listenConnectTimeout)
+	conn, err := pgx.ConnectConfig(connectCtx, cfg)
+	cancel()
 	if err != nil {
 		return false, err
 	}
-	// The connection stays subscribed, so it never goes back to the pool.
-	conn := pc.Hijack()
-	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
-	if _, err := conn.Exec(ctx, "LISTEN "+thresholdsChannel); err != nil {
+	defer func() {
+		// Bounded, in case the server stopped answering.
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), listenPingTimeout)
+		defer cancel()
+		_ = conn.Close(closeCtx)
+	}()
+	listenCtx, cancel := context.WithTimeout(ctx, listenPingTimeout)
+	_, err = conn.Exec(listenCtx, "LISTEN "+thresholdsChannel)
+	cancel()
+	if err != nil {
 		return false, err
 	}
 	// Changes made while not listening are picked up by this reload; after
 	// that, one per notification.
 	t.reload()
+	return true, t.waitNotifications(ctx, conn, listenQuiet, listenPingTimeout)
+}
+
+// A server that stops answering without closing the connection (a frozen
+// primary, or one cut off by the network) gives WaitForNotification no
+// error, perhaps for minutes, until TCP gives up; meanwhile a failover would
+// go unnoticed (#140). So after listenQuiet without a notification the
+// connection is pinged, and given up if no answer comes within
+// listenPingTimeout.
+const (
+	listenQuiet       = 15 * time.Second
+	listenPingTimeout = 5 * time.Second
+	// listenConnectTimeout bounds connecting, across both hosts, each tried
+	// for at most connect_timeout (listenPingTimeout if DATABASE_URL has none).
+	listenConnectTimeout = 15 * time.Second
+)
+
+// notifyConn is what waitNotifications uses of the listening connection.
+type notifyConn interface {
+	WaitForNotification(ctx context.Context) (*pgconn.Notification, error)
+	Ping(ctx context.Context) error
+}
+
+// waitNotifications reloads the rules on each notification on conn until ctx
+// is done or conn fails, pinging it after quiet without one; it returns why
+// it stopped. A wait that times out leaves the connection usable.
+func (t *thresholds) waitNotifications(ctx context.Context, conn notifyConn, quiet, pingTimeout time.Duration) error {
 	for {
-		if _, err := conn.WaitForNotification(ctx); err != nil {
-			return true, err
+		waitCtx, cancel := context.WithTimeout(ctx, quiet)
+		_, err := conn.WaitForNotification(waitCtx)
+		cancel()
+		if err == nil {
+			t.m.thresholdsNotified.Inc()
+			t.reload()
+			continue
 		}
-		t.m.thresholdsNotified.Inc()
-		t.reload()
+		if ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		pingCtx, cancel := context.WithTimeout(ctx, pingTimeout)
+		err = conn.Ping(pingCtx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("no answer to a ping after %s without a notification: %w", quiet, err)
+		}
 	}
 }
 
