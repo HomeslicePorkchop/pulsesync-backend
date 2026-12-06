@@ -81,7 +81,7 @@ func (c Config) MaxAlertAge() time.Duration {
 func LoadConfig() (Config, error) {
 	cfg := Config{
 		MetricsAddr:       env("ALERTS_METRICS_ADDR", ":9105"),
-		KafkaBrokers:      strings.Split(env("KAFKA_BROKERS", "kafka:9092"), ","),
+		KafkaBrokers:      strings.Split(env("KAFKA_BROKERS", "kafka-1:9092,kafka-2:9092,kafka-3:9092"), ","),
 		Group:             env("ALERTS_GROUP", "alerts"),
 		DatabaseURL:       config.Secret(os.Getenv("DATABASE_URL")),
 		FirebaseProjectID: strings.TrimSpace(os.Getenv("FIREBASE_PROJECT_ID")),

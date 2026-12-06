@@ -21,7 +21,7 @@ func TestLoadConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Addr != ":8081" || cfg.MetricsAddr != ":9101" || fmt.Sprint(cfg.KafkaBrokers) != "[kafka:9092]" ||
+	if cfg.Addr != ":8081" || cfg.MetricsAddr != ":9101" || fmt.Sprint(cfg.KafkaBrokers) != "[kafka-1:9092 kafka-2:9092 kafka-3:9092]" ||
 		cfg.MaxSkew != 5*time.Minute || cfg.RegistryRefresh != 30*time.Second || cfg.RegistryMaxAge != 5*time.Minute {
 		t.Errorf("unexpected defaults: %+v", cfg)
 	}

@@ -51,7 +51,7 @@ func LoadConfig() (Config, error) {
 	cfg := Config{
 		Addr:         env("INGEST_ADDR", ":8081"),
 		MetricsAddr:  env("INGEST_METRICS_ADDR", ":9101"),
-		KafkaBrokers: strings.Split(env("KAFKA_BROKERS", "kafka:9092"), ","),
+		KafkaBrokers: strings.Split(env("KAFKA_BROKERS", "kafka-1:9092,kafka-2:9092,kafka-3:9092"), ","),
 		DatabaseURL:  config.Secret(os.Getenv("DATABASE_URL")),
 		GatewayKey:   config.Secret(os.Getenv("INGEST_GATEWAY_KEY")),
 	}

@@ -18,7 +18,7 @@ func TestLoadConfig(t *testing.T) {
 	}
 	if cfg.Addr != ":8082" || cfg.MetricsAddr != ":9104" || cfg.MaxSkew != 5*time.Minute ||
 		cfg.AlertClearAfter != time.Minute || cfg.AlertRenotify != 5*time.Minute || cfg.OpenAlertsLookback() != 7*time.Minute ||
-		!slices.Equal(cfg.KafkaBrokers, []string{"kafka:9092"}) || !slices.Equal(cfg.LiveOrigins, []string{"localhost:5173", "127.0.0.1:5173"}) {
+		!slices.Equal(cfg.KafkaBrokers, []string{"kafka-1:9092", "kafka-2:9092", "kafka-3:9092"}) || !slices.Equal(cfg.LiveOrigins, []string{"localhost:5173", "127.0.0.1:5173"}) {
 		t.Errorf("defaults = %+v", cfg)
 	}
 	if s := cfg.DatabaseURL.String(); s != "[REDACTED]" {

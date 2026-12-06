@@ -35,7 +35,9 @@ kong_port       := $(call host_port,KONG_PROXY_HOST_PORT,8000)
 prometheus_port := $(call host_port,PROMETHEUS_HOST_PORT,9090)
 redis_port      := $(call host_port,REDIS_HOST_PORT,6379)
 redis_replica_port := $(call host_port,REDIS_REPLICA_HOST_PORT,6380)
-kafka_port      := $(call host_port,KAFKA_HOST_PORT,9094)
+kafka_1_port    := $(call host_port,KAFKA_1_HOST_PORT,9094)
+kafka_2_port    := $(call host_port,KAFKA_2_HOST_PORT,9096)
+kafka_3_port    := $(call host_port,KAFKA_3_HOST_PORT,9097)
 INGEST_TEST_URL         ?= http://127.0.0.1:$(kong_port)
 TEST_PROMETHEUS_URL     ?= http://127.0.0.1:$(prometheus_port)
 # Both Redis servers: the tests use whichever is the primary (#139).
@@ -43,7 +45,7 @@ WORKERS_TEST_REDIS_ADDR ?= 127.0.0.1:$(redis_port),127.0.0.1:$(redis_replica_por
 # The CA of the Redis servers' TLS certificate, created by `make up`. The
 # tests connect as the user pulsesync, with REDIS_PASSWORD from infra/.env.
 REDIS_TEST_CA_FILE      ?= $(CURDIR)/infra/redis-tls/ca.pem
-KAFKA_TEST_BROKERS      ?= 127.0.0.1:$(kafka_port)
+KAFKA_TEST_BROKERS      ?= 127.0.0.1:$(kafka_1_port),127.0.0.1:$(kafka_2_port),127.0.0.1:$(kafka_3_port)
 # The CA of Kafka's TLS certificate, created by `make up`. The tests connect
 # as the user integration-tests, with KAFKA_TESTS_PASSWORD from infra/.env
 # (#79, #103).
@@ -70,7 +72,7 @@ BREAKING_AGAINST ?= main
 PROMETHEUS_IMAGE   := $(shell sed -n 's/^ *image: *\(prom\/prometheus:.*\)$$/\1/p' infra/docker-compose.yml)
 ALERTMANAGER_IMAGE := $(shell sed -n 's/^ *image: *\(prom\/alertmanager:.*\)$$/\1/p' infra/docker-compose.yml)
 
-.PHONY: all build $(SERVICES) test test-integration lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking monitoring-check up down seed-sim seed-staff alert-timeline docker clean
+.PHONY: all build $(SERVICES) test test-integration test-failover lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking monitoring-check up down seed-sim seed-staff alert-timeline docker clean
 
 all: build
 
@@ -90,6 +92,15 @@ test-integration:
 		WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) REDIS_TEST_CA_FILE="$(REDIS_TEST_CA_FILE)" \
 		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) KAFKA_TEST_CA_FILE="$(KAFKA_TEST_CA_FILE)" API_TEST_URL=$(API_TEST_URL) INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
 		go test -count=1 -run Integration ./...
+
+## test-failover: kill each Kafka node of the stack from `make up` in turn, check telemetry and alerts keep flowing, and that it rejoins (#137; stops and starts containers, so not alongside other tests)
+# The test won't start a node's round with less than its worst case
+# (nodeBudget, about 14 minutes) left, so the timeout allows three of them;
+# a healthy run takes a few minutes.
+test-failover:
+	INGEST_TEST_URL=$(INGEST_TEST_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) \
+		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) KAFKA_TEST_CA_FILE="$(KAFKA_TEST_CA_FILE)" INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
+		go test -count=1 -v -timeout 45m -run Failover ./internal/kafkafailover/
 
 ## vet: run go vet
 vet:

@@ -81,7 +81,7 @@ type Config struct {
 func LoadConfig() (Config, error) {
 	cfg := Config{
 		MetricsAddr:  env("WORKERS_METRICS_ADDR", ":9103"),
-		KafkaBrokers: strings.Split(env("KAFKA_BROKERS", "kafka:9092"), ","),
+		KafkaBrokers: strings.Split(env("KAFKA_BROKERS", "kafka-1:9092,kafka-2:9092,kafka-3:9092"), ","),
 		Group:        env("WORKERS_GROUP", "workers"),
 		DatabaseURL:  config.Secret(os.Getenv("DATABASE_URL")),
 	}

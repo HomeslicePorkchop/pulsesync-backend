@@ -222,7 +222,7 @@ func TestLoadConfig(t *testing.T) {
 		cfg.ThresholdsRefresh != 30*time.Second || cfg.AlertMaxAge != 30*time.Second || cfg.AlertClearAfter != time.Minute ||
 		cfg.HeartbeatTimeout != 5*time.Second || cfg.HeartbeatInterval != time.Second || cfg.HeartbeatMaxLag != 30*time.Second ||
 		cfg.ThresholdsCacheMaxAge != 24*time.Hour ||
-		strings.Join(cfg.KafkaBrokers, ",") != "kafka:9092" {
+		strings.Join(cfg.KafkaBrokers, ",") != "kafka-1:9092,kafka-2:9092,kafka-3:9092" {
 		t.Errorf("defaults = %+v", cfg)
 	}
 	if strings.Contains(fmt.Sprintf("%v %+v %#v", cfg, cfg, cfg), "secret") {
