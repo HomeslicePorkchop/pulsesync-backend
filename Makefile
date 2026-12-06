@@ -89,10 +89,13 @@ test-integration:
 		go test -count=1 -run Integration ./...
 
 ## test-failover: kill each Kafka node of the stack from `make up` in turn, check telemetry and alerts keep flowing, and that it rejoins (#137; stops and starts containers, so not alongside other tests)
+# The test won't start a node's round with less than its worst case
+# (nodeBudget, about 14 minutes) left, so the timeout allows three of them;
+# a healthy run takes a few minutes.
 test-failover:
 	INGEST_TEST_URL=$(INGEST_TEST_URL) WORKERS_TEST_REDIS_ADDR=$(WORKERS_TEST_REDIS_ADDR) \
 		KAFKA_TEST_BROKERS=$(KAFKA_TEST_BROKERS) KAFKA_TEST_CA_FILE="$(KAFKA_TEST_CA_FILE)" INGEST_TEST_ENV_FILE="$(CURDIR)/infra/.env" \
-		go test -count=1 -v -timeout 15m -run Failover ./internal/kafkafailover/
+		go test -count=1 -v -timeout 45m -run Failover ./internal/kafkafailover/
 
 ## vet: run go vet
 vet:
