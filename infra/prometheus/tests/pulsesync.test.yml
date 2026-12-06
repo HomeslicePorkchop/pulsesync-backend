@@ -456,6 +456,34 @@ tests:
       - eval_time: 4m
         alertname: PersistAlertBacklogCheckFailing
 
+  # Each persist instance exports both groups' counters, with the same job
+  # and instance labels (#168): the rule must add them, not fail on the
+  # duplicate labels increase() leaves once it drops the metric name. Here
+  # only the alert group fails, on one of two instances.
+  - interval: 15s
+    input_series:
+      - series: 'persist_kafka_group_errors_total{job="persist", instance="persist:9102"}'
+        values: '0x34'
+      - series: 'persist_alert_kafka_group_errors_total{job="persist", instance="persist:9102"}'
+        values: '0x4 3x30'
+      - series: 'persist_kafka_group_errors_total{job="persist", instance="persist-2:9102"}'
+        values: '0x34'
+      - series: 'persist_alert_kafka_group_errors_total{job="persist", instance="persist-2:9102"}'
+        values: '0x34'
+      - series: 'workers_kafka_group_errors_total{job="workers", instance="workers:9103"}'
+        values: '0x34'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: KafkaGroupErrors
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: KafkaGroupErrors
+        exp_alerts:
+          - exp_labels: { severity: warning, job: persist }
+            exp_annotations:
+              summary: "persist lost its Kafka consumer group session"
+              description: "An instance lost its partitions or couldn't join the group, so its batch in flight is processed again by another, and the partitions wait meanwhile. Repeated, it means the broker or the network pauses for over 2 s. Failures in the last 5 minutes: 3."
+
   # Group errors are counted per service from 0 (#14). Nothing is consumed
   # after 2m while alerts wait, so AlertsStalled's condition holds from 2m45s
   # (the first 1m window without an increase) and it fires a minute later;

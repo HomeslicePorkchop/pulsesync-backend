@@ -511,11 +511,11 @@ func kongAddresses(t *testing.T, kong, upstream string) (addresses, healthy int,
 // each passing its health check (#58, #138). Kong probes /healthz on the port
 // it proxies to.
 //
-// Each Kong's health comes from its Admin API, not from its Prometheus
-// metric kong_upstream_target_health: Kong 3.9 exports that only from nginx
-// workers that have themselves proxied a request since Kong started, and
-// Prometheus's connection to a Kong stays with one of them, so the metric
-// could be missing whatever Kong's health (#140).
+// Each Kong's health comes from its Admin API. Kong's Prometheus metric
+// kong_upstream_target_health is turned off (#168): Kong 3.9 exports it only
+// from nginx workers that have themselves proxied a request since Kong
+// started, and Prometheus's connection to a Kong stays with one of them, so
+// it was missing from most scrapes whatever Kong's health (#140).
 func TestIntegrationKongUpstreamsHaveEveryInstance(t *testing.T) {
 	s := integrationStack(t)
 	docker, err := exec.LookPath("docker")

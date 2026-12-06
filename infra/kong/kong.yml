@@ -213,4 +213,9 @@ plugins:
       status_code_metrics: true
       latency_metrics: true
       bandwidth_metrics: true
-      upstream_health_metrics: true
+      # No upstream_health_metrics (#168): Kong 3.9 turns its
+      # kong_upstream_target_health on only in nginx workers that have
+      # proxied a request since Kong started, so most scrapes lack it however
+      # healthy the upstreams are. Kong's master sets it at config time
+      # instead; turn it back on with a release that has that fix. Until then,
+      # read the upstreams' health from the admin API (infra/README.md).

@@ -254,8 +254,18 @@ groups:
       # timeout) or a failed join (#14), in any consumer group, persist's
       # two included. A rebalance after a crash or a
       # restart doesn't count; only the instance that failed does.
+      # Each persist instance exports two counters, one per consumer group,
+      # with the same labels: increase() drops the metric name, so they're
+      # told apart by a counter label before being added up, or the rule would
+      # fail on duplicate series and never fire (#168).
       - alert: KafkaGroupErrors
-        expr: sum by (job) (increase({__name__=~"(persist|persist_alert|workers|alerts)_kafka_group_errors_total"}[5m])) > 0
+        expr: |
+          sum by (job) (
+            label_replace(increase(persist_kafka_group_errors_total[5m]), "counter", "telemetry", "", "")
+            or label_replace(increase(persist_alert_kafka_group_errors_total[5m]), "counter", "alerts", "", "")
+            or increase(workers_kafka_group_errors_total[5m])
+            or increase(alerts_kafka_group_errors_total[5m])
+          ) > 0
         labels:
           severity: warning
         annotations:
