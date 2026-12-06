@@ -58,6 +58,43 @@ project_name := $(call env_setting,COMPOSE_PROJECT_NAME,pulsesync)
 check_project_name = @case "$$PROJECT_NAME" in ""|[-_]*|*[-_]|*[!a-z0-9_-]*) \
 	echo "COMPOSE_PROJECT_NAME \"$$PROJECT_NAME\" is invalid: use lowercase letters, digits, - and _, starting and ending with a letter or digit (see infra/README.md)" >&2; exit 2;; esac
 
+# Where cloud-registry and cloud-push put the service images (#156; see
+# infra/README.md): an Artifact Registry Docker repository in GCP_REGION,
+# which the VMs' service account may pull from. Set with =, not ?=, so only a
+# value on the command line (make cloud-push GCP_PROJECT=...) changes them,
+# never a GCP_PROJECT exported for something else. Passed to infra/cloud/*.sh
+# through the environment, so a value is never run by the shell.
+GCP_PROJECT            = pulsesync-48c25
+GCP_REGION             = us-east1
+GCP_REPOSITORY         = pulsesync
+GCP_VM_SERVICE_ACCOUNT = pulsesync-alerts@$(GCP_PROJECT).iam.gserviceaccount.com
+
+# The images compose runs (#156), found as the host ports are. Left empty
+# (or only PULSESYNC_PULL_POLICY=never), localhost/<project>/<service>:dev,
+# built here and never pulled. Once the repository, the tag or a pulling
+# policy is set, they must name images `make cloud-push` pushed: a regional
+# Artifact Registry repository, a full commit hash and a pull policy that
+# pulls (never is refused). And `make up` must neither build them nor stop
+# compose pulling them: UP_BUILD must be "--no-build" or "--no-build --pull
+# always". Building would put the worktree under the registry's name, and a
+# local image with that name would then run instead of the pushed one. The
+# check also stops a typo from pulling <name>/<service> from Docker Hub.
+image_repo  := $(call env_setting,PULSESYNC_IMAGE_REPO,)
+image_tag   := $(call env_setting,PULSESYNC_IMAGE_TAG,)
+pull_policy := $(call env_setting,PULSESYNC_PULL_POLICY,)
+check_images = @if [ -n "$$CHECK_IMAGE_REPO$$CHECK_IMAGE_TAG" ] || { [ -n "$$CHECK_PULL_POLICY" ] && [ "$$CHECK_PULL_POLICY" != never ]; }; then \
+	[ "$$(printf '%s' "$$CHECK_IMAGE_REPO$$CHECK_IMAGE_TAG$$CHECK_PULL_POLICY" | wc -l)" -eq 0 ] \
+		|| { echo "PULSESYNC_IMAGE_REPO, PULSESYNC_IMAGE_TAG and PULSESYNC_PULL_POLICY must each be one line" >&2; exit 2; }; \
+	printf '%s\n' "$$CHECK_IMAGE_REPO" | grep -Eqx '[a-z][a-z0-9-]*[0-9]-docker\.pkg\.dev/[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z]([a-z0-9-]{0,61}[a-z0-9])?' \
+		|| { echo "PULSESYNC_IMAGE_REPO \"$$CHECK_IMAGE_REPO\" isn't a regional Artifact Registry repository like us-east1-docker.pkg.dev/pulsesync-48c25/pulsesync (multi-region ones aren't accepted; see infra/README.md)" >&2; exit 2; }; \
+	printf '%s\n' "$$CHECK_IMAGE_TAG" | grep -Eqx '[0-9a-f]{40}' \
+		|| { echo "PULSESYNC_IMAGE_TAG \"$$CHECK_IMAGE_TAG\" isn't a full commit hash (git rev-parse HEAD)" >&2; exit 2; }; \
+	case "$$CHECK_PULL_POLICY" in missing|always) ;; *) \
+		echo "PULSESYNC_PULL_POLICY \"$$CHECK_PULL_POLICY\" must be always or missing when running pushed images" >&2; exit 2;; esac; \
+	case "$$CHECK_UP_BUILD" in "--no-build"|"--no-build --pull always") ;; *) \
+		echo "when running pushed images, UP_BUILD must be \"--no-build\" or \"--no-build --pull always\", so they're pulled rather than built here (got \"$$CHECK_UP_BUILD\")" >&2; exit 2;; esac; \
+	fi
+
 # Git ref that proto-breaking compares the schemas against.
 BREAKING_AGAINST ?= main
 
@@ -65,7 +102,7 @@ BREAKING_AGAINST ?= main
 PROMETHEUS_IMAGE   := $(shell sed -n 's/^ *image: *\(prom\/prometheus:.*\)$$/\1/p' infra/docker-compose.yml)
 ALERTMANAGER_IMAGE := $(shell sed -n 's/^ *image: *\(prom\/alertmanager:.*\)$$/\1/p' infra/docker-compose.yml)
 
-.PHONY: all build $(SERVICES) test test-integration lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking monitoring-check up down seed-sim seed-staff alert-timeline docker clean
+.PHONY: all build $(SERVICES) test test-integration lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking monitoring-check up down seed-sim seed-staff alert-timeline docker cloud-registry cloud-push clean
 
 all: build
 
@@ -161,8 +198,13 @@ monitoring-check:
 
 ## up: start local infrastructure, create topics, migrate, register the simulated devices, build and start the services, then recreate Kong
 up: override export PROJECT_NAME := $(project_name)
+up: override export CHECK_IMAGE_REPO := $(image_repo)
+up: override export CHECK_IMAGE_TAG := $(image_tag)
+up: override export CHECK_PULL_POLICY := $(pull_policy)
+up: override export CHECK_UP_BUILD := $(UP_BUILD)
 up:
 	$(check_project_name)
+	$(check_images)
 	@sh infra/init-env.sh
 	$(COMPOSE) up -d --wait --wait-timeout 180
 	$(COMPOSE) run --rm kafka-init
@@ -213,13 +255,27 @@ down:
 	$(check_project_name)
 	docker compose -p "$$PROJECT_NAME" down --remove-orphans
 
-## docker: build a container image for every service, tagged as infra/docker-compose.yml names it
+## docker: build a container image for every service, tagged as infra/docker-compose.yml names it by default (localhost/<project>/<service>:dev)
 docker: override export PROJECT_NAME := $(project_name)
 docker:
 	$(check_project_name)
 	@for s in $(SERVICES); do \
 		docker build -f cmd/$$s/Dockerfile -t "localhost/$$PROJECT_NAME/$$s:dev" . || exit 1; \
 	done
+
+## cloud-registry: create the Artifact Registry repository for the images and let the VMs' service account pull from it (safe to re-run)
+cloud-registry cloud-push: export GCP_PROJECT := $(GCP_PROJECT)
+cloud-registry cloud-push: export GCP_REGION := $(GCP_REGION)
+cloud-registry cloud-push: export GCP_REPOSITORY := $(GCP_REPOSITORY)
+cloud-registry cloud-push: export GCP_VM_SERVICE_ACCOUNT := $(GCP_VM_SERVICE_ACCOUNT)
+cloud-registry:
+	infra/cloud/registry.sh
+
+## cloud-push: on a clean, pushed commit, run vulncheck with the images' Go, then build the images for linux/amd64 and push them tagged with the commit
+cloud-push:
+	commit=$$(infra/cloud/push.sh check) && \
+		GOWORK=off $(MAKE) vulncheck && \
+		infra/cloud/push.sh push "$$commit"
 
 clean:
 	rm -rf $(BIN_DIR)

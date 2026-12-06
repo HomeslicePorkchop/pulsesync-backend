@@ -6,11 +6,13 @@
 # other machines on the network. Images are pinned by tag and digest.
 
 # COMPOSE_PROJECT_NAME in infra/.env or the environment overrides this, so
-# checkouts on one machine can keep apart (#133). The services' images are
-# tagged localhost/<name>/<service>:dev. They're built, or loaded as CI does,
-# never pulled (pull_policy: never). The localhost/ prefix keeps even a forced
-# `--pull always` on this machine: without it, Docker Hub would look for
-# <name>/ingest under whoever owns that account.
+# checkouts on one machine can keep apart (#133). By default the services'
+# images are tagged localhost/<name>/<service>:dev. They're built, or loaded
+# as CI does, never pulled (pull_policy: never). The localhost/ prefix keeps
+# even a forced `--pull always` on this machine: without it, Docker Hub would
+# look for <name>/ingest under whoever owns that account. To run the images
+# `make cloud-push` pushed instead, set PULSESYNC_IMAGE_REPO,
+# PULSESYNC_IMAGE_TAG and PULSESYNC_PULL_POLICY (#156; see infra/README.md).
 name: pulsesync
 
 # Mounts shared by several services. The source must exist (infra/init-env.sh
@@ -215,8 +217,8 @@ services:
     build:
       context: ..
       dockerfile: cmd/ingest/Dockerfile
-    image: localhost/${COMPOSE_PROJECT_NAME:-pulsesync}/ingest:dev
-    pull_policy: never
+    image: ${PULSESYNC_IMAGE_REPO:-localhost/${COMPOSE_PROJECT_NAME:-pulsesync}}/ingest:${PULSESYNC_IMAGE_TAG:-dev}
+    pull_policy: ${PULSESYNC_PULL_POLICY:-never}
     depends_on:
       kafka:
         condition: service_healthy
@@ -260,8 +262,8 @@ services:
     build:
       context: ..
       dockerfile: cmd/persist/Dockerfile
-    image: localhost/${COMPOSE_PROJECT_NAME:-pulsesync}/persist:dev
-    pull_policy: never
+    image: ${PULSESYNC_IMAGE_REPO:-localhost/${COMPOSE_PROJECT_NAME:-pulsesync}}/persist:${PULSESYNC_IMAGE_TAG:-dev}
+    pull_policy: ${PULSESYNC_PULL_POLICY:-never}
     depends_on:
       kafka:
         condition: service_healthy
@@ -301,8 +303,8 @@ services:
     build:
       context: ..
       dockerfile: cmd/workers/Dockerfile
-    image: localhost/${COMPOSE_PROJECT_NAME:-pulsesync}/workers:dev
-    pull_policy: never
+    image: ${PULSESYNC_IMAGE_REPO:-localhost/${COMPOSE_PROJECT_NAME:-pulsesync}}/workers:${PULSESYNC_IMAGE_TAG:-dev}
+    pull_policy: ${PULSESYNC_PULL_POLICY:-never}
     depends_on:
       kafka:
         condition: service_healthy
@@ -354,8 +356,8 @@ services:
     build:
       context: ..
       dockerfile: cmd/alerts/Dockerfile
-    image: localhost/${COMPOSE_PROJECT_NAME:-pulsesync}/alerts:dev
-    pull_policy: never
+    image: ${PULSESYNC_IMAGE_REPO:-localhost/${COMPOSE_PROJECT_NAME:-pulsesync}}/alerts:${PULSESYNC_IMAGE_TAG:-dev}
+    pull_policy: ${PULSESYNC_PULL_POLICY:-never}
     depends_on:
       kafka:
         condition: service_healthy
@@ -422,8 +424,8 @@ services:
     build:
       context: ..
       dockerfile: cmd/api/Dockerfile
-    image: localhost/${COMPOSE_PROJECT_NAME:-pulsesync}/api:dev
-    pull_policy: never
+    image: ${PULSESYNC_IMAGE_REPO:-localhost/${COMPOSE_PROJECT_NAME:-pulsesync}}/api:${PULSESYNC_IMAGE_TAG:-dev}
+    pull_policy: ${PULSESYNC_PULL_POLICY:-never}
     depends_on:
       kafka:
         condition: service_healthy
