@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
-	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -61,14 +60,8 @@ func integrationStack(t *testing.T) stack {
 		}
 		return def
 	}
-	// Built from the settings, never printed: it carries the password.
-	dsn := (&url.URL{
-		Scheme:   "postgres",
-		User:     url.UserPassword(setting("POSTGRES_USER", ""), setting("POSTGRES_PASSWORD", "")),
-		Host:     "127.0.0.1:" + stacktest.HostPort(env, "POSTGRES_HOST_PORT", "5432"),
-		Path:     setting("POSTGRES_DB", ""),
-		RawQuery: "sslmode=disable",
-	}).String()
+	// Never printed: it carries the password.
+	dsn := stacktest.PostgresDSN(env, setting("POSTGRES_USER", ""), setting("POSTGRES_PASSWORD", ""), setting("POSTGRES_DB", ""))
 	db, err := pgxpool.New(t.Context(), dsn)
 	if err != nil {
 		t.Fatal("connect to TimescaleDB failed")

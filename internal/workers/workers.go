@@ -109,8 +109,8 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 		return fmt.Errorf("workers: database: %w", err)
 	}
 	// One connection reloads the thresholds. The one listening for changes
-	// is hijacked from the pool, which frees its slot, so the workers hold
-	// two connections in all.
+	// is opened on its own from the same settings (see listenOnce), so the
+	// workers hold two connections in all.
 	poolCfg.MaxConns = 1
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestHostPort(t *testing.T) {
@@ -117,5 +119,28 @@ func TestReadEnvFile(t *testing.T) {
 	}
 	if got := HostPort(ReadEnvFile(t, path), "POSTGRES_HOST_PORT", "5432"); got != "15432" {
 		t.Errorf("HostPort = %q, want 15432", got)
+	}
+}
+
+func TestPostgresDSN(t *testing.T) {
+	t.Setenv("POSTGRES_HOST_PORT", "")
+	if err := os.Unsetenv("POSTGRES_HOST_PORT"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("POSTGRES_2_HOST_PORT", "")
+	if err := os.Unsetenv("POSTGRES_2_HOST_PORT"); err != nil {
+		t.Fatal(err)
+	}
+	got := PostgresDSN(map[string]string{"POSTGRES_HOST_PORT": "15432"}, "u", "p@ss", "db")
+	want := "postgres://u:p%40ss@127.0.0.1:15432,127.0.0.1:5433/db?sslmode=disable&target_session_attrs=read-write&connect_timeout=5"
+	if got != want {
+		t.Errorf("PostgresDSN = %q, want %q", got, want)
+	}
+	cfg, err := pgconn.ParseConfig(got)
+	if err != nil {
+		t.Fatalf("pgx can't parse it: %v", err)
+	}
+	if cfg.Port != 15432 || len(cfg.Fallbacks) != 1 || cfg.Fallbacks[0].Port != 5433 || cfg.Password != "p@ss" {
+		t.Errorf("pgx reads host %s:%d with fallbacks %v", cfg.Host, cfg.Port, cfg.Fallbacks)
 	}
 }

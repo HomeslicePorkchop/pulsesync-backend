@@ -1,0 +1,88 @@
+# Patroni's settings for both TimescaleDB nodes (#140). Each node adds its
+# name and addresses, and the passwords, through PATRONI_* variables in
+# docker-compose.yml, which override what's here.
+#
+# Patroni keeps the cluster's state in etcd: whichever node holds the leader
+# key is the primary, and renews it every loop_wait. If the primary stops
+# renewing it (crashed, or cut off), the key expires after ttl and the standby
+# takes it and promotes itself. A primary that stops cleanly gives the key up
+# at once.
+scope: pulsesync
+# Patroni's keys are under /pulsesync/pulsesync/; etcd-init.py grants the
+# patroni etcd user that prefix only.
+namespace: /pulsesync/
+
+restapi:
+  # Each node listens at its alias on the internal network dbctl only
+  # (PATRONI_RESTAPI_LISTEN and _CONNECT_ADDRESS, timescaledb-N-ctl:8008), so
+  # only the other node, etcd and etcd-init can reach it, not the services.
+  # Changing the cluster through it (switchover, restart, reinitialize) also
+  # needs a password (PATRONI_RESTAPI_*). No IP allowlist: the nodes' IPs
+  # change when they're recreated, and Patroni checks POST /failsafe, which
+  # the primary sends the standby while etcd is unreachable, against the
+  # allowlist alone (not the members), so one that left the other node out
+  # would turn failsafe_mode off.
+  listen: 0.0.0.0:8008
+
+# etcd3's hosts and user are set in docker-compose.yml (PATRONI_ETCD3_*).
+
+bootstrap:
+  # The cluster-wide settings, written to etcd when the cluster is first
+  # created. Changing them here doesn't change a running cluster: use
+  # `patronictl edit-config` (see infra/README.md).
+  dcs:
+    # loop_wait + 2 * retry_timeout must not exceed ttl. A crashed primary is
+    # replaced after at most ttl, plus up to loop_wait for the standby to see it.
+    ttl: 20
+    loop_wait: 5
+    retry_timeout: 5
+    # The standby is only promoted if it's in sync (synchronous_mode below),
+    # so a commit the primary acknowledged is never lost by a failover:
+    # persist commits its Kafka offsets after the insert, and wouldn't retry.
+    # While the standby is down, the primary stops waiting for it (Patroni
+    # clears synchronous_standby_names within loop_wait), so writes go on.
+    synchronous_mode: true
+    # If etcd is unreachable, a primary that can still reach the other node
+    # keeps running instead of demoting itself.
+    failsafe_mode: true
+    postgresql:
+      # A stopped primary that comes back rejoins as the standby, rewinding
+      # any WAL it wrote that the new primary doesn't have.
+      use_pg_rewind: true
+      remove_data_directory_on_rewind_failure: true
+      use_slots: true
+      parameters:
+        wal_level: replica
+        hot_standby: "on"
+        max_wal_senders: 10
+        max_replication_slots: 10
+        wal_log_hints: "on"
+        # The workers' LISTEN connection and the services' pools: up to ~30
+        # per service instance.
+        max_connections: 200
+  initdb:
+    - encoding: UTF8
+    - locale: C.UTF-8
+    - data-checksums
+  # Creates POSTGRES_DB, once, on the first primary.
+  post_bootstrap: sh /etc/patroni/post-bootstrap.sh
+
+postgresql:
+  listen: 0.0.0.0:5432
+  data_dir: /home/postgres/pgdata/data
+  pgpass: /tmp/pgpass
+  parameters:
+    shared_preload_libraries: timescaledb
+    # The image reports usage telemetry to Timescale by default (#78).
+    timescaledb.telemetry_level: "off"
+  # As the single node's image had: no password over the container's own
+  # socket, a password (SCRAM) over the network.
+  pg_hba:
+    - local all all trust
+    - host replication replicator all scram-sha-256
+    # replicator is for streaming only, not for reading the databases.
+    - host all replicator all reject
+    - host all all all scram-sha-256
+  # The superuser (POSTGRES_USER, which the services use) and the replicator
+  # user, with their passwords, come from PATRONI_SUPERUSER_* and
+  # PATRONI_REPLICATION_*.
