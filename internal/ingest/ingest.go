@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -33,8 +34,8 @@ const (
 	// maxBufferedRecords bounds the frames waiting for Kafka. Beyond it,
 	// requests get 503 at once instead of queueing behind an outage.
 	maxBufferedRecords = 10_000
-	// shutdownTimeout bounds how long in-flight requests get to finish. The
-	// compose stop_grace_period must be longer.
+	// shutdownTimeout bounds how long in-flight requests get to finish, after
+	// the drain. The compose stop_grace_period must be longer than both.
 	shutdownTimeout = 10 * time.Second
 )
 
@@ -91,7 +92,10 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 	}
 	api := http.NewServeMux()
 	api.Handle("/v1/telemetry", h)
-	api.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	// Kong's health checks probe this one, on the port it proxies to: it
+	// fails while ingest drains, so Kong stops sending here first.
+	var draining atomic.Bool
+	api.HandleFunc("GET /healthz", healthz(&draining))
 	ops := http.NewServeMux()
 	ops.Handle("GET /metrics", promhttp.HandlerFor(m.reg, promhttp.HandlerOpts{}))
 	ops.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -127,6 +131,17 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 
 	select {
 	case <-ctx.Done():
+		// Told to stop: keep serving while Kong takes this instance out of
+		// its rotation (Config.Drain), so no request reaches a connection
+		// that Shutdown closes below.
+		if cfg.Drain > 0 {
+			draining.Store(true)
+			log.Info("draining", slog.Duration("for", cfg.Drain))
+			select {
+			case <-time.After(cfg.Drain):
+			case err = <-errs:
+			}
+		}
 	case err = <-errs:
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
@@ -196,6 +211,17 @@ func newProducer(brokers []string, auth ...kgo.Opt) (*kgo.Client, error) {
 		return nil, fmt.Errorf("ingest: kafka client: %w", err)
 	}
 	return cl, nil
+}
+
+// healthz answers Kong's health checks: 200, or 503 while draining.
+func healthz(draining *atomic.Bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if draining.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
 }
 
 // newServer returns a server whose timeouts fit a request: up to 5 s to read

@@ -19,9 +19,19 @@ scrape_configs:
     static_configs:
       - targets: ["localhost:9090"]
 
+  # Every Kong instance (#138), like the services below.
   - job_name: kong
+    dns_sd_configs:
+      - names: ["kong"]
+        type: A
+        port: 8100
+        refresh_interval: 15s
+
+  # The load balancer in front of Kong (#138): one container, so a static
+  # target, whose up reads 0 when it's stopped.
+  - job_name: lb
     static_configs:
-      - targets: ["kong:8100"]
+      - targets: ["lb:8405"]
 
   - job_name: alertmanager
     static_configs:

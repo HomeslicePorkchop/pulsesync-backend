@@ -50,13 +50,26 @@ services:
             config:
               allowed_payload_size: 8
               size_unit: kilobytes
-          # Per-fleet limit, counted per Kong node. It returns 429 with
-          # Retry-After when exceeded.
+          # Per-fleet limit. It returns 429 with Retry-After when exceeded.
+          # Every rate limit's counters live in Redis, so all Kong instances
+          # count against the same limit (#138); local counters would let
+          # each instance allow the full limit. Each request takes one script
+          # call (an INCR and an EXPIRE) on redis-ratelimit, a Redis of
+          # their own that only Kong can reach (docker-compose.yml). A slow
+          # or unreachable Redis lets requests through unlimited
+          # (fault_tolerant) after at most the 250 ms timeout, rather than
+          # failing them: telemetry matters more than the limits.
           - name: rate-limiting
             config:
               second: ${SIM_FLEET_RATE_LIMIT}
               limit_by: consumer
-              policy: local
+              policy: redis
+              fault_tolerant: true
+              redis: &shared-counters
+                host: redis-ratelimit
+                port: 6379
+                password: ${KONG_REDIS_PASSWORD}
+                timeout: 250
 
   # The dashboard's REST calls, relayed to the read/config API (#12). Kong
   # passes Authorization through and the API checks the Firebase ID token
@@ -103,7 +116,9 @@ services:
             config:
               minute: ${API_RATE_LIMIT}
               limit_by: ip
-              policy: local
+              policy: redis
+              fault_tolerant: true
+              redis: *shared-counters
 
   # The live WebSocket feed (GET /v1/live). Kong proxies the upgrade on a
   # normal route; the timeouts are the longest gap between reads or writes,
@@ -133,7 +148,9 @@ services:
             config:
               minute: ${API_LIVE_RATE_LIMIT}
               limit_by: ip
-              policy: local
+              policy: redis
+              fault_tolerant: true
+              redis: *shared-counters
 
 # Every instance of ingest and the API (#58). A target is a compose service
 # name, which Kong resolves to one address per container, so
@@ -155,9 +172,14 @@ upstreams:
         unhealthy: {interval: 5, http_failures: 2, tcp_failures: 2, timeouts: 2}
       # Proxied requests count too, but only connection failures and
       # timeouts: a 500 or 503 from one request (the API's 503 `busy`, say)
-      # says nothing about the instance.
+      # says nothing about the instance. They never put an address back
+      # (successes 0): a request a draining ingest answers after its probes
+      # failed would otherwise do so at once (#138), and the active probe
+      # puts a recovered one back within 5 s. So only a good probe clears
+      # passive failures: two timeouts within one 5 s interval take an
+      # address out, however many requests succeed between them.
       passive:
-        healthy: {successes: 1}
+        healthy: {successes: 0}
         unhealthy: {tcp_failures: 2, timeouts: 2}
     targets:
       - target: ingest:8081

@@ -380,6 +380,38 @@ services:
       - ./redis/sentinel.sh:/etc/redis/pulsesync/sentinel.sh:ro
       - *redis-tls
 
+  # The counters of Kong's rate limits, which every Kong instance shares
+  # (#138). Apart from the services' Redis, on a network only Kong joins, so
+  # traffic from the internet (every request through Kong makes a call here)
+  # can't slow or fill the Redis the workers and the alert service depend on,
+  # and a compromised Kong can reach nothing else. The counters last at most
+  # a minute, so nothing is persisted, and memory is capped: past it, the
+  # least recently used counters are evicted, which at worst lets a few
+  # requests through.
+  redis-ratelimit:
+    image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+    command:
+      - redis-server
+      - --requirepass
+      - ${KONG_REDIS_PASSWORD:?}
+      - --appendonly
+      - "no"
+      - --save
+      - ""
+      - --maxmemory
+      - 64mb
+      - --maxmemory-policy
+      - allkeys-lru
+    environment:
+      REDISCLI_AUTH: ${KONG_REDIS_PASSWORD:?}
+    networks: [ratelimit]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: on-failure
+
   timescaledb:
     image: timescale/timescaledb:2.32.1-pg18@sha256:70e6526ad8e31e3f4833f2c5863b50b92d7a6bee4d432ad1f660e2c6dd956d94
     # The image reports usage telemetry to Timescale by default (#78). Set on
@@ -427,6 +459,10 @@ services:
   # Prometheus scrapes each one as job `ingest`.
   ingest:
     profiles: [app]
+    # Two copies (#138), so stopping one doesn't interrupt service;
+    # `--scale ingest=N` overrides it.
+    deploy:
+      replicas: 2
     build:
       context: ..
       dockerfile: cmd/ingest/Dockerfile
@@ -458,8 +494,10 @@ services:
       interval: 5s
       timeout: 5s
       retries: 12
-    # Longer than ingest's 10 s shutdown timeout, so in-flight requests can drain.
-    stop_grace_period: 15s
+    # Longer than ingest's drain (INGEST_DRAIN, 15 s: it keeps serving while
+    # Kong takes it out of the rotation, #138) plus its 10 s shutdown
+    # timeout, so in-flight requests can finish.
+    stop_grace_period: 30s
     restart: on-failure
 
   # Stores every frame from the telemetry topic in TimescaleDB (#8), and every
@@ -471,6 +509,10 @@ services:
   # Prometheus scrapes each one as job `persist`.
   persist:
     profiles: [app]
+    # Two copies (#138), so stopping one doesn't interrupt service;
+    # `--scale persist=N` overrides it.
+    deploy:
+      replicas: 2
     build:
       context: ..
       dockerfile: cmd/persist/Dockerfile
@@ -511,6 +553,10 @@ services:
   # Prometheus finds every instance through DNS.
   workers:
     profiles: [app]
+    # Two copies (#138), so stopping one doesn't interrupt service;
+    # `--scale workers=N` overrides it.
+    deploy:
+      replicas: 2
     build:
       context: ..
       dockerfile: cmd/workers/Dockerfile
@@ -573,6 +619,10 @@ services:
   # browsers of everyone following the patient or their ward (#9).
   alerts:
     profiles: [app]
+    # Two copies (#138), so stopping one doesn't interrupt service;
+    # `--scale alerts=N` overrides it.
+    deploy:
+      replicas: 2
     build:
       context: ..
       dockerfile: cmd/alerts/Dockerfile
@@ -650,6 +700,10 @@ services:
   # staff list (`make seed-staff`). Scale with `--scale api=N`, like ingest.
   api:
     profiles: [app]
+    # Two copies (#138), so stopping one doesn't interrupt service;
+    # `--scale api=N` overrides it.
+    deploy:
+      replicas: 2
     build:
       context: ..
       dockerfile: cmd/api/Dockerfile
@@ -687,10 +741,25 @@ services:
     stop_grace_period: 15s
     restart: on-failure
 
+  # Two instances (#138), behind lb. Like the app services, `--scale kong=N`
+  # changes how many (lb finds up to four).
   kong:
     image: kong:3.9.5@sha256:e9b87ddd0e6087792586e2cbba5ce91eadcbdd3d3673249aa4606f7207408c0d
     # Renders kong.yml with the API keys from infra/.env, then starts Kong.
     entrypoint: ["/bin/sh", "/kong/render.sh"]
+    deploy:
+      replicas: 2
+    depends_on:
+      # The rate limits' counters, which both instances share (#138).
+      redis-ratelimit:
+        condition: service_healthy
+      # Behind a load balancer, render.sh trusts lb's address as it finds it
+      # at startup (#147), so Kong restarts whenever compose recreates lb.
+      lb:
+        condition: service_started
+        restart: true
+    # The compose network, and redis-ratelimit's, which only Kong joins.
+    networks: [default, ratelimit]
     environment:
       # DB-less: all routes and plugins come from kong.yml (rendered by render.sh).
       KONG_DATABASE: "off"
@@ -701,6 +770,8 @@ services:
       DASHBOARD_ORIGINS: ${DASHBOARD_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
       API_RATE_LIMIT: ${API_RATE_LIMIT:-600}
       API_LIVE_RATE_LIMIT: ${API_LIVE_RATE_LIMIT:-30}
+      # redis-ratelimit's password.
+      KONG_REDIS_PASSWORD: ${KONG_REDIS_PASSWORD:?}
       # Behind a load balancer (#147): the addresses Kong takes the client's
       # IP from a header for (see infra/README.md). Empty, Kong uses the
       # connecting address; render.sh checks them.
@@ -714,6 +785,11 @@ services:
       # default, so a slow upload holds little memory; the rare larger body
       # goes to a temporary file.
       KONG_NGINX_HTTP_CLIENT_MAX_BODY_SIZE: 128k
+      # The longest gap between two reads of a request body (nginx's default
+      # is 60 s). lb waits for a whole body only up to its 16 KB buffer, so
+      # a larger one (the API's, up to 96 KiB) sent slowly would otherwise
+      # hold a connection on lb and Kong for a minute per byte (#138).
+      KONG_NGINX_HTTP_CLIENT_BODY_TIMEOUT: 10s
       KONG_PROXY_LISTEN: 0.0.0.0:8000
       # The admin API only listens inside the container: it has no auth and
       # answers cross-origin requests, so publishing it would let any web page
@@ -746,8 +822,7 @@ services:
       KONG_PROXY_ERROR_LOG: /dev/stderr
       KONG_ADMIN_ACCESS_LOG: /dev/stdout
       KONG_ADMIN_ERROR_LOG: /dev/stderr
-    ports:
-      - "127.0.0.1:${KONG_PROXY_HOST_PORT:-8000}:8000"
+    # No published port: clients go through lb, so instances don't clash.
     volumes:
       - ./kong:/kong:ro
     healthcheck:
@@ -755,6 +830,34 @@ services:
       interval: 5s
       timeout: 5s
       retries: 12
+    # A crashed instance comes back, so the stack doesn't run on one Kong
+    # unnoticed; CopyMissing warns while one is gone.
+    restart: on-failure
+
+  # The one address clients use (#138): spreads requests over the Kong
+  # instances, health-checks them, and sends a request to another when one
+  # refuses it (infra/lb/haproxy.cfg). Locally it's a single point of
+  # failure itself; in the cloud, Google's load balancer takes its place
+  # (#15).
+  lb:
+    image: haproxy:3.2-alpine@sha256:6e68cf7542cc9e23f052ce6bf95af9d3373685fe1f766caa58a6620188f34099
+    environment:
+      # The most connections one client address may hold at once (#138):
+      # above the simulator's, which opens one per device (up to 10,000 in
+      # the experiments). Behind Google's load balancer (#15) every client
+      # arrives from its proxies' addresses, so raise it there.
+      LB_MAX_CONNS_PER_SOURCE: ${LB_MAX_CONNS_PER_SOURCE:-12000}
+    volumes:
+      - ./lb/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - "127.0.0.1:${KONG_PROXY_HOST_PORT:-8000}:8000"
+    healthcheck:
+      # Healthy while at least one Kong is (monitor fail in haproxy.cfg).
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8405/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: on-failure
 
   prometheus:
     image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
@@ -868,3 +971,9 @@ volumes:
   prometheus-data:
   alertmanager-data:
   grafana-data:
+
+networks:
+  # redis-ratelimit's, which only Kong joins (#138); internal, so no route
+  # out of it.
+  ratelimit:
+    internal: true

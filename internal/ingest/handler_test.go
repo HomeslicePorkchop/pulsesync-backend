@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -421,5 +422,20 @@ func TestFailureLogReportsRecovery(t *testing.T) {
 	f.record(errors.New("broker down again"))
 	if !strings.Contains(logs.String(), "broker down again") {
 		t.Errorf("the next outage's first failure should be logged at once: %q", logs.String())
+	}
+}
+
+// TestHealthzWhileDraining checks the /healthz Kong probes fails once ingest
+// is draining, so Kong takes it out of the rotation before it stops (#138).
+func TestHealthzWhileDraining(t *testing.T) {
+	var draining atomic.Bool
+	h := healthz(&draining)
+	for _, want := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+		rec := httptest.NewRecorder()
+		h(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/healthz", nil))
+		if rec.Code != want {
+			t.Errorf("draining %t: /healthz = %d, want %d", draining.Load(), rec.Code, want)
+		}
+		draining.Store(true)
 	}
 }
