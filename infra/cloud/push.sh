@@ -104,8 +104,11 @@ pushed() {
 	if out=$(gcloud artifacts docker images describe "$1" --project "$GCP_PROJECT" 2>&1); then
 		return 0
 	fi
+	# gcloud 594 says "Image not found." for a tag that isn't in the
+	# repository, and NOT_FOUND for a repository that doesn't exist.
 	case "$out" in
-	*NOT_FOUND*) return 1 ;;
+	*"images.describe) Image not found."*) return 1 ;;
+	*NOT_FOUND*) die "repository $IMAGE_REPO not found; run make cloud-registry first" ;;
 	*) die "couldn't check whether $1 is pushed: $out" ;;
 	esac
 }
