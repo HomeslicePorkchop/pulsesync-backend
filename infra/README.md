@@ -295,6 +295,45 @@ The `alerts` service (#10) consumes the `alerts` topic and pushes each alert thr
 - **Metrics:** `alerts_dispatched_total{severity}`, `alerts_pushes_total{result}` (`sent`, `dry_run`, `token_invalid`, `failed`, `platform_auth`, `timed_out`, `service_error`), `alerts_batches_cut_total` (batches cut at their 15 s budget, the rest fetched again), `alerts_fcm_errors_total{code}`, `alerts_tokens_removed_total`, `alerts_tokens_purged_total` (tokens not registered for 60 days), `alerts_duplicates_total`, `alerts_expired_total` (alerts too old to push), `alerts_no_recipients_total`, `alerts_invalid_total`, `alerts_bad_signature_total` and `alerts_signatures_checked` (see [Stored telemetry and alerts](#stored-telemetry-and-alerts)), `alerts_dispatch_delay_seconds` (`detected_at` to `dispatched_at`), `alerts_consumer_lag`, `alerts_kafka_group_errors_total` (consumer group sessions lost or refused, #14), `alerts_commit_errors_total` (failed offset commits, each retried within a second until it succeeds), `alerts_dry_run` and `alerts_step_errors_total{step}` (`dedupe check`, `recipients lookup`, `token removal`, `mark dispatched`, `token purge`), and `alerts_hops_unrecorded_total`.
 - **Not yet:** the app can't fetch an alert's details by `alert_id` until the API serves alerts (#39).
 
+### Checking delivery on a phone
+
+A manual check that an alert reaches the app as a notification (#54), on the Android emulator. Last done 2026-12-06 on Android 16 (API 36).
+
+1. **The key.** Set `FCM_CREDENTIALS_FILE` (above) and `make up`. In Prometheus, `alerts_dry_run` must be 0.
+2. **The emulator.** Create an AVD from a **Google Play** system image: FCM needs Google Play services, which the plain AOSP images lack. Start it, then run the app from pulsesync-mobile in debug, with Kong at the host's `KONG_PROXY_HOST_PORT` (8000 unless `infra/.env` changes it):
+
+   ```sh
+   flutter run -d emulator-5554 --dart-define=API_BASE_URL=http://10.0.2.2:8000
+   ```
+
+   `10.0.2.2` is the emulator's address for the host. Only debug builds accept plain http, and only to that address (pulsesync-mobile #30). Never use that build on a physical phone, where the address could be another machine on the network and the ID token would go to it in the clear.
+3. **Sign in and follow.** Sign in as a user on the staff list (`make seed-staff`). The app registers its FCM token on sign-in. In the app, follow a simulated ward, say `sim-ward-01`, which holds `sim-dev-00001`, `sim-dev-00005`, `sim-dev-00009` and so on (see [Simulated devices](#simulated-devices)).
+4. **Stream and inject.** Start the simulator against Kong (pulsesync-sim-bench's README), then inject a critical frame for a device in that ward, with the app open:
+
+   ```sh
+   PULSESYNC_API_KEY=<SIM_FLEET_API_KEY> .venv/bin/pulsesync-sim --url http://localhost:8000/v1/telemetry
+   curl -XPOST localhost:8090/inject -H 'Content-Type: application/json' -d '{"devices": ["sim-dev-00001"]}'
+   ```
+
+   Expect a notification within a second or two, `alert dispatched` with the alert's ID in `docker compose -f infra/docker-compose.yml logs alerts`, and `alerts_pushes_total{result="sent"}` up by one per token. `make alert-timeline ALERT_ID=<id>` shows the five hops and a `received_at` row with `delivery` `foreground`.
+5. **Background.** Clear the notification, press Home, and inject for another patient in the ward. The same patient again within `WORKERS_ALERT_CLEAR_AFTER` (60 s) of its last critical frame is suppressed as a repeat. The receipt's `delivery` should be `background`.
+6. **Once only.** Restart the alert service (`docker compose -f infra/docker-compose.yml restart alerts`): nothing is pushed again. Then stop it, move its group back a few minutes, and start it again, so Kafka delivers the alerts a second time:
+
+   ```sh
+   docker compose -f infra/docker-compose.yml stop alerts
+   docker compose -f infra/docker-compose.yml exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9095 \
+     --command-config /etc/kafka/pulsesync/admin.properties \
+     --group alerts --topic alerts --reset-offsets --to-datetime <UTC time a few minutes ago, e.g. 2026-12-06T00:14:00.000> --execute
+   docker compose -f infra/docker-compose.yml start alerts
+   ```
+
+   `alerts_duplicates_total` goes up by the number of alerts replayed and no notification arrives. Keep the rewind within the last 6 minutes, or the older alerts are dropped as expired (`alerts_expired_total`) before the duplicate check is reached.
+
+Things seen on the last run:
+- **Old tokens are cleaned up.** Tokens from earlier installs of the app on the same emulator come back `UNREGISTERED` on the first push, are deleted and counted as `token_invalid`; that's expected.
+- **A second notification may be silent.** With an alert notification still in the shade, Android 16 grouped the next one with it under a summary of its own and showed it without sound or a pop-up. Clear the shade between checks.
+- **The emulator's clock is off.** It ran 0.5–1.3 s behind the host, so `received_at` came before `sent_at` and the receipt was counted in `api_alert_hop_negative_total`. Latency figures from the emulator aren't usable; Experiment 1 needs a phone (see [Clock synchronisation](#clock-synchronisation)).
+
 ## Alert latency
 
 Experiment 1 asks where the time goes between the simulator sending a critical frame and the alert reaching a phone (#11). Each alert carries a timestamp per hop (`pulsesync.v1.HopTimestamps`), each hop has a Prometheus histogram, and one alert's timeline can be read back from the database.
