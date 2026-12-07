@@ -13,8 +13,8 @@ compose.app-vm.yml, with documentation addresses for the VMs, and checks:
 - each Redis server and Sentinel listens on the port REDIS_PORTS gives it,
   and the local stack's services use those ports too;
 - an app VM runs only Kong, redis-ratelimit and the five services, one copy
-  each, publishes only Kong's port, on APP_BIND_IP, and waits for no data
-  service.
+  each, publishes only Kong's proxy and status ports (the load balancer's
+  health check, #180), on APP_BIND_IP, and waits for no data service.
 
 Settings come from infra/.env (or PARTS_CHECK_ENV_FILE), as for make up.
 """
@@ -123,8 +123,10 @@ for name, svc in app.items():
         fail(f"app VM: {name} doesn't run one copy")
     pubs = published(svc)
     if name == "kong":
-        if [(ip, t) for ip, _, t in pubs] != [(APP_IP, 8000)]:
-            fail(f"app VM: kong publishes {pubs}, not 8000 on APP_BIND_IP")
+        # The proxy port, and the status port for the load balancer's
+        # health check (#180).
+        if sorted((ip, t) for ip, _, t in pubs) != [(APP_IP, 8000), (APP_IP, 8100)]:
+            fail(f"app VM: kong publishes {pubs}, not 8000 and 8100 on APP_BIND_IP")
         if (svc.get("environment") or {}).get("KONG_LB_HOST") != "":
             fail("app VM: kong still trusts an lb container")
     elif pubs:

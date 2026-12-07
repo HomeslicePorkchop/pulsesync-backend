@@ -84,3 +84,7 @@ services:
       KONG_LB_HOST: ""
     ports:
       - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:${KONG_PROXY_HOST_PORT:-8000}:8000"
+      # Kong's status listener, for Google's load balancer's health check
+      # (/status/ready, #180), which the VPC firewall lets only its ranges
+      # reach. It also serves /metrics, which #178 scrapes.
+      - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:8100:8100"
