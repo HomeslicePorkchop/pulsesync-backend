@@ -17,6 +17,9 @@ CLOUD_SIM_MACHINE=${CLOUD_SIM_MACHINE:-e2-standard-8}
 # before credits, so it warns as credits are used up, not only once they're
 # gone.
 CLOUD_BUDGET_USD=${CLOUD_BUDGET_USD:-300}
+# The hosted dashboard's hosts (pulsesync-dashboard#45, Firebase Hosting in
+# the same project), the only browser origins the API accepts (#179).
+CLOUD_DASHBOARD_HOSTS=${CLOUD_DASHBOARD_HOSTS:-$GCP_PROJECT.web.app,$GCP_PROJECT.firebaseapp.com}
 
 echo "$GCP_ZONE" | grep -Eqx "$GCP_REGION-[a-z]" ||
 	die "GCP_ZONE \"$GCP_ZONE\" isn't a zone of $GCP_REGION, like $GCP_REGION-b"
@@ -24,6 +27,11 @@ for m in "$CLOUD_DATA_MACHINE" "$CLOUD_APP_MACHINE" "$CLOUD_SIM_MACHINE"; do
 	echo "$m" | grep -Eqx '[a-z][a-z0-9]*-[a-z0-9-]+' || die "\"$m\" isn't a machine type like e2-standard-4"
 done
 echo "$CLOUD_BUDGET_USD" | grep -Eqx '[0-9]+' || die "CLOUD_BUDGET_USD \"$CLOUD_BUDGET_USD\" isn't a whole number of dollars"
+# case first, as it looks at the whole value: grep would accept one with a
+# newline if any line matched, and it's passed on an SSH command line.
+case $CLOUD_DASHBOARD_HOSTS in *[!a-z0-9.,-]* | "") die "CLOUD_DASHBOARD_HOSTS \"$CLOUD_DASHBOARD_HOSTS\" isn't a comma-separated list of host names" ;; esac
+echo "$CLOUD_DASHBOARD_HOSTS" | grep -Eqx '[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(,[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+)*' ||
+	die "CLOUD_DASHBOARD_HOSTS \"$CLOUD_DASHBOARD_HOSTS\" isn't a comma-separated list of host names"
 
 # Names of everything up.sh creates, so down.sh deletes exactly that.
 NET=pulsesync
