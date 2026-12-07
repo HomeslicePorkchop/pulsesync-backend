@@ -16,6 +16,53 @@ cd "$(dirname "$0")"
 secret() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32; }
 # KRaft cluster IDs are 16 random bytes, base64url-encoded without padding.
 cluster_id() { head -c 16 /dev/urandom | base64 | tr '+/' '-_' | tr -d '='; }
+setting() { sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$1[[:space:]]*=//p" .env | tail -n 1; }
+
+# compose_value KEY prints KEY's value as compose takes it (#177): from the
+# shell if it's set there, even to empty; otherwise from the last line
+# setting it in .env, read as compose reads one (`export`, `=` or `:`,
+# spaces, quotes, a trailing comment, a Windows line ending), as the
+# Makefile's env_setting does.
+compose_value() {
+	eval "shell_set=\${$1+x} shell_value=\${$1:-}"
+	if [ -n "$shell_set" ]; then
+		printf '%s' "$shell_value"
+	elif [ -f .env ]; then
+		env_file_value "$1"
+	fi
+}
+env_file_value() {
+	tr -d '\r' <.env | sed -nE "s/^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*[=:][[:space:]]*//p" | tail -n 1 |
+		sed -E "s/^\"([^\"]*)\".*/\1/;t;s/^'([^']*)'.*/\1/;t;s/[[:space:]]#.*//;s/[[:space:]]+$//"
+}
+
+# What kind of deployment this is (#177): dev, a developer's machine (the
+# default), or shared, which refuses settings only safe on one. A value set
+# in the shell that differs from .env's is refused, as one of the two would
+# be silently ignored by whatever reads the other.
+pulsesync_env=$(compose_value PULSESYNC_ENV)
+if [ -n "${PULSESYNC_ENV+x}" ] && [ -f .env ]; then
+	file_env=$(env_file_value PULSESYNC_ENV)
+	if [ -n "$file_env" ] && [ "$file_env" != "$PULSESYNC_ENV" ]; then
+		echo "init-env.sh: PULSESYNC_ENV is \"$PULSESYNC_ENV\" in your shell but \"$file_env\" in infra/.env; set it in one place (unset PULSESYNC_ENV)" >&2
+		exit 1
+	fi
+fi
+pulsesync_env=${pulsesync_env:-dev}
+case $pulsesync_env in
+dev | shared) ;;
+*)
+	echo "init-env.sh: PULSESYNC_ENV must be dev or shared, not \"$pulsesync_env\"" >&2
+	exit 1
+	;;
+esac
+# generated KEY: whether KEY gets a generated value. In a shared deployment,
+# never the integration tests' Kafka password, as that user can write forged
+# telemetry and alerts (#103), nor Kafka UI's, which doesn't run there.
+generated() {
+	[ "$pulsesync_env" != shared ] && return 0
+	case $1 in KAFKA_TESTS_PASSWORD | KAFKA_UI_PASSWORD) return 1 ;; esac
+}
 
 if [ -f .env ]; then
 	chmod 600 .env
@@ -24,6 +71,7 @@ if [ -f .env ]; then
 		case "$line" in
 		*=generate)
 			key=${line%=*}
+			generated "$key" || continue
 			# Also recognise `export KEY=` and leading spaces, which compose
 			# accepts, so an existing value is never shadowed by a new one.
 			if ! grep -Eq "^[[:space:]]*(export[[:space:]]+)?$key[[:space:]]*=" .env; then
@@ -46,13 +94,40 @@ else
 		while IFS= read -r line; do
 			case "$line" in
 			*=generate-kafka) echo "${line%=*}=$(cluster_id)" ;;
-			*=generate) echo "${line%=*}=$(secret)" ;;
+			*=generate)
+				if generated "${line%=*}"; then
+					echo "${line%=*}=$(secret)"
+				else
+					echo "${line%=*}="
+				fi
+				;;
+			PULSESYNC_ENV=*) echo "PULSESYNC_ENV=$pulsesync_env" ;;
 			*) echo "$line" ;;
 			esac
 		done <.env.example >.env.tmp
 		mv .env.tmp .env
 	)
 	echo "Created infra/.env with generated credentials."
+fi
+
+# A shared deployment refuses the integration tests' Kafka user, which can
+# write forged telemetry and alerts, and Kafka UI's, which can read every
+# topic (#177): here, so `make up` stops before Kafka starts, as well as in
+# kafka-init.
+# Elsewhere Kafka UI's user is created, so it needs a password: an empty one
+# (as a .env switched back from shared has) would remove the user and leave
+# the UI unable to log in.
+if [ "$pulsesync_env" = dev ] && [ -z "$(compose_value KAFKA_UI_PASSWORD)" ]; then
+	echo "init-env.sh: KAFKA_UI_PASSWORD is empty; Kafka UI's Kafka user needs one where PULSESYNC_ENV is dev. Delete its line from infra/.env and run make up again to generate one." >&2
+	exit 1
+fi
+if [ "$pulsesync_env" = shared ]; then
+	for key in KAFKA_TESTS_PASSWORD KAFKA_UI_PASSWORD; do
+		if [ -n "$(compose_value "$key")" ]; then
+			echo "init-env.sh: PULSESYNC_ENV is shared, so $key must be empty (in infra/.env and in your shell): its Kafka user is for a developer's machine only. Set $key= in infra/.env; kafka-init then removes the user." >&2
+			exit 1
+		fi
+	done
 fi
 
 # TLS certificates, for Kafka (#79) and for Redis and its Sentinels (#139,
@@ -69,7 +144,6 @@ fi
 # nodes share. Each Redis host has its own key and certificate (#158), with
 # a copy of the CA, in <dir>/<host>/: ca.pem, redis.crt and redis.key, as
 # Redis reads them. Each container mounts only its own directory.
-setting() { sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$1[[:space:]]*=//p" .env | tail -n 1; }
 # names prints the comma-separated names in $1 one per line, sorted, without
 # spaces, quotes or a Windows line ending's CR, so two lists compare equal
 # however they're written.
@@ -277,7 +351,7 @@ redis_secret_hash() {
 		exit 1
 	fi
 	command -v openssl >/dev/null || {
-		echo "init-env.sh: openssl is needed to hash the Redis passwords" >&2
+		echo "init-env.sh: openssl is needed to hash the passwords" >&2
 		exit 1
 	}
 	printf '%s' "$v" | openssl dgst -sha256 -r | cut -d ' ' -f 1
@@ -290,6 +364,10 @@ h_sentinel=$(redis_secret_hash REDIS_SENTINEL_PASSWORD)
 h_peer=$(redis_secret_hash REDIS_SENTINEL_PEER_PASSWORD)
 h_healthcheck=$(redis_secret_hash REDIS_HEALTHCHECK_PASSWORD)
 h_tls_key=$(redis_secret_hash REDIS_TLS_KEY_PASSWORD)
+# Kafka's admin password, checked the same way: it's written into the
+# brokers' login settings unquoted, and its hash goes in infra/.env (below),
+# where the nodes set it, so a changed password recreates them (#177).
+h_kafka_admin=$(redis_secret_hash KAFKA_ADMIN_PASSWORD)
 certs kafka-tls kafka Kafka DNS:kafka-1,DNS:kafka-2,DNS:kafka-3 \
 	KAFKA_TLS_SANS DNS:localhost,IP:127.0.0.1 KAFKA_TLS_KEY_PASSWORD
 # A key and certificate per Redis server and Sentinel (#158). Only the two
@@ -353,11 +431,11 @@ h_pg_ca=$(openssl dgst -sha256 -r <pg-tls/ca.pem | cut -d ' ' -f 1)
 # Compose takes a variable set in the shell over infra/.env, so an exported
 # hash (from `set -a; . infra/.env`, say) would keep containers on a CA
 # that's since been replaced: refuse one that differs.
-for kv in "REDIS_TLS_CA_SHA256=$h_ca" "POSTGRES_TLS_CA_SHA256=$h_pg_ca"; do
+for kv in "REDIS_TLS_CA_SHA256=$h_ca" "POSTGRES_TLS_CA_SHA256=$h_pg_ca" "KAFKA_ADMIN_PASSWORD_SHA256=$h_kafka_admin"; do
 	k=${kv%%=*}
 	eval "shell_set=\${$k+x} shell_value=\${$k:-}"
 	if [ -n "$shell_set" ] && [ "$shell_value" != "${kv#*=}" ]; then
-		echo "init-env.sh: $k is set in your shell and isn't the CA's current hash; compose would use the shell's. Unset it (unset $k)" >&2
+		echo "init-env.sh: $k is set in your shell and isn't its current value; compose would use the shell's. Unset it (unset $k)" >&2
 		exit 1
 	fi
 done
@@ -371,13 +449,14 @@ done
 	trap 'rm -f .env.tmp; exit 130' INT TERM HUP
 	# grep exits 1 when it selects no line (an .env holding only these), 2 on
 	# an error, which must stop this rather than lose the rest of .env.
-	{ grep -Ev '^[[:space:]]*(export[[:space:]]+)?(REDIS|POSTGRES)_TLS_CA_SHA256[[:space:]]*[=:]|^# The CAs. hashes, set by init-env.sh' .env || [ $? -eq 1 ]; } >.env.tmp
+	{ grep -Ev '^[[:space:]]*(export[[:space:]]+)?((REDIS|POSTGRES)_TLS_CA|KAFKA_ADMIN_PASSWORD)_SHA256[[:space:]]*[=:]|^# The CAs. hashes, set by init-env.sh|^# The CAs. and Kafka admin.s password.s hashes, set by init-env.sh' .env || [ $? -eq 1 ]; } >.env.tmp
 	# Don't join the new lines onto a last line with no newline.
 	[ ! -s .env.tmp ] || [ -z "$(tail -c 1 .env.tmp)" ] || echo >>.env.tmp
 	printf '%s\n' \
-		"# The CAs' hashes, set by init-env.sh on every run (#167); don't edit." \
+		"# The CAs' and Kafka admin's password's hashes, set by init-env.sh on every run (#167, #177); don't edit." \
 		"REDIS_TLS_CA_SHA256=$h_ca" \
-		"POSTGRES_TLS_CA_SHA256=$h_pg_ca" >>.env.tmp
+		"POSTGRES_TLS_CA_SHA256=$h_pg_ca" \
+		"KAFKA_ADMIN_PASSWORD_SHA256=$h_kafka_admin" >>.env.tmp
 	if cmp -s .env.tmp .env; then
 		rm -f .env.tmp
 	else

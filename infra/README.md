@@ -55,7 +55,7 @@ docker compose -f infra/docker-compose.yml --profile debug up -d --wait kafka-ui
 docker compose -f infra/docker-compose.yml --profile debug rm -sf kafka-ui
 ```
 
-Never start it in a shared environment. Compose also turns the profile on whenever `COMPOSE_PROFILES` includes `debug` or `*`, so don't set that in your shell or in `infra/.env`: every `make up` would then start the UI. A stack started before the UI became opt-in keeps its running container until `make down`.
+Never start it in a shared environment: where `PULSESYNC_ENV` is `shared` (see [Shared deployments](#shared-deployments)), it refuses to: its entrypoint exits with an error unless `PULSESYNC_ENV` is `dev`, however it's started, and there `KAFKA_UI_PASSWORD` must be empty, so `kafka-init` removes its Kafka user. Compose also turns the profile on whenever `COMPOSE_PROFILES` includes `debug` or `*`, so don't set that in your shell or in `infra/.env`: every `make up` would then start the UI. A stack started before the UI became opt-in keeps its running container until `make down`.
 
 The Kong image has no `curl`, so query its admin API with OpenResty, e.g. to list the loaded routes:
 
@@ -65,6 +65,15 @@ docker compose -f infra/docker-compose.yml exec kong resty -e \
 ```
 
 That asks the first Kong instance; add `--index 2` after `exec` for the second. Both load the same `kong.yml`.
+
+## Shared deployments
+
+`PULSESYNC_ENV` in `infra/.env` says what kind of deployment this is (#177): `dev` (the default), a developer's machine, or `shared`, any other, such as the GCP deployment (#15). `shared` refuses settings that are only safe on a developer's machine:
+
+- **No integration-tests or Kafka UI Kafka users.** `init-env.sh` never generates `KAFKA_TESTS_PASSWORD` or `KAFKA_UI_PASSWORD`, and if either is set (in `infra/.env` or the shell), `make up` stops before starting Kafka and says why; `kafka-init` refuses them too. With both empty, `kafka-init` removes the two users and their ACLs. `integration-tests` can write forged telemetry and alerts, and `kafka-ui` can read every topic, which matters all the more once #176 publishes Kafka on the VPC. `make test-integration` and the failover tests need `integration-tests`, so they can't run there.
+- **No Kafka UI** (profile `debug`; see [Kafka UI](#kafka-ui)): its entrypoint refuses to start unless `PULSESYNC_ENV` is `dev`, however it's started (`--no-deps` and `run` included).
+
+Set it before the first `make up`: `PULSESYNC_ENV=shared sh infra/init-env.sh` creates `infra/.env` with it, and with `KAFKA_TESTS_PASSWORD` and `KAFKA_UI_PASSWORD` empty. On an existing `.env`, set `PULSESYNC_ENV=shared`, `KAFKA_TESTS_PASSWORD=` and `KAFKA_UI_PASSWORD=` there, then `make up`, which removes the two users. To switch a `.env` back to `dev`, set `PULSESYNC_ENV=dev` and delete the `KAFKA_UI_PASSWORD` line (and `KAFKA_TESTS_PASSWORD`'s, to run the integration tests), so `make up` generates them: in `dev` an empty `KAFKA_UI_PASSWORD` is refused, as Kafka UI's user needs one. `init-env.sh` reads `infra/.env` as compose does, and refuses a `PULSESYNC_ENV` set in the shell that differs from the file's, as compose would use the shell's and other tools the file's. `KAFKA_BENCH_PASSWORD` stays allowed: the simulator's VM needs it for the benchmarks' alert recorder. In both modes, admin's Kafka password reaches the nodes as a compose secret, not in their environment (see [Kafka security](#kafka-security)).
 
 ## Kong
 
@@ -624,30 +633,20 @@ Kafka turns away any client without a valid user and password, and each service'
 - **`init.sh` is the whole list (#103).** On every `make up`, `kafka-init` adds what `init.sh` lists, then removes every SCRAM user and every ALLOW ACL on the broker that it doesn't list, printing each one (`Removed Kafka user …`, `Removed Kafka ACL: …`). DENY ACLs added by hand are kept (`Kept Kafka ACL: …`), since they only take access away, e.g. to block a leaked user at once. So to retire a user or take away an ACL, delete it from `init.sh` and run `make up`. Anything added by hand with `kafka-configs.sh` or `kafka-acls.sh` is removed the same way: add it to `init.sh` instead. If the broker's listing doesn't show everything `init.sh` just set, `kafka-init` stops before removing anything; if it finds an ACL it can't remove, it removes the rest and then fails.
 - **Passwords from files.** Instead of the variables in `infra/.env`, each password can come from a file, such as a Docker secret or one written from a secret manager, so it isn't in the container's environment (`docker inspect`, `/proc/<pid>/environ`). `make up` keeps using the variables. A file holds only the password; the services and `kafka-init` ignore a trailing newline, the broker doesn't, so write it with `printf '%s'`.
   - **Services:** `KAFKA_SASL_PASSWORD_FILE`, with `KAFKA_SASL_PASSWORD` set to empty (compose sets it; setting both is an error).
-  - **`kafka-init`:** `<NAME>_FILE` for each password `<NAME>` it reads, with `<NAME>` set to empty, e.g. `KAFKA_INGEST_PASSWORD_FILE`, and `PULSESYNC_ADMIN_PASSWORD_FILE` for admin's. A password that isn't letters and digits only is refused.
-  - **The broker:** Kafka's own config provider reads admin's password from a file named after it in a directory. Set `KAFKA_CONFIG_PROVIDERS: dir` and `KAFKA_CONFIG_PROVIDERS_DIR_CLASS: org.apache.kafka.common.config.provider.DirectoryConfigProvider`, and in both `KAFKA_LISTENER_NAME_BROKER_PLAIN_SASL_JAAS_CONFIG` and `KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG` replace both passwords with `$${dir:/run/secrets:kafka_admin_password}` (`$$` keeps compose from reading it as a variable). `KAFKA_SSL_KEY_PASSWORD` can be read the same way. For the healthcheck, set `PULSESYNC_ADMIN_PASSWORD_FILE: /run/secrets/kafka_admin_password` and `PULSESYNC_ADMIN_PASSWORD` to empty.
+  - **`kafka-init`:** `<NAME>_FILE` for each password `<NAME>` it reads, with `<NAME>` set to empty, e.g. `KAFKA_INGEST_PASSWORD_FILE` (admin's comes from its secret, below). A password that isn't letters and digits only is refused.
+  - **The brokers and `admin.properties`** already read admin's password from a file, always (#177): compose gives the nodes and `kafka-init` the secret `kafka_admin_password`, from `KAFKA_ADMIN_PASSWORD`, at `/run/secrets/kafka_admin_password`, and Kafka's `DirectoryConfigProvider` reads it there (in the nodes' login settings, and in `admin.properties`, which `kafka-init`, the healthcheck and the admin tools use). So admin's password is in no container's environment. `DirectoryConfigProvider` may only read files in `/run/secrets` (`allowed.paths`). As compose doesn't recreate a container whose secret alone changed, `init-env.sh` also keeps the password's SHA-256 in `infra/.env` (`KAFKA_ADMIN_PASSWORD_SHA256`), which the nodes set, so a changed password recreates all three on the next `make up` (Kafka is unavailable for a minute while they restart). The password must be letters and digits, at least 24 of them, as the hash is visible to `docker inspect`. To take it from a file on the host instead of `infra/.env`, redefine the secret, with `!override`, as compose otherwise merges it with the base file's `environment:` and refuses the two together. Keep `KAFKA_ADMIN_PASSWORD` in `infra/.env` the same as the file then: its hash is what recreates the nodes when it changes. `KAFKA_SSL_KEY_PASSWORD` can be read the same way, with `KAFKA_SSL_KEY_PASSWORD: $${dir:/run/secrets:<secret>}` (`$$` keeps compose from reading it as a variable).
 
-  `docker-compose.yml` passes the variables, so switch with an override file that mounts the secrets and blanks the variables, e.g. `docker compose -f infra/docker-compose.yml -f secrets.yml up`, with in `secrets.yml` (`kafka-1` and ingest shown; `kafka-2` and `kafka-3` need the same as `kafka-1`, and the other services and their `kafka-init` settings follow the same pattern):
+  `docker-compose.yml` passes the services' passwords as variables, so switch with an override file that mounts the secrets and blanks the variables, e.g. `docker compose -f infra/docker-compose.yml -f secrets.yml up`, with in `secrets.yml` (ingest shown; the other services and their `kafka-init` settings follow the same pattern):
 
   ```yaml
   secrets:
-    kafka_admin_password: {file: /srv/pulsesync/secrets/kafka_admin_password}
+    kafka_admin_password: !override
+      file: /srv/pulsesync/secrets/kafka_admin_password
     kafka_ingest_password: {file: /srv/pulsesync/secrets/kafka_ingest_password}
   services:
-    kafka-1:
-      secrets: [kafka_admin_password]
-      environment:
-        KAFKA_CONFIG_PROVIDERS: dir
-        KAFKA_CONFIG_PROVIDERS_DIR_CLASS: org.apache.kafka.common.config.provider.DirectoryConfigProvider
-        KAFKA_LISTENER_NAME_BROKER_PLAIN_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="$${dir:/run/secrets:kafka_admin_password}" user_admin="$${dir:/run/secrets:kafka_admin_password}";
-        KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="$${dir:/run/secrets:kafka_admin_password}" user_admin="$${dir:/run/secrets:kafka_admin_password}";
-        PULSESYNC_ADMIN_PASSWORD: ""
-        PULSESYNC_ADMIN_PASSWORD_FILE: /run/secrets/kafka_admin_password
     kafka-init:
       secrets: [kafka_admin_password, kafka_ingest_password]
       environment:
-        PULSESYNC_ADMIN_PASSWORD: ""
-        PULSESYNC_ADMIN_PASSWORD_FILE: /run/secrets/kafka_admin_password
         KAFKA_INGEST_PASSWORD: ""
         KAFKA_INGEST_PASSWORD_FILE: /run/secrets/kafka_ingest_password
     ingest:
@@ -657,10 +656,10 @@ Kafka turns away any client without a valid user and password, and each service'
         KAFKA_SASL_PASSWORD_FILE: /run/secrets/kafka_ingest_password
   ```
 
-  Compose still checks the base file's required variables (`${KAFKA_ADMIN_PASSWORD:?}` etc.) even where the override replaces their values, so set each to a placeholder such as `unused` instead of the password; every container that would get it must then be overridden as above. A `file:` secret keeps the file's own owner and mode, so give it to the user of the containers that read it, mode `0400` or `0440` with a group, never world-readable: uid 65532 (`nonroot`) for the services, the Kafka image's user (`docker compose exec kafka-1 id -u`) for the brokers and `kafka-init`. A secret can also come from a variable (`{environment: KAFKA_ADMIN_PASSWORD}`), which keeps it out of the containers' environment but not out of the host's.
+  Compose still checks the base file's required variables (`${KAFKA_INGEST_PASSWORD:?}` etc.) even where the override replaces their values, so set each to a placeholder such as `unused` instead of the password; every container that would get it must then be overridden as above. A `file:` secret keeps the file's own owner and mode, so give it to the user of the containers that read it, mode `0400` or `0440` with a group, never world-readable: uid 65532 (`nonroot`) for the services, the Kafka image's user (`docker compose exec kafka-1 id -u`) for the brokers and `kafka-init`. A secret can also come from a variable (`{environment: KAFKA_ADMIN_PASSWORD}`), which keeps it out of the containers' environment but not out of the host's.
 - **TLS is required of every client.** The services won't start without `KAFKA_TLS_CA_FILE`, so they never fall back to trusting any public CA for the broker's name (#103).
 - **Running a service on the host**, e.g. `go run ./cmd/persist`, set `KAFKA_BROKERS=localhost:9094,localhost:9096,localhost:9097`, `KAFKA_TLS_CA_FILE=infra/kafka-tls/ca.pem`, `KAFKA_SASL_USERNAME=persist` and `KAFKA_SASL_PASSWORD` to `KAFKA_PERSIST_PASSWORD` from `infra/.env`.
-- **Integration tests** connect as `integration-tests`, which may write to the real topics, and they write test data there. Only run `make test-integration` against a local stack, never a shared one, and leave `KAFKA_TESTS_PASSWORD` empty in a shared deployment's settings, so the user isn't created there (an existing one is removed).
+- **Integration tests** connect as `integration-tests`, which may write to the real topics, and they write test data there. Only run `make test-integration` against a local stack, never a shared one. A shared deployment sets `PULSESYNC_ENV=shared` (see [Shared deployments](#shared-deployments)), which refuses a `KAFKA_TESTS_PASSWORD`, so the user isn't created there (an existing one is removed).
 - **Benchmarks** (pulsesync-sim-bench) record alerts from the host as `bench`, on `EXTERNAL`, with `KAFKA_BENCH_PASSWORD` from `infra/.env` and the CA `infra/kafka-tls/ca.pem`. The user is opt-in: `make up` doesn't generate its password, so set `KAFKA_BENCH_PASSWORD` to a random value of letters and digits (e.g. `openssl rand -hex 16`) and run `make up` only where benchmarks run. The integration tests skip their `bench` checks while it's empty.
 - **Admin tools.** Kafka's command-line tools in any node's container (e.g. `kafka-1`) connect as `admin` with `--bootstrap-server kafka-1:9095,kafka-2:9095,kafka-3:9095 --command-config /etc/kafka/pulsesync/admin.properties`, e.g. `kafka-acls.sh ... --list`.
 
