@@ -185,6 +185,7 @@ func (s *stack) pickDevices(t *testing.T, n int) {
 	if partitions == 0 {
 		t.Fatalf("topic %s has no partitions: %v", telemetryTopic, md.Topics[telemetryTopic].Err)
 	}
+	stacktest.RequirePostgresCA(t)
 	// Never printed: it carries the password.
 	dsn := stacktest.PostgresDSN(s.env, s.setting("POSTGRES_USER"), s.setting("POSTGRES_PASSWORD"), s.setting("POSTGRES_DB"))
 	db, err := pgx.Connect(t.Context(), dsn)

@@ -1,11 +1,20 @@
 package stacktest
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"maps"
+	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -131,8 +140,13 @@ func TestPostgresDSN(t *testing.T) {
 	if err := os.Unsetenv("POSTGRES_2_HOST_PORT"); err != nil {
 		t.Fatal(err)
 	}
+	// pgx reads the CA file when it parses the URL, so it must be a real one.
+	caFile := filepath.Join(t.TempDir(), "ca dir.pem")
+	writeTestCA(t, caFile)
+	t.Setenv("POSTGRES_TEST_CA_FILE", caFile)
 	got := PostgresDSN(map[string]string{"POSTGRES_HOST_PORT": "15432"}, "u", "p@ss", "db")
-	want := "postgres://u:p%40ss@127.0.0.1:15432,127.0.0.1:5433/db?sslmode=disable&target_session_attrs=read-write&connect_timeout=5"
+	want := "postgres://u:p%40ss@127.0.0.1:15432,127.0.0.1:5433/db?connect_timeout=5&sslmode=verify-full&sslrootcert=" +
+		strings.ReplaceAll(url.QueryEscape(caFile), "+", "%20") + "&target_session_attrs=read-write"
 	if got != want {
 		t.Errorf("PostgresDSN = %q, want %q", got, want)
 	}
@@ -142,5 +156,39 @@ func TestPostgresDSN(t *testing.T) {
 	}
 	if cfg.Port != 15432 || len(cfg.Fallbacks) != 1 || cfg.Fallbacks[0].Port != 5433 || cfg.Password != "p@ss" {
 		t.Errorf("pgx reads host %s:%d with fallbacks %v", cfg.Host, cfg.Port, cfg.Fallbacks)
+	}
+	// verify-full: TLS required, and the certificate checked for the host.
+	if cfg.TLSConfig == nil || cfg.TLSConfig.ServerName != "127.0.0.1" || cfg.TLSConfig.InsecureSkipVerify && cfg.TLSConfig.VerifyPeerCertificate == nil {
+		t.Errorf("pgx's TLS config is %+v, want verify-full for 127.0.0.1", cfg.TLSConfig)
+	}
+	for _, fb := range cfg.Fallbacks {
+		if fb.TLSConfig == nil {
+			t.Errorf("fallback %s:%d would connect without TLS", fb.Host, fb.Port)
+		}
+	}
+}
+
+// writeTestCA writes a self-signed CA certificate to path.
+func writeTestCA(t *testing.T, path string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

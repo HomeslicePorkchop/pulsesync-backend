@@ -3,8 +3,9 @@
 # "generate" placeholder with a random value. An existing file is kept, its
 # permissions are tightened, and any generated setting added to .env.example
 # since it was created is appended with a new random value. Then creates the
-# TLS certificates for Kafka in kafka-tls/ (#79) and for Redis in redis-tls/
-# (#139) if they're missing or about to expire.
+# TLS certificates for Kafka in kafka-tls/ (#79), for Redis in redis-tls/
+# (#139) and for TimescaleDB in pg-tls/ (#167) if they're missing or about to
+# expire.
 #
 # The data volumes remember the credentials and Kafka cluster ID they were
 # created with, so if you delete .env, wipe the volumes too (see README.md).
@@ -296,9 +297,16 @@ certs kafka-tls kafka Kafka DNS:kafka-1,DNS:kafka-2,DNS:kafka-3 \
 # REDIS_TLS_SANS's names.
 certs redis-tls redis Redis "" REDIS_TLS_SANS DNS:localhost,IP:127.0.0.1 REDIS_TLS_KEY_PASSWORD \
 	"redis redis-replica redis-sentinel-1 redis-sentinel-2 redis-sentinel-3" "redis redis-replica"
+# A key and certificate per TimescaleDB node (#167). Both are published, so
+# both get POSTGRES_TLS_SANS's names. The key's password is checked as the
+# Redis ones are: the keys are encrypted with it as written here, and compose
+# gives the nodes it (as a secret) as it reads it, so the two must agree.
+_pg_tls_key_hash=$(redis_secret_hash POSTGRES_TLS_KEY_PASSWORD)
+certs pg-tls postgres TimescaleDB "" POSTGRES_TLS_SANS DNS:localhost,IP:127.0.0.1 POSTGRES_TLS_KEY_PASSWORD \
+	"timescaledb-1 timescaledb-2" "timescaledb-1 timescaledb-2"
 
-# The hash of the CA's file, in its own file: everything that trusts the
-# Redis CA loads it (the Redis containers and the services), so new
+# The hash of the CA's file, in its own file, which the Redis servers and
+# Sentinels load (the services get it from infra/.env, below), so new
 # certificates make `make up` recreate them all. A container keeps the files
 # it was started with, even once they're replaced on the host, and a
 # restarted one could then no longer mount its directory.
@@ -320,6 +328,62 @@ h_ca=$(openssl dgst -sha256 -r <redis-tls/ca.pem | cut -d ' ' -f 1)
 chmod 644 "$tmp/ca.env"
 mv "$tmp/users.env" redis-tls/users.env
 mv "$tmp/ca.env" redis-tls/ca.env
+
+# The TimescaleDB CA (#167), alone in pg-tls/ca/, which the services mount
+# as a directory, so they see a new one when they next start (a mounted
+# file would stay the one they started with). Staged in that directory, so
+# the rename that puts it in place can't leave a half-written file.
+mkdir -p pg-tls/ca
+cp pg-tls/ca.pem pg-tls/ca/.ca.pem.tmp
+chmod 644 pg-tls/ca/.ca.pem.tmp
+mv pg-tls/ca/.ca.pem.tmp pg-tls/ca/ca.pem
+# The hash file the services loaded before (#167), in a pg-tls/ from before.
+rm -f pg-tls/ca.env
+
+# The CAs' hashes, in infra/.env, which compose reads for interpolation: the
+# services, and the TimescaleDB nodes, set them in their environment
+# (${REDIS_TLS_CA_SHA256}, ${POSTGRES_TLS_CA_SHA256}), so new certificates
+# change their configuration and `make up` recreates them, and a container
+# never keeps trusting a CA that's been replaced. Not as an env_file, as the
+# Redis containers load ca.env: compose before 5.5 leaves env_file out of
+# `config --hash` (docker/compose#14002), so infra/redeploy.sh would take
+# every copy of a service with one for out of date (#167). Rewritten on
+# every run; the lines are init-env.sh's, not to be edited.
+h_pg_ca=$(openssl dgst -sha256 -r <pg-tls/ca.pem | cut -d ' ' -f 1)
+# Compose takes a variable set in the shell over infra/.env, so an exported
+# hash (from `set -a; . infra/.env`, say) would keep containers on a CA
+# that's since been replaced: refuse one that differs.
+for kv in "REDIS_TLS_CA_SHA256=$h_ca" "POSTGRES_TLS_CA_SHA256=$h_pg_ca"; do
+	k=${kv%%=*}
+	eval "shell_set=\${$k+x} shell_value=\${$k:-}"
+	if [ -n "$shell_set" ] && [ "$shell_value" != "${kv#*=}" ]; then
+		echo "init-env.sh: $k is set in your shell and isn't the CA's current hash; compose would use the shell's. Unset it (unset $k)" >&2
+		exit 1
+	fi
+done
+# Written next to .env and renamed over it, so it's never half-written: a
+# rename within one filesystem is atomic, unlike a move from $tmp, which may
+# be on another.
+(
+	umask 077
+	# dash doesn't run EXIT traps when killed by a signal, so trap those too.
+	trap 'rm -f .env.tmp' EXIT
+	trap 'rm -f .env.tmp; exit 130' INT TERM HUP
+	# grep exits 1 when it selects no line (an .env holding only these), 2 on
+	# an error, which must stop this rather than lose the rest of .env.
+	{ grep -Ev '^[[:space:]]*(export[[:space:]]+)?(REDIS|POSTGRES)_TLS_CA_SHA256[[:space:]]*[=:]|^# The CAs. hashes, set by init-env.sh' .env || [ $? -eq 1 ]; } >.env.tmp
+	# Don't join the new lines onto a last line with no newline.
+	[ ! -s .env.tmp ] || [ -z "$(tail -c 1 .env.tmp)" ] || echo >>.env.tmp
+	printf '%s\n' \
+		"# The CAs' hashes, set by init-env.sh on every run (#167); don't edit." \
+		"REDIS_TLS_CA_SHA256=$h_ca" \
+		"POSTGRES_TLS_CA_SHA256=$h_pg_ca" >>.env.tmp
+	if cmp -s .env.tmp .env; then
+		rm -f .env.tmp
+	else
+		mv .env.tmp .env
+	fi
+)
 
 # A running server still serves the old certificate, which the new CA doesn't
 # trust, so stop here rather than let `make up` fail on a healthcheck.

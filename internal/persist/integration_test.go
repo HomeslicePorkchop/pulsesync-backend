@@ -34,9 +34,14 @@ import (
 type stack struct {
 	brokers []string
 	// auth connects to Kafka as the integration tests' user.
-	auth    []kgo.Opt
-	kafka   *kgo.Client
-	db      *pgxpool.Pool
+	auth  []kgo.Opt
+	kafka *kgo.Client
+	db    *pgxpool.Pool
+	// svcDB logs in as persist's own user, with only its privileges
+	// (#167), for the service's code the tests run, so a grant missing from
+	// infra/timescaledb/db-init.sh fails them; db is the superuser's, for
+	// the tests' own fixtures and checks.
+	svcDB   *pgxpool.Pool
 	promURL string
 	// env is infra/.env.
 	env map[string]string
@@ -60,6 +65,7 @@ func integrationStack(t *testing.T) stack {
 		}
 		return def
 	}
+	stacktest.RequirePostgresCA(t)
 	// Never printed: it carries the password.
 	dsn := stacktest.PostgresDSN(env, setting("POSTGRES_USER", ""), setting("POSTGRES_PASSWORD", ""), setting("POSTGRES_DB", ""))
 	db, err := pgxpool.New(t.Context(), dsn)
@@ -67,13 +73,18 @@ func integrationStack(t *testing.T) stack {
 		t.Fatal("connect to TimescaleDB failed")
 	}
 	t.Cleanup(db.Close)
+	svcDB, err := pgxpool.New(t.Context(), stacktest.PostgresDSN(env, "pulsesync_persist", setting("POSTGRES_PERSIST_PASSWORD", ""), setting("POSTGRES_DB", "")))
+	if err != nil {
+		t.Fatal("connect to TimescaleDB as pulsesync_persist failed")
+	}
+	t.Cleanup(svcDB.Close)
 	auth := kafkaauthtest.Tests(t, env)
 	kafka, err := kgo.NewClient(append(auth, kgo.SeedBrokers(strings.Split(brokers, ",")...), kgo.DefaultProduceTopic(Topic))...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(kafka.Close)
-	s := stack{brokers: strings.Split(brokers, ","), auth: auth, kafka: kafka, db: db, promURL: promURL, env: env}
+	s := stack{brokers: strings.Split(brokers, ","), auth: auth, kafka: kafka, db: db, svcDB: svcDB, promURL: promURL, env: env}
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		// Every instance Prometheus knows of answered its last scrape.
@@ -199,7 +210,7 @@ func TestIntegrationShutdownLeavesTheGroup(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = kadm.NewClient(s.kafka).DeleteGroup(context.Background(), group)
 	})
-	c := &consumer[*batch]{kafka: cl, newBatch: func() *batch { return &batch{maxSkew: 5 * time.Minute} }, insert: insertWith(s.db),
+	c := &consumer[*batch]{kafka: cl, newBatch: func() *batch { return &batch{maxSkew: 5 * time.Minute} }, insert: insertWith(s.svcDB),
 		batchSize: 100, now: time.Now, m: newMetrics().telemetry, log: slog.New(slog.DiscardHandler)}
 
 	ctx, cancel := context.WithCancel(t.Context())

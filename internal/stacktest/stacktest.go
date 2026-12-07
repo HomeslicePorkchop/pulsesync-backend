@@ -25,18 +25,40 @@ func HostPort(env map[string]string, key, def string) string {
 	return cmp.Or(v, def)
 }
 
+// RequirePostgresCA skips t unless POSTGRES_TEST_CA_FILE names the CA of
+// TimescaleDB's TLS certificates, which PostgresDSN needs: `make
+// test-integration` sets it (#167). Without it, a test would fail checking
+// the nodes' certificates against the system's CAs.
+func RequirePostgresCA(t testing.TB) {
+	t.Helper()
+	if os.Getenv("POSTGRES_TEST_CA_FILE") == "" {
+		t.Skip("POSTGRES_TEST_CA_FILE isn't set: this test needs TimescaleDB's CA from `make up` (infra/pg-tls/ca.pem); run it with make")
+	}
+}
+
 // PostgresDSN returns the URL the tests reach TimescaleDB's primary at as
 // user, on database db (#140): both nodes' host ports (POSTGRES_HOST_PORT and
 // POSTGRES_2_HOST_PORT, as HostPort finds them), with
 // target_session_attrs=read-write, so pgx connects to whichever node is the
-// primary. It carries the password: never print it.
+// primary. Over TLS, checking the node's certificate (for 127.0.0.1) against
+// the CA in POSTGRES_TEST_CA_FILE, which `make test-integration` sets (#167):
+// the nodes refuse connections without TLS. It carries the password: never
+// print it.
 func PostgresDSN(env map[string]string, user, password, db string) string {
+	q := url.Values{
+		"sslmode":              {"verify-full"},
+		"sslrootcert":          {os.Getenv("POSTGRES_TEST_CA_FILE")},
+		"target_session_attrs": {"read-write"},
+		"connect_timeout":      {"5"},
+	}
 	return (&url.URL{
-		Scheme:   "postgres",
-		User:     url.UserPassword(user, password),
-		Host:     "127.0.0.1:" + HostPort(env, "POSTGRES_HOST_PORT", "5432") + ",127.0.0.1:" + HostPort(env, "POSTGRES_2_HOST_PORT", "5433"),
-		Path:     db,
-		RawQuery: "sslmode=disable&target_session_attrs=read-write&connect_timeout=5",
+		Scheme: "postgres",
+		User:   url.UserPassword(user, password),
+		Host:   "127.0.0.1:" + HostPort(env, "POSTGRES_HOST_PORT", "5432") + ",127.0.0.1:" + HostPort(env, "POSTGRES_2_HOST_PORT", "5433"),
+		Path:   db,
+		// pgx doesn't read "+" as a space, as Encode writes one (in a CA
+		// file's path, say), so spaces are written as %20.
+		RawQuery: strings.ReplaceAll(q.Encode(), "+", "%20"),
 	}).String()
 }
 

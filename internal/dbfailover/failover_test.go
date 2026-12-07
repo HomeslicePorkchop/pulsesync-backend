@@ -105,6 +105,7 @@ func failoverStack(t *testing.T) *stack {
 	if s.setting("SIM_FLEET_API_KEY") == "" {
 		t.Fatalf("%s has no SIM_FLEET_API_KEY; run `make up`", envFile)
 	}
+	stacktest.RequirePostgresCA(t)
 	// Never printed: it carries the password.
 	s.dsn = stacktest.PostgresDSN(s.env, s.setting("POSTGRES_USER"), s.setting("POSTGRES_PASSWORD"), s.setting("POSTGRES_DB"))
 	// infra/.env is next to the compose file.

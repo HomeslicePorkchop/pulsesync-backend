@@ -168,7 +168,7 @@ func TestIntegrationReceiptsJoinHops(t *testing.T) {
 		_, _ = s.db.Exec(ctx, `DELETE FROM alert_receipts WHERE user_id = $1`, uid)
 		_, _ = s.db.Exec(ctx, `DELETE FROM alert_hops WHERE alert_id = $1`, timed)
 	})
-	st := newStore(s.db)
+	st := newStore(s.apiDB)
 	batch := []Receipt{{AlertID: timed, ReceivedAt: received, Delivery: "foreground"}, {AlertID: untimed, ReceivedAt: received, Delivery: "background"}}
 	stored, err := st.storeReceipts(t.Context(), uid, batch)
 	if err != nil {
