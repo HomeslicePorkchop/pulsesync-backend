@@ -429,16 +429,20 @@ services:
     # Docker on the GCP VMs leaves at 1,024: 4 workers on an e2-standard-4
     # app VM then hold only 4,096 connections, and under a 5,000-device load
     # Google's load balancer opens more, so Kong closes them and the
-    # balancer answers 503 (pulsesync-sim-bench#9). Raised here, with
-    # worker_connections set below to fit within it.
+    # balancer answers 503 (pulsesync-sim-bench#9). Raised here; Kong caps
+    # each worker's own limit at 16,384 unless told otherwise, so that's set
+    # to match below, leaving each worker room beyond its worker_connections
+    # for log files, request body buffers and DNS sockets.
     ulimits:
       nofile: {soft: 65536, hard: 65536}
     environment:
       # DB-less: all routes and plugins come from kong.yml (rendered by render.sh).
       KONG_DATABASE: "off"
-      # Connections per nginx worker (clients and upstreams together); see
-      # ulimits above.
+      # Connections per nginx worker (clients and upstreams together, so
+      # about 8,000 proxied requests), and each worker's open-file limit;
+      # see ulimits above.
       KONG_NGINX_EVENTS_WORKER_CONNECTIONS: "16384"
+      KONG_NGINX_MAIN_WORKER_RLIMIT_NOFILE: "65536"
       SIM_FLEET_API_KEY: ${SIM_FLEET_API_KEY:?}
       INGEST_GATEWAY_KEY: ${INGEST_GATEWAY_KEY:?}
       SIM_FLEET_RATE_LIMIT: ${SIM_FLEET_RATE_LIMIT:-20000}

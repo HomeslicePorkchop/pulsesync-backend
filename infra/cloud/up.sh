@@ -18,10 +18,11 @@
 #      redirected to HTTPS.
 #
 # Safe to re-run: what exists is kept (firewall rules are set again, so a
-# rule changed by hand is put back; a stopped VM is started), and the stack
+# rule changed by hand is put back, as are the NAT's port settings; a
+# stopped VM is started), and the stack
 # is brought up to the current commit, one app VM at a time, each out of the
 # load balancer while it's replaced. CLOUD_DRY_RUN=1 prints what it would
-# create, and the firewall rules it would set again.
+# create, and the firewall rules and NAT settings it would set again.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=infra/cloud/common.sh
