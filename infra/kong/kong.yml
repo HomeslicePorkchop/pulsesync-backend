@@ -177,17 +177,20 @@ upstreams:
         http_path: /healthz
         healthy: {interval: 5, successes: 1}
         unhealthy: {interval: 5, http_failures: 2, tcp_failures: 2, timeouts: 2}
-      # Proxied requests count too, but only connection failures and
-      # timeouts: a 500 or 503 from one request (the API's 503 `busy`, say)
-      # says nothing about the instance. They never put an address back
-      # (successes 0): a request a draining ingest answers after its probes
-      # failed would otherwise do so at once (#138), and the active probe
-      # puts a recovered one back within 5 s. So only a good probe clears
-      # passive failures: two timeouts within one 5 s interval take an
-      # address out, however many requests succeed between them.
+      # Proxied requests count too, but only refused connections: a 500 or
+      # 503 from one request (the API's 503 `busy`, say) says nothing about
+      # the instance, and neither do timeouts, which under heavy load come
+      # from a busy VM rather than a broken copy. Counting them took a VM's
+      # only ingest out for most of a minute after two slow connects, and
+      # every request there got 503 (#190); a copy that has really hung
+      # fails its probes, and the active check takes it out within about
+      # 10 s. Passive checks never put an address back (successes 0): a
+      # request a draining ingest answers after its probes failed would
+      # otherwise do so at once (#138), and the active probe puts a
+      # recovered one back within 5 s.
       passive:
         healthy: {successes: 0}
-        unhealthy: {tcp_failures: 2, timeouts: 2}
+        unhealthy: {tcp_failures: 2, timeouts: 0}
     targets:
       - target: ingest:8081
   - name: api.upstream
