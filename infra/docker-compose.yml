@@ -168,7 +168,7 @@ x-kafka-ready: &kafka-ready
 # etcd, so it survives losing any one etcd node. See the "TimescaleDB
 # failover" section of infra/README.md.
 x-etcd-node: &etcd-node
-  image: quay.io/coreos/etcd:v3.6.17@sha256:316f5d367455f75a327f9dc72f669cbf645651859fa2e272f692a1f2dee6f5c9
+  image: quay.io/coreos/etcd:v3.7.4@sha256:641c8cb2492aedf4c693b20029a56f325f9b18754bb7dc9f6eac22c99786228c
   healthcheck:
     # The image has no shell. Once etcd-init has turned authentication on,
     # etcd refuses anonymous requests, so the check logs in as healthcheck
@@ -1133,7 +1133,7 @@ services:
   # failure itself; in the cloud, Google's load balancer takes its place
   # (#15).
   lb:
-    image: haproxy:3.2-alpine@sha256:6e68cf7542cc9e23f052ce6bf95af9d3373685fe1f766caa58a6620188f34099
+    image: haproxy:3.4-alpine@sha256:ffa84b4c5b27c1d120340a90d2c1f4aa67c0fe4751903863d7253ef6249d4947
     environment:
       # The most connections one client address may hold at once (#138):
       # above the simulator's, which opens one per device (up to 10,000 in
@@ -1179,7 +1179,7 @@ services:
   # it isn't published. See and silence alerts in Grafana (its Alertmanager
   # data source), or with `docker compose exec alertmanager amtool`.
   alertmanager:
-    image: prom/alertmanager:v0.35.0@sha256:e638797febd034838eca8b98cdbd46f951e9bf7f178777aa8669167406a9946c
+    image: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
     # Writes the webhook URL where alertmanager.yml reads it, then starts
     # Alertmanager with these flags.
     entrypoint: ["/bin/sh", "/etc/alertmanager/pulsesync/render.sh"]
