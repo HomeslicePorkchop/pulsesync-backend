@@ -73,7 +73,7 @@ func integrationStack(t *testing.T) stack {
 		t.Fatal("connect to TimescaleDB failed")
 	}
 	t.Cleanup(db.Close)
-	svcDB, err := pgxpool.New(t.Context(), stacktest.PostgresDSN(env, "pulsesync_persist", setting("POSTGRES_PERSIST_PASSWORD", ""), setting("POSTGRES_DB", "")))
+	svcDB, err := pgxpool.New(t.Context(), stacktest.ServicePoolDSN(env, "pulsesync_persist", setting("POSTGRES_PERSIST_PASSWORD", ""), setting("POSTGRES_DB", "")))
 	if err != nil {
 		t.Fatal("connect to TimescaleDB as pulsesync_persist failed")
 	}

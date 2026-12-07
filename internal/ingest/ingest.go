@@ -51,7 +51,16 @@ func Run(ctx context.Context, _ config.Config, log *slog.Logger) error {
 	}
 	m := newMetrics()
 
-	pool, err := pgxpool.New(ctx, string(cfg.DatabaseURL))
+	poolCfg, err := pgxpool.ParseConfig(string(cfg.DatabaseURL))
+	if err != nil {
+		return fmt.Errorf("ingest: database: %w", err)
+	}
+	// Only the device registry's reload queries the database, one query at
+	// a time; the second connection lets a reload start while a timed-out
+	// one is still closing. Fixed, not pgx's default of one per CPU, so it
+	// stays within its user's connection limit (#170).
+	poolCfg.MaxConns = 2
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return fmt.Errorf("ingest: database: %w", err)
 	}

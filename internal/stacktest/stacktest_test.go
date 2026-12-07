@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestHostPort(t *testing.T) {
@@ -165,6 +166,25 @@ func TestPostgresDSN(t *testing.T) {
 		if fb.TLSConfig == nil {
 			t.Errorf("fallback %s:%d would connect without TLS", fb.Host, fb.Port)
 		}
+	}
+}
+
+func TestServicePoolDSN(t *testing.T) {
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	writeTestCA(t, caFile)
+	t.Setenv("POSTGRES_TEST_CA_FILE", caFile)
+	cfg, err := pgxpool.ParseConfig(ServicePoolDSN(map[string]string{}, "u", "p", "db"))
+	if err != nil {
+		t.Fatalf("pgxpool can't parse it: %v", err)
+	}
+	if cfg.MaxConns != 2 {
+		t.Errorf("MaxConns = %d, want 2", cfg.MaxConns)
+	}
+	if _, ok := cfg.ConnConfig.RuntimeParams["pool_max_conns"]; ok {
+		t.Error("pool_max_conns would be sent to the server")
+	}
+	if cfg.ConnConfig.User != "u" || cfg.ConnConfig.TLSConfig == nil {
+		t.Errorf("user %q, TLS %v; want u over TLS", cfg.ConnConfig.User, cfg.ConnConfig.TLSConfig != nil)
 	}
 }
 

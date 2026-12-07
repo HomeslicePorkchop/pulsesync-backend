@@ -57,8 +57,8 @@ bootstrap:
         max_wal_senders: 10
         max_replication_slots: 10
         wal_log_hints: "on"
-        # The workers' LISTEN connection and the services' pools: up to ~30
-        # per service instance.
+        # The services' users may hold 81 in all (their connection limits,
+        # db-init.sh, #170); the rest is for the superuser and Patroni.
         max_connections: 200
   initdb:
     - encoding: UTF8
