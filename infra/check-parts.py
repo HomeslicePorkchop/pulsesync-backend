@@ -4,17 +4,21 @@
 Renders compose.data.yml with compose.data-vm.yml and compose.app.yml with
 compose.app-vm.yml, with documentation addresses for the VMs, and checks:
 
-- the data VM publishes only the data stores the app VMs use, only on
-  DATA_BIND_IP, and only Prometheus and Grafana on 127.0.0.1 (an allowlist,
-  so a newly published service fails until it's added here);
+- the data VM publishes only the data stores the app VMs use and
+  Prometheus (for the sim VM), only on DATA_BIND_IP, and only Grafana on
+  127.0.0.1 (an allowlist, so a newly published service fails until it's
+  added here);
 - every name and port an app VM's services use (Kafka's brokers, the
   Sentinels, the TimescaleDB nodes) is mapped to the data VM and is where the
   data VM publishes that container, at the port it listens on or advertises;
 - each Redis server and Sentinel listens on the port REDIS_PORTS gives it,
   and the local stack's services use those ports too;
 - an app VM runs only Kong, redis-ratelimit and the five services, one copy
-  each, publishes only Kong's port, on APP_BIND_IP, and waits for no data
-  service.
+  each, publishes only Kong's proxy and status ports and the services'
+  metrics ports, on APP_BIND_IP, and waits for no data service;
+- the data VM's Prometheus scrapes those ports at app-1 and app-2, which it
+  maps to APP_1_IP and APP_2_IP, with the same jobs and ports as the local
+  stack's compose-DNS jobs (#178).
 
 Settings come from infra/.env (or PARTS_CHECK_ENV_FILE), as for make up.
 """
@@ -28,6 +32,7 @@ from urllib.parse import urlsplit
 INFRA = os.path.dirname(os.path.abspath(__file__))
 DATA_IP = "192.0.2.10"
 APP_IP = "192.0.2.20"
+APP_1_IP, APP_2_IP = "192.0.2.21", "192.0.2.22"
 APP_SERVICES = {"ingest", "persist", "workers", "alerts", "api"}
 errors = []
 
@@ -66,19 +71,20 @@ def hostport(addr):
 
 
 local = render(["docker-compose.yml"], ["app", "init"], {})
-data = render(["compose.data.yml", "compose.data-vm.yml"], ["init"], {"DATA_BIND_IP": DATA_IP})
+data = render(["compose.data.yml", "compose.data-vm.yml"], ["init"],
+              {"DATA_BIND_IP": DATA_IP, "APP_1_IP": APP_1_IP, "APP_2_IP": APP_2_IP})
 app = render(["compose.app.yml", "compose.app-vm.yml"], ["app"], {"DATA_HOST_IP": DATA_IP, "APP_BIND_IP": APP_IP})
 
 # What the data VM may publish: (service, address, container port). Only the
 # data stores the app VMs use, at the ports they listen on (Kafka's EXTERNAL
-# listener, 9094, on every node), and Prometheus and Grafana on 127.0.0.1,
-# for an SSH tunnel.
+# listener, 9094, on every node), Prometheus for the sim VM (#178), and
+# Grafana on 127.0.0.1, for an SSH tunnel.
 ALLOWED = {("kafka-1", DATA_IP, 9094), ("kafka-2", DATA_IP, 9094), ("kafka-3", DATA_IP, 9094),
            ("redis", DATA_IP, 6379), ("redis-replica", DATA_IP, 6380),
            ("redis-sentinel-1", DATA_IP, 26379), ("redis-sentinel-2", DATA_IP, 26380),
            ("redis-sentinel-3", DATA_IP, 26381),
            ("timescaledb-1", DATA_IP, 5432), ("timescaledb-2", DATA_IP, 5433),
-           ("prometheus", "127.0.0.1", 9090), ("grafana", "127.0.0.1", 3000)}
+           ("prometheus", DATA_IP, 9090), ("grafana", "127.0.0.1", 3000)}
 
 # Where the data VM publishes each name the app VMs use: name -> port.
 data_addr = {}
@@ -123,10 +129,14 @@ for name, svc in app.items():
         fail(f"app VM: {name} doesn't run one copy")
     pubs = published(svc)
     if name == "kong":
-        if [(ip, t) for ip, _, t in pubs] != [(APP_IP, 8000)]:
-            fail(f"app VM: kong publishes {pubs}, not 8000 on APP_BIND_IP")
+        if sorted((ip, p, t) for ip, p, t in pubs if t == 8100) != [(APP_IP, 8100, 8100)] or \
+                sorted((ip, t) for ip, _, t in pubs if t != 8100) != [(APP_IP, 8000)]:
+            fail(f"app VM: kong publishes {pubs}, not 8000 and 8100 on APP_BIND_IP")
         if (svc.get("environment") or {}).get("KONG_LB_HOST") != "":
             fail("app VM: kong still trusts an lb container")
+    elif name in APP_SERVICES:
+        if len(pubs) != 1 or pubs[0][0] != APP_IP or pubs[0][1] != pubs[0][2]:
+            fail(f"app VM: {name} publishes {pubs}, not just its metrics port on APP_BIND_IP")
     elif pubs:
         fail(f"app VM: {name} publishes {pubs}")
     if name not in APP_SERVICES:
@@ -170,6 +180,54 @@ with open(os.path.join(INFRA, ".env.example")) as f:
         if value == "generate" or key.endswith(("_PASSWORD", "_URL")):
             if key not in app_named and key not in data_secrets:
                 fail(f".env.example's {key} is neither used by the app part nor in check-app-vm.sh's data_secrets")
+
+# Prometheus (#178): on the data VM, scrape/vms.yml's targets at app-1 and
+# app-2, which it maps to the app VMs; locally, scrape/local.yml's
+# compose-DNS jobs. Same jobs and ports, and each is a port the app VMs
+# publish for that service.
+def mounted(svc, target):
+    for v in svc.get("volumes") or []:
+        if v.get("target") == target:
+            return os.path.basename(v.get("source", ""))
+    return None
+
+
+def job_blocks(fname):
+    """Each job in a scrape file: name -> the text of its block."""
+    with open(os.path.join(INFRA, "prometheus", "scrape", fname)) as f:
+        text = f.read()
+    return {b.split("\n", 1)[0].strip(): b for b in re.split(r"\n  - job_name: ", text)[1:]}
+
+
+def jobs(fname, pattern):
+    return {name: sorted(set(int(p) for p in re.findall(pattern, block)))
+            for name, block in job_blocks(fname).items()}
+
+
+if mounted(data["prometheus"], "/etc/prometheus/scrape/apps.yml") != "vms.yml":
+    fail("data VM: Prometheus doesn't mount prometheus/scrape/vms.yml as its app jobs")
+if mounted(local["prometheus"], "/etc/prometheus/scrape/apps.yml") != "local.yml":
+    fail("local: Prometheus doesn't mount prometheus/scrape/local.yml as its app jobs")
+prom_hosts = dict(h.split("=", 1) if "=" in h else h.split(":", 1) for h in data["prometheus"].get("extra_hosts") or [])
+if prom_hosts.get("app-1") != APP_1_IP or prom_hosts.get("app-2") != APP_2_IP:
+    fail(f"data VM: Prometheus maps app-1/app-2 to {prom_hosts}, not APP_1_IP and APP_2_IP")
+vm_jobs = jobs("vms.yml", r'"app-[12]:(\d+)"')
+local_jobs = jobs("local.yml", r"port: (\d+)")
+local_jobs.pop("lb", None)
+if set(vm_jobs) != APP_SERVICES | {"kong"}:
+    fail(f"scrape/vms.yml has jobs {sorted(vm_jobs)}, not Kong and the five services")
+if set(local_jobs) != set(vm_jobs):
+    fail(f"scrape/local.yml has jobs {sorted(local_jobs)} (lb aside), scrape/vms.yml {sorted(vm_jobs)}")
+vm_blocks = job_blocks("vms.yml")
+for name, ports in vm_jobs.items():
+    if local_jobs.get(name) != ports or len(ports) != 1:
+        fail(f"scrape/vms.yml's {name} job scrapes {ports}, scrape/local.yml's {local_jobs.get(name)}")
+        continue
+    for vm in ("app-1", "app-2"):
+        if f'"{vm}:{ports[0]}"' not in vm_blocks[name]:
+            fail(f"scrape/vms.yml's {name} job doesn't scrape {vm}")
+    if name in app and (APP_IP, ports[0], ports[0]) not in published(app[name]):
+        fail(f"data VM scrapes {name} at {ports[0]}, which the app VMs don't publish")
 
 # The local stack: the services use each Redis and TimescaleDB name at the
 # port its container listens on.

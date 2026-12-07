@@ -26,6 +26,7 @@ import (
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/health"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/service"
 )
 
 // Topic is the Kafka topic frames are consumed from.
@@ -125,7 +126,7 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 	ops := http.NewServeMux()
 	ops.Handle("GET /metrics", promhttp.HandlerFor(m.reg, promhttp.HandlerOpts{}))
 	ops.Handle("GET /healthz", healthz(cfg.UnhealthyAfter, frames, alerts))
-	srv := &http.Server{Addr: cfg.MetricsAddr, Handler: ops, ReadHeaderTimeout: 5 * time.Second}
+	srv := service.OpsServer(cfg.MetricsAddr, ops)
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.MetricsAddr)
 	if err != nil {
 		return fmt.Errorf("persist: listen on %s: %w", cfg.MetricsAddr, err)

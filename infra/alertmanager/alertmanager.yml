@@ -25,9 +25,18 @@ route:
 
 inhibit_rules:
   # A service with no instance up is one message, not one per target too.
+  # Only lb's target can be both now: TargetDown leaves the services' and
+  # Kong's copies to CopyMissing and ServiceDown (#178).
   - source_matchers: [alertname="ServiceDown"]
     target_matchers: [alertname="TargetDown"]
     equal: [job]
+  # A whole app VM down (#178) is one message naming it, not a CopyMissing
+  # per service as well. No `equal`: AppVMDown is labelled by VM and
+  # CopyMissing by job, and while a VM is down every service is at one copy
+  # anyway. A service left with none is still ServiceDown, which isn't held
+  # back.
+  - source_matchers: [alertname="AppVMDown"]
+    target_matchers: [alertname="CopyMissing"]
   # Discord refusing the alerts stops the Watchdog's pings, so the dead man's
   # switch raises the alarm that Discord can't.
   - source_matchers: [alertname="AlertDeliveryFailing"]
