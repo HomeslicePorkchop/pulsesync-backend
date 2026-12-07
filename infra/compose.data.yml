@@ -1,0 +1,845 @@
+# The data part of the stack (#176): Kafka, Redis and its Sentinels, etcd and
+# TimescaleDB, their one-shot setup jobs, and the monitoring (Prometheus,
+# Alertmanager, Grafana). docker-compose.yml includes it, with
+# compose.app.yml, for the local stack `make up` starts. On its own, with
+# compose.data-vm.yml, it's what a data VM runs: `make up PART=data` (see
+# "Running the parts on separate hosts" in infra/README.md). It holds every
+# data store's admin password, so a host that runs only the app part never
+# needs them: compose interpolates every service in the files it's given.
+#
+# Every published port is bound to 127.0.0.1 so nothing is reachable from
+# other machines on the network (compose.data-vm.yml publishes the data
+# stores on the data VM's private address instead). Images are pinned by tag
+# and digest.
+
+# Mounts shared by several services. The source must exist (infra/init-env.sh
+# creates kafka-tls/, redis-tls/ and pg-tls/), so a missing file is an error,
+# not a new directory.
+x-kafka-ca: &kafka-ca
+  type: bind
+  source: ./kafka-tls/ca.pem
+  target: /etc/kafka/tls/ca.pem
+  read_only: true
+  bind:
+    create_host_path: false
+
+x-kafka-tls: &kafka-tls
+  type: bind
+  source: ./kafka-tls
+  target: /etc/kafka/tls
+  read_only: true
+  bind:
+    create_host_path: false
+
+x-kafka-admin: &kafka-admin
+  type: bind
+  source: ./kafka/admin.properties
+  target: /etc/kafka/pulsesync/admin.properties
+  read_only: true
+  bind:
+    create_host_path: false
+
+# The settings every Kafka node shares; each node adds its ID and addresses.
+# Clients authenticate with SASL over TLS, and the authorizer lets each one
+# use only the topics and consumer group it needs (#79; see the "Kafka
+# security" section of README.md). Users, passwords and ACLs are set by
+# kafka-init, and stored in the cluster's metadata, so they apply on every
+# node.
+x-kafka-env: &kafka-env
+  CLUSTER_ID: ${KAFKA_CLUSTER_ID:?}
+  # Three nodes, each both broker and KRaft controller (no ZooKeeper), so the
+  # cluster keeps working with any one of them stopped (#137): the controller
+  # quorum needs two of the three voters, and every topic has 3 replicas, of
+  # which 2 must have a write before it's acknowledged.
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  # INTERNAL is for containers on the compose network, EXTERNAL for
+  # services run on the host (e.g. `go run ./cmd/ingest`), and on a data VM
+  # for the app VMs and the sim VM (compose.data-vm.yml, #176); both take
+  # the services' SCRAM users. BROKER is for traffic between brokers and for
+  # the admin tools (kafka-init, the healthcheck), as admin. CONTROLLER is
+  # the controller quorum's, between the nodes.
+  KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:9094,BROKER://:9095
+  # Every listener uses TLS, so services can run on other hosts (#15), and
+  # CONTROLLER and BROKER, which cross the network between nodes, don't
+  # carry admin's password in the clear.
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:SASL_SSL,CONTROLLER:SASL_SSL,EXTERNAL:SASL_SSL,BROKER:SASL_SSL
+  KAFKA_INTER_BROKER_LISTENER_NAME: BROKER
+  # Clients use SCRAM, whose credentials Kafka stores. A node can't log in
+  # to the others or the controller with SCRAM before any credential exists,
+  # so BROKER and CONTROLLER use PLAIN with admin, the only user their login
+  # modules list.
+  KAFKA_SASL_ENABLED_MECHANISMS: SCRAM-SHA-512
+  KAFKA_LISTENER_NAME_INTERNAL_SCRAM___SHA___512_SASL_JAAS_CONFIG: org.apache.kafka.common.security.scram.ScramLoginModule required;
+  KAFKA_LISTENER_NAME_EXTERNAL_SCRAM___SHA___512_SASL_JAAS_CONFIG: org.apache.kafka.common.security.scram.ScramLoginModule required;
+  KAFKA_LISTENER_NAME_BROKER_SASL_ENABLED_MECHANISMS: PLAIN
+  KAFKA_LISTENER_NAME_CONTROLLER_SASL_ENABLED_MECHANISMS: PLAIN
+  KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
+  KAFKA_SASL_MECHANISM_CONTROLLER_PROTOCOL: PLAIN
+  # admin's password comes from the compose secret kafka_admin_password,
+  # through Kafka's DirectoryConfigProvider, so it isn't in the node's
+  # environment (`docker inspect`, /proc/<pid>/environ; #177). $$ keeps
+  # compose from reading ${dir:...} as a variable.
+  KAFKA_CONFIG_PROVIDERS: dir
+  KAFKA_CONFIG_PROVIDERS_DIR_CLASS: org.apache.kafka.common.config.provider.DirectoryConfigProvider
+  # Only the secrets' directory, so ${dir:...} can't read any other file.
+  KAFKA_CONFIG_PROVIDERS_DIR_PARAM_ALLOWED_PATHS: /run/secrets
+  KAFKA_LISTENER_NAME_BROKER_PLAIN_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="$${dir:/run/secrets:kafka_admin_password}" user_admin="$${dir:/run/secrets:kafka_admin_password}";
+  KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="$${dir:/run/secrets:kafka_admin_password}" user_admin="$${dir:/run/secrets:kafka_admin_password}";
+  # Clients must log in again this often, so a changed password, or a user
+  # kafka-init removed, ends their sessions within 10 minutes; by default a
+  # logged-in connection lasts until it closes (#15). franz-go and Kafka's
+  # own clients reauthenticate without dropping the connection.
+  KAFKA_CONNECTIONS_MAX_REAUTH_MS: 600000
+  # Certificates from infra/kafka-tls/, created by init-env.sh. The nodes
+  # share one certificate, for all their names.
+  KAFKA_SSL_KEYSTORE_TYPE: PEM
+  KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/tls/kafka.pem
+  KAFKA_SSL_KEY_PASSWORD: ${KAFKA_TLS_KEY_PASSWORD:?}
+  KAFKA_SSL_TRUSTSTORE_TYPE: PEM
+  KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/tls/ca.pem
+  # Anything not allowed by an ACL is denied; admin may do anything.
+  KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
+  KAFKA_SUPER_USERS: User:admin
+  KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
+  # Where admin's password is, for scripts run in the node's container
+  # (admin.properties reads the file itself). Not KAFKA_*, which the image
+  # would copy into server.properties.
+  PULSESYNC_ADMIN_PASSWORD_FILE: /run/secrets/kafka_admin_password
+  # The password's hash, which init-env.sh keeps in infra/.env, so a changed
+  # password changes the nodes' config and `make up` recreates all three:
+  # compose doesn't recreate a container whose secret alone changed, and
+  # they must all have the new one (#177).
+  PULSESYNC_ADMIN_PASSWORD_SHA256: ${KAFKA_ADMIN_PASSWORD_SHA256:?run make up (infra/init-env.sh sets it)}
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+  # The image's default heap is 1 GB per node, too much for three on CI's
+  # runner alongside the stack (#137); local load needs far less. Not -Xms,
+  # as the admin tools run inside a node's container (the healthcheck, CI's
+  # topic checks, the test scripts) inherit it, and would each reserve it up
+  # front. kafka-init is its own container without this, so its tools keep
+  # their 256 MB default. The image doesn't copy it into server.properties.
+  KAFKA_HEAP_OPTS: -Xmx512M
+  # Topics are created explicitly by kafka-init with the right partition counts.
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  # Every topic, including the internal ones and the tests' own, has 3
+  # replicas, and a write with acks=all (as every producer here uses) is
+  # acknowledged once 2 have it: with one node stopped, writes go on, and an
+  # acknowledged write survives losing any one node (#137).
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  # The consumers' 2 s session timeout (internal/kafkagroup, #14) is
+  # below the default minimum of 6 s, which the broker would refuse.
+  KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS: 2000
+
+x-kafka-node: &kafka-node
+  image: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+  secrets: [kafka_admin_password]
+  healthcheck:
+    # As admin (admin.properties reads its password from the secret).
+    # Checks the node's own BROKER listener; an unreachable other node is
+    # reported but doesn't fail the check.
+    test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server \"$$PULSESYNC_KAFKA_HOST:9095\" --command-config /etc/kafka/pulsesync/admin.properties >/dev/null 2>&1"]
+    # Each check starts a JVM, which three nodes doing every 5 s starved
+    # CI's small runner (#137): so every 5 s only until a node first passes
+    # (or 3 minutes pass, as long as make up waits), then every 30 s.
+    start_period: 180s
+    start_interval: 5s
+    interval: 30s
+    timeout: 20s
+    retries: 4
+
+# Every service that uses Kafka waits for all three nodes at startup.
+x-kafka-ready: &kafka-ready
+  kafka-1:
+    condition: service_healthy
+  kafka-2:
+    condition: service_healthy
+  kafka-3:
+    condition: service_healthy
+
+# TimescaleDB runs as two nodes managed by Patroni (#140): one is the
+# primary, the other a streaming standby that Patroni promotes if the primary
+# stops. Patroni keeps the cluster's state (which node leads) in a 3-node
+# etcd, so it survives losing any one etcd node. See the "TimescaleDB
+# failover" section of infra/README.md.
+x-etcd-node: &etcd-node
+  image: quay.io/coreos/etcd:v3.7.4@sha256:641c8cb2492aedf4c693b20029a56f325f9b18754bb7dc9f6eac22c99786228c
+  healthcheck:
+    # The image has no shell. Once etcd-init has turned authentication on,
+    # etcd refuses anonymous requests, so the check logs in as healthcheck
+    # (ETCDCTL_USER), a user with no role: its read of the key "health" is
+    # denied once it has gone through the cluster, which etcdctl counts as
+    # healthy. Before, the login is skipped.
+    test: ["CMD", "etcdctl", "endpoint", "health", "--endpoints=http://localhost:2379"]
+    interval: 5s
+    timeout: 5s
+    retries: 12
+
+# etcd is only on the internal network dbctl, with etcd-init and the
+# TimescaleDB nodes, and no port is published: its peer port (2380) has no
+# login, so the services' network (Kong included) mustn't reach it. Clients
+# of its client port (2379) log in (etcd-init.py).
+x-etcd-env: &etcd-env
+  ETCD_INITIAL_CLUSTER: etcd-1=http://etcd-1:2380,etcd-2=http://etcd-2:2380,etcd-3=http://etcd-3:2380
+  ETCD_INITIAL_CLUSTER_STATE: new
+  ETCD_INITIAL_CLUSTER_TOKEN: pulsesync
+  ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+  ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+  ETCD_DATA_DIR: /var/lib/etcd/data
+  ETCDCTL_USER: healthcheck:${ETCD_HEALTHCHECK_PASSWORD:?}
+
+x-etcd-ready: &etcd-ready
+  etcd-1:
+    condition: service_healthy
+  etcd-2:
+    condition: service_healthy
+  etcd-3:
+    condition: service_healthy
+
+x-timescaledb-node: &timescaledb-node
+  # Timescale's image with Patroni (the plain timescale/timescaledb has none).
+  image: &timescaledb-image timescale/timescaledb-ha:pg18.7-ts2.32.2@sha256:fdb43fcb02ad5ed9026e7f7ab7b9d564d6c50b51ee5a4177a717e3bc5946e1ec
+  # Patroni starts, stops and configures PostgreSQL (patroni.yml), so the
+  # image's entrypoint, which would run initdb itself, isn't used. start.sh
+  # puts the node's TLS key where PostgreSQL accepts it, then runs Patroni.
+  entrypoint: ["sh", "/etc/patroni/start.sh"]
+  # The TLS key's password (#167), which PostgreSQL reads
+  # (ssl_passphrase_command in patroni.yml): never in the environment.
+  secrets:
+    - postgres_tls_key_password
+  healthcheck:
+    # 200 once PostgreSQL is running, as the primary or a streaming standby.
+    # Patroni's REST API listens only on dbctl (PATRONI_RESTAPI_LISTEN).
+    test: ["CMD-SHELL", "curl -fsS -o /dev/null \"http://$$PATRONI_RESTAPI_LISTEN/health\""]
+    interval: 5s
+    timeout: 5s
+    retries: 24
+    start_period: 30s
+
+# The settings both nodes share; each adds its name and addresses.
+x-timescaledb-env: &timescaledb-env
+  # For post-bootstrap.sh, which creates POSTGRES_DB, and psql.sh.
+  POSTGRES_USER: ${POSTGRES_USER:?}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+  POSTGRES_DB: ${POSTGRES_DB:?}
+  # The superuser, for migrate, db-init and the psql targets; the services
+  # each have their own user (#167, db-init.sh).
+  PATRONI_SUPERUSER_USERNAME: ${POSTGRES_USER:?}
+  PATRONI_SUPERUSER_PASSWORD: ${POSTGRES_PASSWORD:?}
+  PATRONI_REPLICATION_USERNAME: replicator
+  PATRONI_REPLICATION_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD:?}
+  # Replication and pg_rewind connect to the other node over TLS, checking
+  # its certificate (#167). Patroni's own connections to its node use the
+  # socket (use_unix_socket in patroni.yml).
+  PATRONI_REPLICATION_SSLMODE: verify-full
+  PATRONI_REPLICATION_SSLROOTCERT: /home/postgres/tls/ca.pem
+  PATRONI_SUPERUSER_SSLMODE: verify-full
+  PATRONI_SUPERUSER_SSLROOTCERT: /home/postgres/tls/ca.pem
+  # The CA's hash (see x-pg-ca), so new certificates recreate the nodes.
+  POSTGRES_TLS_CA_SHA256: ${POSTGRES_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
+  # Patroni's REST API listens only on dbctl, at each node's dbctl-only alias
+  # (PATRONI_RESTAPI_LISTEN), so the services can't reach it. Reading it
+  # (health, roles) needs no password; changing anything (switchover,
+  # restart, reinitialize) does (see patroni.yml).
+  PATRONI_RESTAPI_USERNAME: patroni
+  PATRONI_RESTAPI_PASSWORD: ${PATRONI_RESTAPI_PASSWORD:?}
+  # Patroni only reads the etcd3 user from the environment if the hosts are
+  # set there too.
+  PATRONI_ETCD3_HOSTS: etcd-1:2379,etcd-2:2379,etcd-3:2379
+  PATRONI_ETCD3_USERNAME: patroni
+  PATRONI_ETCD3_PASSWORD: ${ETCD_PATRONI_PASSWORD:?}
+
+x-timescaledb-config: &timescaledb-config
+  type: bind
+  source: ./timescaledb
+  target: /etc/patroni
+  read_only: true
+  bind:
+    create_host_path: false
+
+# Every service that uses the database waits for both nodes at startup.
+x-timescaledb-ready: &timescaledb-ready
+  timescaledb-1:
+    condition: service_healthy
+  timescaledb-2:
+    condition: service_healthy
+
+# The TimescaleDB CA, for migrate and db-init here and the services in
+# compose.app.yml: the directory pg-tls/ca/, which holds only ca.pem, so a
+# container sees a replaced CA when it next starts (a mounted file would
+# stay the one it was started with). The nodes, and the services, also set
+# POSTGRES_TLS_CA_SHA256, the CA's hash, which init-env.sh keeps in
+# infra/.env, so new certificates make `make up` recreate them (#167).
+x-pg-ca: &pg-ca
+  type: bind
+  source: ./pg-tls/ca
+  target: /etc/pg-tls
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  # The Kafka cluster: three nodes, alike but for their ID, name and host
+  # port. Host processes reach node N's EXTERNAL listener at
+  # localhost:KAFKA_N_HOST_PORT.
+  kafka-1:
+    <<: *kafka-node
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      PULSESYNC_KAFKA_HOST: kafka-1
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-1:9092,EXTERNAL://localhost:${KAFKA_1_HOST_PORT:-9094},BROKER://kafka-1:9095
+    ports:
+      - "127.0.0.1:${KAFKA_1_HOST_PORT:-9094}:9094"
+    volumes:
+      - kafka-1-data:/var/lib/kafka/data
+      - *kafka-tls
+      - *kafka-admin
+
+  kafka-2:
+    <<: *kafka-node
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      PULSESYNC_KAFKA_HOST: kafka-2
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:9092,EXTERNAL://localhost:${KAFKA_2_HOST_PORT:-9096},BROKER://kafka-2:9095
+    ports:
+      - "127.0.0.1:${KAFKA_2_HOST_PORT:-9096}:9094"
+    volumes:
+      - kafka-2-data:/var/lib/kafka/data
+      - *kafka-tls
+      - *kafka-admin
+
+  kafka-3:
+    <<: *kafka-node
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      PULSESYNC_KAFKA_HOST: kafka-3
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:9092,EXTERNAL://localhost:${KAFKA_3_HOST_PORT:-9097},BROKER://kafka-3:9095
+    ports:
+      - "127.0.0.1:${KAFKA_3_HOST_PORT:-9097}:9094"
+    volumes:
+      - kafka-3-data:/var/lib/kafka/data
+      - *kafka-tls
+      - *kafka-admin
+
+  # One-shot jobs (profile "init") are run by `make up` with `docker compose
+  # run` after the services are healthy. They aren't part of plain `up`,
+  # because `up --wait` treats any container that exits as a failure (one
+  # another service waits for, as etcd-init, is fine).
+
+  # Creates the topics, then sets the SCRAM users' passwords and the ACLs
+  # (kafka/init.sh), removing any it doesn't list, then exits. Safe to re-run.
+  kafka-init:
+    profiles: [init]
+    image: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+    depends_on:
+      <<: *kafka-ready
+    environment:
+      TELEMETRY_PARTITIONS: ${TELEMETRY_PARTITIONS:-12}
+      ALERTS_PARTITIONS: ${ALERTS_PARTITIONS:-12}
+      DEVICE_STATUS_PARTITIONS: ${DEVICE_STATUS_PARTITIONS:-12}
+      KAFKA_INGEST_PASSWORD: ${KAFKA_INGEST_PASSWORD:?}
+      KAFKA_PERSIST_PASSWORD: ${KAFKA_PERSIST_PASSWORD:?}
+      KAFKA_WORKERS_PASSWORD: ${KAFKA_WORKERS_PASSWORD:?}
+      KAFKA_ALERTS_PASSWORD: ${KAFKA_ALERTS_PASSWORD:?}
+      KAFKA_API_PASSWORD: ${KAFKA_API_PASSWORD:?}
+      # Empty, and refused otherwise, where PULSESYNC_ENV is shared (#177).
+      KAFKA_UI_PASSWORD: ${KAFKA_UI_PASSWORD:-}
+      # Empty: no user for the integration tests (#103). Refused where
+      # PULSESYNC_ENV is shared (#177).
+      KAFKA_TESTS_PASSWORD: ${KAFKA_TESTS_PASSWORD:-}
+      KAFKA_BENCH_PASSWORD: ${KAFKA_BENCH_PASSWORD:-}
+      PULSESYNC_ENV: ${PULSESYNC_ENV:-dev}
+    # admin's password, which admin.properties reads (#177).
+    secrets: [kafka_admin_password]
+    volumes:
+      - *kafka-ca
+      - *kafka-admin
+      - ./kafka/init.sh:/etc/kafka/pulsesync/init.sh:ro
+    entrypoint: ["/bin/sh", "-e", "/etc/kafka/pulsesync/init.sh"]
+    restart: "no"
+
+  # Redis runs as two servers, started as primary (redis) and replica
+  # (redis-replica), and three Sentinels that promote the replica when the
+  # primary stops (#139). Either server may be the primary later: the
+  # services ask the Sentinels which one is. See "Redis failover" in
+  # README.md.
+  #
+  # The servers and Sentinels know each other by the dotted aliases below,
+  # not the service names. Once a container stops, looking up its name goes
+  # to the host's resolver, and Docker Desktop on Windows takes about 3 s to
+  # refuse a single-label name such as redis, against 0.1 s for a dotted
+  # one. A Sentinel looks names up on its one thread, so 3 s each time puts
+  # it in TILT mode, where it does nothing for 30 s: no failover.
+  #
+  # Every connection to them uses TLS, verified against infra/redis-tls/ca.pem,
+  # and each kind of client logs in as its own Redis user (see "Redis
+  # security" in README.md). Each container gets only the passwords it logs
+  # in with, as secrets (#158), and checks the other users' logins against
+  # the hashes in redis-tls/users.env, which `make up` (init-env.sh) writes.
+  # Every Redis container loads all the hashes, and the CA's (ca.env), so
+  # changing any password or the certificates recreates all of them: compose
+  # doesn't recreate a container when only a secret or a mounted file
+  # changes. Each mounts only its own key and certificate, from
+  # redis-tls/<service>/. The healthchecks log in as healthcheck, which may
+  # only PING. They connect to 127.0.0.1 expecting the container's own name,
+  # which every certificate has (a Sentinel's has no other).
+  #
+  # Each server and Sentinel listens on a port of its own (#176), the same
+  # inside the container and where it's published, so the name and port
+  # Sentinel hands out work from an app VM too (see redis/ports.sh).
+  redis:
+    <<: &redis-node
+      image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+      entrypoint: ["/bin/sh", "-e", "/etc/redis/pulsesync/node.sh"]
+      healthcheck:
+        test: ["CMD-SHELL", "REDISCLI_AUTH=$$(cat /run/secrets/redis_healthcheck_password) redis-cli --tls --cacert /etc/redis/tls/ca.pem --tls-expected-peer-name \"$$REDIS_ANNOUNCE_HOST\" -p \"$$REDIS_PORT\" --user healthcheck ping | grep -q PONG"]
+        interval: 5s
+        timeout: 5s
+        retries: 12
+      restart: on-failure
+      env_file: &redis-users
+        - path: ./redis-tls/users.env
+          required: true
+        - path: ./redis-tls/ca.env
+          required: true
+      secrets:
+        - redis_replication_password
+        - redis_healthcheck_password
+        - redis_tls_key_password
+    environment:
+      REDIS_ANNOUNCE_HOST: redis.pulsesync.internal
+      REDIS_PORT: 6379
+      REDIS_PORTS: &redis-ports redis.pulsesync.internal:6379,redis-replica.pulsesync.internal:6380,redis-sentinel-1.pulsesync.internal:26379,redis-sentinel-2.pulsesync.internal:26380,redis-sentinel-3.pulsesync.internal:26381
+    networks:
+      default:
+        aliases: [redis.pulsesync.internal]
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+      - ./redis/node.sh:/etc/redis/pulsesync/node.sh:ro
+      - ./redis/ports.sh:/etc/redis/pulsesync/ports.sh:ro
+      - type: bind
+        source: ./redis-tls/redis
+        target: /etc/redis/tls
+        read_only: true
+        bind:
+          create_host_path: false
+
+  redis-replica:
+    <<: *redis-node
+    environment:
+      REDIS_ANNOUNCE_HOST: redis-replica.pulsesync.internal
+      REDIS_PORT: 6380
+      REDIS_PORTS: *redis-ports
+      # Only on its first start; after that, the role Sentinel last gave it.
+      REDIS_REPLICA_OF: redis.pulsesync.internal
+    networks:
+      default:
+        aliases: [redis-replica.pulsesync.internal]
+    ports:
+      - "127.0.0.1:${REDIS_REPLICA_HOST_PORT:-6380}:6380"
+    volumes:
+      - redis-replica-data:/data
+      - ./redis/node.sh:/etc/redis/pulsesync/node.sh:ro
+      - ./redis/ports.sh:/etc/redis/pulsesync/ports.sh:ro
+      - type: bind
+        source: ./redis-tls/redis-replica
+        target: /etc/redis/tls
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # Each Sentinel's state is in its config file, in its volume.
+  redis-sentinel-1:
+    <<: &redis-sentinel
+      image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+      entrypoint: ["/bin/sh", "-e", "/etc/redis/pulsesync/sentinel.sh"]
+      healthcheck:
+        test: ["CMD-SHELL", "REDISCLI_AUTH=$$(cat /run/secrets/redis_healthcheck_password) redis-cli --tls --cacert /etc/redis/tls/ca.pem --tls-expected-peer-name \"$$SENTINEL_ANNOUNCE_HOST\" -p \"$$REDIS_PORT\" --user healthcheck ping | grep -q PONG"]
+        interval: 5s
+        timeout: 5s
+        retries: 12
+      restart: on-failure
+      env_file: *redis-users
+      secrets:
+        - redis_sentinel_password
+        - redis_sentinel_peer_password
+        - redis_healthcheck_password
+        - redis_tls_key_password
+      # The first start's config names the primary by hostname, which must
+      # resolve.
+      depends_on:
+        redis:
+          condition: service_healthy
+    environment:
+      REDIS_MASTER_NAME: &redis-master-name pulsesync
+      # Only on its first start; after that, the primary it last knew of.
+      REDIS_PRIMARY_HOST: &redis-primary-host redis.pulsesync.internal
+      SENTINEL_ANNOUNCE_HOST: redis-sentinel-1.pulsesync.internal
+      REDIS_PORT: 26379
+      REDIS_PORTS: *redis-ports
+    networks:
+      default:
+        aliases: [redis-sentinel-1.pulsesync.internal]
+    volumes:
+      - redis-sentinel-1-data:/data
+      - ./redis/sentinel.sh:/etc/redis/pulsesync/sentinel.sh:ro
+      - ./redis/ports.sh:/etc/redis/pulsesync/ports.sh:ro
+      - type: bind
+        source: ./redis-tls/redis-sentinel-1
+        target: /etc/redis/tls
+        read_only: true
+        bind:
+          create_host_path: false
+
+  redis-sentinel-2:
+    <<: *redis-sentinel
+    environment:
+      REDIS_MASTER_NAME: *redis-master-name
+      REDIS_PRIMARY_HOST: *redis-primary-host
+      SENTINEL_ANNOUNCE_HOST: redis-sentinel-2.pulsesync.internal
+      REDIS_PORT: 26380
+      REDIS_PORTS: *redis-ports
+    networks:
+      default:
+        aliases: [redis-sentinel-2.pulsesync.internal]
+    volumes:
+      - redis-sentinel-2-data:/data
+      - ./redis/sentinel.sh:/etc/redis/pulsesync/sentinel.sh:ro
+      - ./redis/ports.sh:/etc/redis/pulsesync/ports.sh:ro
+      - type: bind
+        source: ./redis-tls/redis-sentinel-2
+        target: /etc/redis/tls
+        read_only: true
+        bind:
+          create_host_path: false
+
+  redis-sentinel-3:
+    <<: *redis-sentinel
+    environment:
+      REDIS_MASTER_NAME: *redis-master-name
+      REDIS_PRIMARY_HOST: *redis-primary-host
+      SENTINEL_ANNOUNCE_HOST: redis-sentinel-3.pulsesync.internal
+      REDIS_PORT: 26381
+      REDIS_PORTS: *redis-ports
+    networks:
+      default:
+        aliases: [redis-sentinel-3.pulsesync.internal]
+    volumes:
+      - redis-sentinel-3-data:/data
+      - ./redis/sentinel.sh:/etc/redis/pulsesync/sentinel.sh:ro
+      - ./redis/ports.sh:/etc/redis/pulsesync/ports.sh:ro
+      - type: bind
+        source: ./redis-tls/redis-sentinel-3
+        target: /etc/redis/tls
+        read_only: true
+        bind:
+          create_host_path: false
+
+  # The etcd cluster Patroni keeps its state in (#140), alike but for their
+  # names.
+  etcd-1:
+    <<: *etcd-node
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: etcd-1
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd-1:2380
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd-1:2379
+    volumes:
+      - etcd-1-data:/var/lib/etcd
+    networks: [dbctl]
+
+  etcd-2:
+    <<: *etcd-node
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: etcd-2
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd-2:2380
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd-2:2379
+    volumes:
+      - etcd-2-data:/var/lib/etcd
+    networks: [dbctl]
+
+  etcd-3:
+    <<: *etcd-node
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: etcd-3
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd-3:2380
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd-3:2379
+    volumes:
+      - etcd-3-data:/var/lib/etcd
+    networks: [dbctl]
+
+  # Sets etcd's users and turns its authentication on (timescaledb/etcd-init.py),
+  # then exits. Safe to re-run, so it runs on every `up`, and the TimescaleDB
+  # nodes start only once it has succeeded: however the stack is started,
+  # Patroni never runs against an etcd anyone can write. It waits for etcd to
+  # start, not to be healthy: the health check logs in with
+  # ETCD_HEALTHCHECK_PASSWORD, which only etcd-init sets, so after that
+  # changes in infra/.env etcd is unhealthy until etcd-init has run.
+  etcd-init:
+    image: *timescaledb-image
+    depends_on:
+      etcd-1:
+        condition: service_started
+      etcd-2:
+        condition: service_started
+      etcd-3:
+        condition: service_started
+    entrypoint: ["python3", "/etc/patroni/etcd-init.py"]
+    environment:
+      ETCD_ROOT_PASSWORD: ${ETCD_ROOT_PASSWORD:?}
+      ETCD_PATRONI_PASSWORD: ${ETCD_PATRONI_PASSWORD:?}
+      ETCD_HEALTHCHECK_PASSWORD: ${ETCD_HEALTHCHECK_PASSWORD:?}
+    volumes:
+      - *timescaledb-config
+    networks: [dbctl]
+    restart: "no"
+
+  # The two TimescaleDB nodes (#140), alike but for their names and ports.
+  # Either may be the primary: `make db-roles` shows which. Host processes
+  # reach node 1 at localhost:POSTGRES_HOST_PORT and node 2 at
+  # localhost:POSTGRES_2_HOST_PORT; list both, with
+  # target_session_attrs=read-write, to reach the primary. Node 2 listens on
+  # 5433 (#176), so both can be published on one data VM's address at the
+  # ports the services use.
+  timescaledb-1:
+    <<: *timescaledb-node
+    depends_on:
+      <<: *etcd-ready
+      etcd-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *timescaledb-env
+      PATRONI_NAME: timescaledb-1
+      PATRONI_POSTGRESQL_LISTEN: 0.0.0.0:5432
+      PATRONI_RESTAPI_LISTEN: timescaledb-1-ctl:8008
+      PATRONI_RESTAPI_CONNECT_ADDRESS: timescaledb-1-ctl:8008
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: timescaledb-1.pulsesync.internal:5432
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - timescaledb-1-data:/home/postgres/pgdata
+      - *timescaledb-config
+      # This node's own TLS key and certificate, and the CA (#167).
+      - type: bind
+        source: ./pg-tls/timescaledb-1
+        target: /etc/pg-tls
+        read_only: true
+        bind:
+          create_host_path: false
+    # default for the services, at the name in the node's certificate, and
+    # dbctl for etcd and Patroni's REST API: the -ctl alias resolves only on
+    # dbctl, so the API listens only there.
+    networks:
+      default:
+        aliases: [timescaledb-1.pulsesync.internal]
+      dbctl:
+        aliases: [timescaledb-1-ctl]
+
+  timescaledb-2:
+    <<: *timescaledb-node
+    depends_on:
+      <<: *etcd-ready
+      etcd-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *timescaledb-env
+      PATRONI_NAME: timescaledb-2
+      PATRONI_POSTGRESQL_LISTEN: 0.0.0.0:5433
+      PATRONI_RESTAPI_LISTEN: timescaledb-2-ctl:8008
+      PATRONI_RESTAPI_CONNECT_ADDRESS: timescaledb-2-ctl:8008
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: timescaledb-2.pulsesync.internal:5433
+    ports:
+      - "127.0.0.1:${POSTGRES_2_HOST_PORT:-5433}:5433"
+    volumes:
+      - timescaledb-2-data:/home/postgres/pgdata
+      - *timescaledb-config
+      # This node's own TLS key and certificate, and the CA (#167).
+      - type: bind
+        source: ./pg-tls/timescaledb-2
+        target: /etc/pg-tls
+        read_only: true
+        bind:
+          create_host_path: false
+    # default for the services, at the name in the node's certificate, and
+    # dbctl for etcd and Patroni's REST API: the -ctl alias resolves only on
+    # dbctl, so the API listens only there.
+    networks:
+      default:
+        aliases: [timescaledb-2.pulsesync.internal]
+      dbctl:
+        aliases: [timescaledb-2-ctl]
+
+  # Applies the SQL migrations in /migrations, then exits. Already-applied
+  # migrations are skipped.
+  migrate:
+    profiles: [init]
+    image: migrate/migrate:v4.20.1@sha256:76cc2074cb6642631f34a898ced71e6aeaa6b1a4d78c4daa743275a22e0c5be7
+    depends_on:
+      <<: *timescaledb-ready
+    volumes:
+      - ../migrations:/migrations:ro
+      - *pg-ca
+    # The pgx5 driver, unlike postgres (lib/pq), takes both nodes and finds
+    # the primary, as the services' DATABASE_URL does. As the superuser: the
+    # first migration creates the timescaledb extension, which needs one.
+    command:
+      - -path=/migrations
+      - -database=pgx5://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb-1.pulsesync.internal:5432,timescaledb-2.pulsesync.internal:5433/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/etc/pg-tls/ca.pem&target_session_attrs=read-write&connect_timeout=5
+      - up
+    restart: "no"
+
+  # Sets the services' TimescaleDB users, their passwords and their
+  # privileges (timescaledb/db-init.sh, #167), then exits. Run by `make up`
+  # after migrate, as the grants name the tables; safe to re-run, and a
+  # changed password takes effect on the next run.
+  db-init:
+    profiles: [init]
+    image: *timescaledb-image
+    depends_on:
+      <<: *timescaledb-ready
+    entrypoint: ["sh", "/etc/patroni/db-init.sh"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ${POSTGRES_DB:?}
+      POSTGRES_INGEST_PASSWORD: ${POSTGRES_INGEST_PASSWORD:?}
+      POSTGRES_PERSIST_PASSWORD: ${POSTGRES_PERSIST_PASSWORD:?}
+      POSTGRES_WORKERS_PASSWORD: ${POSTGRES_WORKERS_PASSWORD:?}
+      POSTGRES_ALERTS_PASSWORD: ${POSTGRES_ALERTS_PASSWORD:?}
+      POSTGRES_API_PASSWORD: ${POSTGRES_API_PASSWORD:?}
+    volumes:
+      - *timescaledb-config
+      - *pg-ca
+    restart: "no"
+
+  prometheus:
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      # For the links in alert messages.
+      - --web.external-url=http://localhost:${PROMETHEUS_HOST_PORT:-9090}
+    ports:
+      - "127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # Alert rules (#110), sent to alertmanager.
+      - ./prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/-/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # Routes Prometheus's alerts to a Discord channel, and pings a dead man's
+  # switch (#110; see infra/README.md). Its API has no authentication and
+  # accepts any Host header, so a DNS-rebinding web page could silence alerts:
+  # it isn't published. See and silence alerts in Grafana (its Alertmanager
+  # data source), or with `docker compose exec alertmanager amtool`.
+  alertmanager:
+    image: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
+    # Writes the webhook URL where alertmanager.yml reads it, then starts
+    # Alertmanager with these flags.
+    entrypoint: ["/bin/sh", "/etc/alertmanager/pulsesync/render.sh"]
+    command:
+      - --storage.path=/alertmanager
+      # A single instance: no gossip with peers.
+      - --cluster.listen-address=
+    environment:
+      # Never in the repo. Leave either empty to route its alerts nowhere.
+      ALERTMANAGER_DISCORD_WEBHOOK_URL: ${ALERTMANAGER_DISCORD_WEBHOOK_URL:-}
+      ALERTMANAGER_WATCHDOG_URL: ${ALERTMANAGER_WATCHDOG_URL:-}
+    volumes:
+      - ./alertmanager:/etc/alertmanager/pulsesync:ro
+      - alertmanager-data:/alertmanager
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9093/-/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  grafana:
+    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    ports:
+      - "127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:3000/api/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+# The passwords containers log in with, from infra/.env: the Redis ones
+# (#158) and Kafka's admin's (#177). Compose copies each into /run/secrets/
+# in the containers that list it, so none is in a container's environment.
+secrets:
+  # Kafka's super user, for the nodes and kafka-init (#177).
+  kafka_admin_password:
+    environment: KAFKA_ADMIN_PASSWORD
+  redis_replication_password:
+    environment: REDIS_REPLICATION_PASSWORD
+  redis_sentinel_password:
+    environment: REDIS_SENTINEL_PASSWORD
+  redis_sentinel_peer_password:
+    environment: REDIS_SENTINEL_PEER_PASSWORD
+  redis_healthcheck_password:
+    environment: REDIS_HEALTHCHECK_PASSWORD
+  redis_tls_key_password:
+    environment: REDIS_TLS_KEY_PASSWORD
+  # Opens the TimescaleDB nodes' TLS keys (#167).
+  postgres_tls_key_password:
+    environment: POSTGRES_TLS_KEY_PASSWORD
+
+networks:
+  default:
+  # etcd's network (#140): only etcd, etcd-init and the TimescaleDB nodes are
+  # on it, and it has no route out.
+  dbctl:
+    internal: true
+
+volumes:
+  kafka-1-data:
+  kafka-2-data:
+  kafka-3-data:
+  redis-data:
+  redis-replica-data:
+  redis-sentinel-1-data:
+  redis-sentinel-2-data:
+  redis-sentinel-3-data:
+  etcd-1-data:
+  etcd-2-data:
+  etcd-3-data:
+  timescaledb-1-data:
+  timescaledb-2-data:
+  prometheus-data:
+  alertmanager-data:
+  grafana-data:

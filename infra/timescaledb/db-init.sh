@@ -24,7 +24,7 @@
 set -eu
 export PGUSER="$POSTGRES_USER" PGDATABASE="$POSTGRES_DB" PGPASSWORD="$POSTGRES_PASSWORD"
 exec psql -v ON_ERROR_STOP=1 -q \
-	"host=timescaledb-1.pulsesync.internal,timescaledb-2.pulsesync.internal port=5432 sslmode=verify-full sslrootcert=/etc/pg-tls/ca.pem target_session_attrs=read-write connect_timeout=5" <<'EOF'
+	"host=timescaledb-1.pulsesync.internal,timescaledb-2.pulsesync.internal port=5432,5433 sslmode=verify-full sslrootcert=/etc/pg-tls/ca.pem target_session_attrs=read-write connect_timeout=5" <<'EOF'
 SET log_statement = 'none';
 SET log_min_error_statement = 'panic';
 SET log_min_duration_statement = -1;

@@ -1,6 +1,6 @@
 # Patroni's settings for both TimescaleDB nodes (#140). Each node adds its
 # name and addresses, and the passwords, through PATRONI_* variables in
-# docker-compose.yml, which override what's here.
+# compose.data.yml, which override what's here.
 #
 # Patroni keeps the cluster's state in etcd: whichever node holds the leader
 # key is the primary, and renews it every loop_wait. If the primary stops
@@ -24,7 +24,7 @@ restapi:
   # would turn failsafe_mode off.
   listen: 0.0.0.0:8008
 
-# etcd3's hosts and user are set in docker-compose.yml (PATRONI_ETCD3_*).
+# etcd3's hosts and user are set in compose.data.yml (PATRONI_ETCD3_*).
 
 bootstrap:
   # The cluster-wide settings, written to etcd when the cluster is first
@@ -90,12 +90,22 @@ postgresql:
   # No password over the container's own socket; over the network, TLS and a
   # password (SCRAM), or nothing: a connection without TLS matches no line,
   # so it's refused (#167).
+  #
+  # Only the services' users (db-init.sh) may log in from another host: on a
+  # data VM the nodes are published to the VPC (#176), and only the app VMs'
+  # services need them. Every other user (the superuser, for migrate, db-init
+  # and the psql targets, and replicator, between the nodes) only from the
+  # node's own networks (samenet: the compose network and dbctl, Docker's
+  # gateway included, which host processes reach the published ports through).
+  # Docker keeps a remote client's address when it forwards a published port,
+  # so an app VM never counts as samenet.
   pg_hba:
     - local all all trust
-    - hostssl replication replicator all scram-sha-256
+    - hostssl replication replicator samenet scram-sha-256
     # replicator is for streaming only, not for reading the databases.
     - host all replicator all reject
-    - hostssl all all all scram-sha-256
+    - hostssl all pulsesync_ingest,pulsesync_persist,pulsesync_workers,pulsesync_alerts,pulsesync_api all scram-sha-256
+    - hostssl all all samenet scram-sha-256
   # The superuser (POSTGRES_USER, for migrate, db-init and the psql targets)
   # and the replicator user, with their passwords and TLS settings, come from
   # PATRONI_SUPERUSER_* and PATRONI_REPLICATION_*.

@@ -1,0 +1,511 @@
+# The app part of the stack (#176): Kong, the rate limits' Redis and the
+# five PulseSync services. docker-compose.yml includes it, with
+# compose.data.yml, for the local stack `make up` starts. On its own, with
+# compose.app-vm.yml, it's what each app VM runs: `make up PART=app` (see
+# "Running the parts on separate hosts" in infra/README.md).
+#
+# By default the services' images are tagged localhost/<name>/<service>:dev,
+# where <name> is the compose project's (COMPOSE_PROJECT_NAME, #133). They're
+# built, or loaded as CI does, never pulled (pull_policy: never). The
+# localhost/ prefix keeps even a forced `--pull always` on this machine:
+# without it, Docker Hub would look for <name>/ingest under whoever owns that
+# account. To run the images `make cloud-push` pushed instead, set
+# PULSESYNC_IMAGE_REPO, PULSESYNC_IMAGE_TAG and PULSESYNC_PULL_POLICY (#156;
+# see infra/README.md).
+
+# Mounts shared by several services. The source must exist (infra/init-env.sh
+# creates kafka-tls/, redis-tls/ and pg-tls/), so a missing file is an error,
+# not a new directory.
+# The Redis CA, for the services. Whatever mounts it also sets
+# REDIS_TLS_CA_SHA256, the CA's hash, which init-env.sh keeps in infra/.env,
+# so new certificates make `make up` recreate it: a container keeps the file
+# it was started with. Not loaded with env_file (ca.env, as the Redis
+# containers do): compose before 5.5 leaves env_file out of `config --hash`
+# (docker/compose#14002), so infra/redeploy.sh would take every copy of a
+# service with one for out of date (#167).
+x-redis-ca: &redis-ca
+  type: bind
+  source: ./redis-tls/ca.pem
+  target: /etc/redis/tls/ca.pem
+  read_only: true
+  bind:
+    create_host_path: false
+
+x-kafka-ca: &kafka-ca
+  type: bind
+  source: ./kafka-tls/ca.pem
+  target: /etc/kafka/tls/ca.pem
+  read_only: true
+  bind:
+    create_host_path: false
+
+# The data services the app services wait for at startup, when both parts
+# run in one project (docker-compose.yml). compose.app-vm.yml drops them.
+x-kafka-ready: &kafka-ready
+  kafka-1:
+    condition: service_healthy
+  kafka-2:
+    condition: service_healthy
+  kafka-3:
+    condition: service_healthy
+
+x-timescaledb-ready: &timescaledb-ready
+  timescaledb-1:
+    condition: service_healthy
+  timescaledb-2:
+    condition: service_healthy
+
+# The services reach whichever node is the primary: libpq-style multi-host,
+# where pgx connects to each in turn and keeps the first that accepts writes
+# (#140). After a failover, their pools' connections to the old primary fail
+# and new ones find the new primary, with no restart. connect_timeout bounds
+# a try at a node that doesn't answer. Each service logs in as its own user,
+# with only the privileges its queries need (#167, timescaledb/db-init.sh),
+# over TLS, checking the node's certificate against pg-tls/ca.pem
+# (sslmode=verify-full). Each spells out its DATABASE_URL, as only the user
+# and password differ.
+#
+# The TimescaleDB CA, for the services here and migrate and db-init in
+# compose.data.yml: the directory pg-tls/ca/, which holds only ca.pem, so a
+# container sees a replaced CA when it next starts (a mounted file would
+# stay the one it was started with). The services, and the nodes, also set
+# POSTGRES_TLS_CA_SHA256, the CA's hash, which init-env.sh keeps in
+# infra/.env, so new certificates make `make up` recreate them, as for the
+# Redis CA above (#167).
+x-pg-ca: &pg-ca
+  type: bind
+  source: ./pg-tls/ca
+  target: /etc/pg-tls
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  # The counters of Kong's rate limits, which every Kong instance shares
+  # (#138). Apart from the services' Redis, on a network only Kong joins, so
+  # traffic from the internet (every request through Kong makes a call here)
+  # can't slow or fill the Redis the workers and the alert service depend on,
+  # and a compromised Kong can reach nothing else. The counters last at most
+  # a minute, so nothing is persisted, and memory is capped: past it, the
+  # least recently used counters are evicted, which at worst lets a few
+  # requests through.
+  redis-ratelimit:
+    image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+    command:
+      - redis-server
+      - --requirepass
+      - ${KONG_REDIS_PASSWORD:?}
+      - --appendonly
+      - "no"
+      - --save
+      - ""
+      - --maxmemory
+      - 64mb
+      - --maxmemory-policy
+      - allkeys-lru
+    environment:
+      REDISCLI_AUTH: ${KONG_REDIS_PASSWORD:?}
+    networks: [ratelimit]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: on-failure
+
+  # The PulseSync services (profile "app") are built from cmd/*/Dockerfile and
+  # started by `make up` after the topics and migrations exist.
+  #
+  # Ingest receives device telemetry through Kong (#4, #5). Scale with
+  # `docker compose --profile app up -d --scale ingest=N`: no port is
+  # published, Kong balances across every instance (kong.yml's upstreams) and
+  # Prometheus scrapes each one as job `ingest`.
+  ingest:
+    profiles: [app]
+    # Two copies (#138), so stopping one doesn't interrupt service;
+    # `--scale ingest=N` overrides it.
+    deploy:
+      replicas: 2
+    build:
+      context: ..
+      dockerfile: cmd/ingest/Dockerfile
+    image: ${PULSESYNC_IMAGE_REPO:-localhost/${COMPOSE_PROJECT_NAME:-pulsesync}}/ingest:${PULSESYNC_IMAGE_TAG:-dev}
+    pull_policy: ${PULSESYNC_PULL_POLICY:-never}
+    depends_on:
+      <<: [*kafka-ready, *timescaledb-ready]
+    environment:
+      LOG_LEVEL: ${INGEST_LOG_LEVEL:-info}
+      # Shared with persist, which must judge frames the same way.
+      INGEST_MAX_SKEW: ${TELEMETRY_MAX_SKEW:-5m}
+      # Empty means a random key per process (a warning is logged).
+      LOG_HASH_KEY: ${LOG_HASH_KEY:-}
+      KAFKA_BROKERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      # Kafka user ingest (#79): see "Kafka security" in README.md.
+      KAFKA_SASL_USERNAME: ingest
+      KAFKA_SASL_PASSWORD: ${KAFKA_INGEST_PASSWORD:?}
+      KAFKA_TLS_CA_FILE: /etc/kafka/tls/ca.pem
+      DATABASE_URL: postgres://pulsesync_ingest:${POSTGRES_INGEST_PASSWORD:?}@timescaledb-1.pulsesync.internal:5432,timescaledb-2.pulsesync.internal:5433/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/etc/pg-tls/ca.pem&target_session_attrs=read-write&connect_timeout=5
+      POSTGRES_TLS_CA_SHA256: ${POSTGRES_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
+      # Kong adds it to every request it forwards; any other caller on the
+      # compose network gets 403 (#80).
+      INGEST_GATEWAY_KEY: ${INGEST_GATEWAY_KEY:?}
+    volumes:
+      - *kafka-ca
+      - *pg-ca
+    healthcheck:
+      test: ["CMD", "/ingest", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    # Longer than ingest's drain (INGEST_DRAIN, 15 s: it keeps serving while
+    # Kong takes it out of the rotation, #138) plus its 10 s shutdown
+    # timeout, so in-flight requests can finish.
+    stop_grace_period: 30s
+    restart: on-failure
+
+  # Stores every frame from the telemetry topic in TimescaleDB (#8), and every
+  # alert from the alerts topic for the alert history (#39), each in its own
+  # consumer group (persist, persist-alerts) so it never slows the stream
+  # workers or the alert service. Scale with
+  # `docker compose --profile app up -d --scale persist=N`; instances share
+  # the 12 partitions. No port is published, so instances don't clash;
+  # Prometheus scrapes each one as job `persist`.
+  persist:
+    profiles: [app]
+    # Two copies (#138), so stopping one doesn't interrupt service;
+    # `--scale persist=N` overrides it.
+    deploy:
+      replicas: 2
+    build:
+      context: ..
+      dockerfile: cmd/persist/Dockerfile
+    image: ${PULSESYNC_IMAGE_REPO:-localhost/${COMPOSE_PROJECT_NAME:-pulsesync}}/persist:${PULSESYNC_IMAGE_TAG:-dev}
+    pull_policy: ${PULSESYNC_PULL_POLICY:-never}
+    depends_on:
+      <<: [*kafka-ready, *timescaledb-ready]
+    environment:
+      LOG_LEVEL: ${PERSIST_LOG_LEVEL:-info}
+      # Must match ingest's, or persist drops frames ingest accepted.
+      PERSIST_MAX_SKEW: ${TELEMETRY_MAX_SKEW:-5m}
+      LOG_HASH_KEY: ${LOG_HASH_KEY:-}
+      KAFKA_BROKERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      # Kafka user persist (#79): see "Kafka security" in README.md.
+      KAFKA_SASL_USERNAME: persist
+      KAFKA_SASL_PASSWORD: ${KAFKA_PERSIST_PASSWORD:?}
+      KAFKA_TLS_CA_FILE: /etc/kafka/tls/ca.pem
+      DATABASE_URL: postgres://pulsesync_persist:${POSTGRES_PERSIST_PASSWORD:?}@timescaledb-1.pulsesync.internal:5432,timescaledb-2.pulsesync.internal:5433/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/etc/pg-tls/ca.pem&target_session_attrs=read-write&connect_timeout=5
+      POSTGRES_TLS_CA_SHA256: ${POSTGRES_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
+    volumes:
+      - *kafka-ca
+      - *pg-ca
+    healthcheck:
+      test: ["CMD", "/persist", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    # On shutdown an insert (10 s), an offset commit (5 s) and the metrics
+    # server (5 s) may still finish, then the instance leaves the group.
+    stop_grace_period: 30s
+    restart: on-failure
+
+  # Stream workers (#6, #7): keep each patient's sliding window of vitals in
+  # Redis and evaluate the alert thresholds, publishing to the alerts topic,
+  # in their own consumer group. Scale with
+  # `docker compose --profile app up -d --scale workers=N`; instances share
+  # the 12 partitions. No port is published, so scaled instances don't clash;
+  # Prometheus finds every instance through DNS.
+  workers:
+    profiles: [app]
+    # Two copies (#138), so stopping one doesn't interrupt service;
+    # `--scale workers=N` overrides it.
+    deploy:
+      replicas: 2
+    build:
+      context: ..
+      dockerfile: cmd/workers/Dockerfile
+    image: ${PULSESYNC_IMAGE_REPO:-localhost/${COMPOSE_PROJECT_NAME:-pulsesync}}/workers:${PULSESYNC_IMAGE_TAG:-dev}
+    pull_policy: ${PULSESYNC_PULL_POLICY:-never}
+    depends_on:
+      <<: [*kafka-ready, *timescaledb-ready]
+      redis-sentinel-1:
+        condition: service_healthy
+      redis-sentinel-2:
+        condition: service_healthy
+      redis-sentinel-3:
+        condition: service_healthy
+    environment:
+      LOG_LEVEL: ${WORKERS_LOG_LEVEL:-info}
+      # Must match ingest's, or the workers drop frames ingest accepted.
+      WORKERS_MAX_SKEW: ${TELEMETRY_MAX_SKEW:-5m}
+      WORKERS_WINDOW: ${WORKERS_WINDOW:-60s}
+      LOG_HASH_KEY: ${LOG_HASH_KEY:-}
+      KAFKA_BROKERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      # Kafka user workers (#79): see "Kafka security" in README.md.
+      KAFKA_SASL_USERNAME: workers
+      KAFKA_SASL_PASSWORD: ${KAFKA_WORKERS_PASSWORD:?}
+      KAFKA_TLS_CA_FILE: /etc/kafka/tls/ca.pem
+      # The Sentinels say which Redis server is the primary (#139).
+      REDIS_SENTINEL_ADDRS: redis-sentinel-1.pulsesync.internal:26379,redis-sentinel-2.pulsesync.internal:26380,redis-sentinel-3.pulsesync.internal:26381
+      REDIS_SENTINEL_MASTER: pulsesync
+      # Over TLS, as the pulsesync user.
+      REDIS_TLS_CA_FILE: /etc/redis/tls/ca.pem
+      REDIS_USERNAME: pulsesync
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+      # Thresholds are read from here (#7).
+      DATABASE_URL: postgres://pulsesync_workers:${POSTGRES_WORKERS_PASSWORD:?}@timescaledb-1.pulsesync.internal:5432,timescaledb-2.pulsesync.internal:5433/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/etc/pg-tls/ca.pem&target_session_attrs=read-write&connect_timeout=5
+      POSTGRES_TLS_CA_SHA256: ${POSTGRES_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
+      REDIS_TLS_CA_SHA256: ${REDIS_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
+      WORKERS_ALERT_MAX_AGE: ${WORKERS_ALERT_MAX_AGE:-30s}
+      WORKERS_ALERT_CLEAR_AFTER: ${WORKERS_ALERT_CLEAR_AFTER:-60s}
+      WORKERS_ALERT_RENOTIFY: ${WORKERS_ALERT_RENOTIFY:-5m}
+      # Heartbeat detector (#13).
+      WORKERS_HEARTBEAT_TIMEOUT: ${WORKERS_HEARTBEAT_TIMEOUT:-5s}
+      WORKERS_HEARTBEAT_INTERVAL: ${WORKERS_HEARTBEAT_INTERVAL:-1s}
+      WORKERS_HEARTBEAT_MAX_LAG: ${WORKERS_HEARTBEAT_MAX_LAG:-30s}
+    volumes:
+      - *kafka-ca
+      - *redis-ca
+      - *pg-ca
+    healthcheck:
+      test: ["CMD", "/workers", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    # On shutdown a window write, heartbeat write, rule evaluation and alert
+    # publish (5 s each), marking alerts sent and reconnects announced (2 s
+    # each), an offset commit (5 s) and the metrics server (5 s) may still
+    # finish, leaving time to leave the group.
+    stop_grace_period: 45s
+    restart: on-failure
+
+  # The alert service (#10): consumes the alerts topic, drops alerts already
+  # dispatched (Redis), and pushes each new one through FCM to the phones and
+  # browsers of everyone following the patient or their ward (#9).
+  alerts:
+    profiles: [app]
+    # Two copies (#138), so stopping one doesn't interrupt service;
+    # `--scale alerts=N` overrides it.
+    deploy:
+      replicas: 2
+    build:
+      context: ..
+      dockerfile: cmd/alerts/Dockerfile
+    image: ${PULSESYNC_IMAGE_REPO:-localhost/${COMPOSE_PROJECT_NAME:-pulsesync}}/alerts:${PULSESYNC_IMAGE_TAG:-dev}
+    pull_policy: ${PULSESYNC_PULL_POLICY:-never}
+    depends_on:
+      <<: [*kafka-ready, *timescaledb-ready]
+      redis-sentinel-1:
+        condition: service_healthy
+      redis-sentinel-2:
+        condition: service_healthy
+      redis-sentinel-3:
+        condition: service_healthy
+    environment:
+      LOG_LEVEL: ${ALERTS_LOG_LEVEL:-info}
+      LOG_HASH_KEY: ${LOG_HASH_KEY:-}
+      KAFKA_BROKERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      # Kafka user alerts (#79): see "Kafka security" in README.md.
+      KAFKA_SASL_USERNAME: alerts
+      KAFKA_SASL_PASSWORD: ${KAFKA_ALERTS_PASSWORD:?}
+      KAFKA_TLS_CA_FILE: /etc/kafka/tls/ca.pem
+      # The Sentinels say which Redis server is the primary (#139).
+      REDIS_SENTINEL_ADDRS: redis-sentinel-1.pulsesync.internal:26379,redis-sentinel-2.pulsesync.internal:26380,redis-sentinel-3.pulsesync.internal:26381
+      REDIS_SENTINEL_MASTER: pulsesync
+      # Over TLS, as the pulsesync user.
+      REDIS_TLS_CA_FILE: /etc/redis/tls/ca.pem
+      REDIS_USERNAME: pulsesync
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+      # Recipients are read from here (#9).
+      DATABASE_URL: postgres://pulsesync_alerts:${POSTGRES_ALERTS_PASSWORD:?}@timescaledb-1.pulsesync.internal:5432,timescaledb-2.pulsesync.internal:5433/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/etc/pg-tls/ca.pem&target_session_attrs=read-write&connect_timeout=5
+      POSTGRES_TLS_CA_SHA256: ${POSTGRES_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
+      REDIS_TLS_CA_SHA256: ${REDIS_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
+      FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-pulsesync-48c25}
+      # The key mounted below; an empty file (no key set) means dry run.
+      FCM_CREDENTIALS_FILE: /run/secrets/fcm-service-account.json
+      # adc: tokens from the GCP VM's service account instead of a key
+      # (#146); see infra/README.md. Not with a key in FCM_CREDENTIALS_FILE.
+      FCM_CREDENTIALS: ${FCM_CREDENTIALS:-}
+      FCM_ENDPOINT: ${FCM_ENDPOINT:-https://fcm.googleapis.com}
+      # Must match the workers': alerts detected longer ago than it plus a
+      # minute aren't pushed (#119).
+      ALERTS_ALERT_RENOTIFY: ${WORKERS_ALERT_RENOTIFY:-5m}
+      # At least WORKERS_ALERT_RENOTIFY plus two minutes, or the service won't
+      # start.
+      ALERTS_DEDUPE_FOR: ${ALERTS_DEDUPE_FOR:-24h}
+    volumes:
+      - *kafka-ca
+      - *redis-ca
+      - *pg-ca
+      # FCM_CREDENTIALS_FILE in infra/.env: the absolute path of the Firebase
+      # service account's JSON key, outside the repo. Without it, /dev/null is
+      # mounted and the service runs dry (see infra/README.md). A path that
+      # doesn't exist is an error, not a new directory.
+      - type: bind
+        source: ${FCM_CREDENTIALS_FILE:-/dev/null}
+        target: /run/secrets/fcm-service-account.json
+        read_only: true
+        bind:
+          create_host_path: false
+    # No published port, so the service can be scaled; Prometheus scrapes
+    # every instance as job `alerts`.
+    healthcheck:
+      test: ["CMD", "/alerts", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    # On shutdown the alert in hand is finished: its Redis and database steps
+    # (5 s each, four of them) and its pushes (at most 30 s), then an offset
+    # commit (5 s) and the metrics server (5 s), leaving time to leave the
+    # group.
+    stop_grace_period: 65s
+    restart: on-failure
+
+  # The read/config API and live WebSocket feed (#12) for the dashboard and
+  # the mobile app. Every request needs a Firebase ID token from a user on the
+  # staff list (`make seed-staff`). Scale with `--scale api=N`, like ingest.
+  api:
+    profiles: [app]
+    # Two copies (#138), so stopping one doesn't interrupt service;
+    # `--scale api=N` overrides it.
+    deploy:
+      replicas: 2
+    build:
+      context: ..
+      dockerfile: cmd/api/Dockerfile
+    image: ${PULSESYNC_IMAGE_REPO:-localhost/${COMPOSE_PROJECT_NAME:-pulsesync}}/api:${PULSESYNC_IMAGE_TAG:-dev}
+    pull_policy: ${PULSESYNC_PULL_POLICY:-never}
+    depends_on:
+      <<: [*kafka-ready, *timescaledb-ready]
+    environment:
+      LOG_LEVEL: ${API_LOG_LEVEL:-info}
+      LOG_HASH_KEY: ${LOG_HASH_KEY:-}
+      # Must match ingest's, or the live feed drops frames ingest accepted.
+      API_MAX_SKEW: ${TELEMETRY_MAX_SKEW:-5m}
+      KAFKA_BROKERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      # Kafka user api (#79): see "Kafka security" in README.md.
+      KAFKA_SASL_USERNAME: api
+      KAFKA_SASL_PASSWORD: ${KAFKA_API_PASSWORD:?}
+      KAFKA_TLS_CA_FILE: /etc/kafka/tls/ca.pem
+      DATABASE_URL: postgres://pulsesync_api:${POSTGRES_API_PASSWORD:?}@timescaledb-1.pulsesync.internal:5432,timescaledb-2.pulsesync.internal:5433/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/etc/pg-tls/ca.pem&target_session_attrs=read-write&connect_timeout=5
+      POSTGRES_TLS_CA_SHA256: ${POSTGRES_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
+      FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-pulsesync-48c25}
+      API_LIVE_ORIGINS: ${API_LIVE_ORIGINS:-localhost:5173,127.0.0.1:5173}
+      # Must match the workers', so the live feed finds every alert condition
+      # still open when the API starts (#36).
+      API_ALERT_CLEAR_AFTER: ${WORKERS_ALERT_CLEAR_AFTER:-60s}
+      API_ALERT_RENOTIFY: ${WORKERS_ALERT_RENOTIFY:-5m}
+    volumes:
+      - *kafka-ca
+      - *pg-ca
+    healthcheck:
+      test: ["CMD", "/api", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    # Longer than the API's 10 s shutdown timeout, so in-flight requests can drain.
+    stop_grace_period: 15s
+    restart: on-failure
+
+  # Two instances (#138), behind lb. Like the app services, `--scale kong=N`
+  # changes how many (lb finds up to four).
+  kong:
+    image: kong:3.9.5@sha256:e9b87ddd0e6087792586e2cbba5ce91eadcbdd3d3673249aa4606f7207408c0d
+    # Renders kong.yml with the API keys from infra/.env, then starts Kong.
+    entrypoint: ["/bin/sh", "/kong/render.sh"]
+    deploy:
+      replicas: 2
+    depends_on:
+      # The rate limits' counters, which both instances share (#138).
+      redis-ratelimit:
+        condition: service_healthy
+      # Behind a load balancer, render.sh trusts lb's address as it finds it
+      # at startup (#147), so Kong restarts whenever compose recreates lb.
+      lb:
+        condition: service_started
+        restart: true
+    # The compose network, and redis-ratelimit's, which only Kong joins.
+    networks: [default, ratelimit]
+    environment:
+      # DB-less: all routes and plugins come from kong.yml (rendered by render.sh).
+      KONG_DATABASE: "off"
+      SIM_FLEET_API_KEY: ${SIM_FLEET_API_KEY:?}
+      INGEST_GATEWAY_KEY: ${INGEST_GATEWAY_KEY:?}
+      SIM_FLEET_RATE_LIMIT: ${SIM_FLEET_RATE_LIMIT:-20000}
+      # The dashboard's routes to the API (#25): CORS origins and per-IP limits.
+      DASHBOARD_ORIGINS: ${DASHBOARD_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      API_RATE_LIMIT: ${API_RATE_LIMIT:-600}
+      API_LIVE_RATE_LIMIT: ${API_LIVE_RATE_LIMIT:-30}
+      # redis-ratelimit's password.
+      KONG_REDIS_PASSWORD: ${KONG_REDIS_PASSWORD:?}
+      # Behind a load balancer (#147): the addresses Kong takes the client's
+      # IP from a header for (see infra/README.md). Empty, Kong uses the
+      # connecting address; render.sh checks them.
+      KONG_TRUSTED_IPS: ${KONG_TRUSTED_IPS:-}
+      KONG_REAL_IP_HEADER: ${KONG_REAL_IP_HEADER:-}
+      KONG_REAL_IP_RECURSIVE: ${KONG_REAL_IP_RECURSIVE:-}
+      # The load balancer container in front of Kong, whose address
+      # render.sh trusts too. An app VM (#176) has none: Google's load
+      # balancer connects to Kong itself.
+      KONG_LB_HOST: lb
+      # Reject large bodies with 413 before Kong buffers them. This is the
+      # largest any route takes (the API's follows lists, #9); each route
+      # sets its own, smaller limit in kong.yml (ingest's is 8 KiB). Kong's
+      # default is unlimited. The in-memory body buffer stays at its 8 KiB
+      # default, so a slow upload holds little memory; the rare larger body
+      # goes to a temporary file.
+      KONG_NGINX_HTTP_CLIENT_MAX_BODY_SIZE: 128k
+      # The longest gap between two reads of a request body (nginx's default
+      # is 60 s). lb waits for a whole body only up to its 16 KB buffer, so
+      # a larger one (the API's, up to 96 KiB) sent slowly would otherwise
+      # hold a connection on lb and Kong for a minute per byte (#138).
+      KONG_NGINX_HTTP_CLIENT_BODY_TIMEOUT: 10s
+      KONG_PROXY_LISTEN: 0.0.0.0:8000
+      # The admin API only listens inside the container: it has no auth and
+      # answers cross-origin requests, so publishing it would let any web page
+      # rewrite Kong's config. kong.yml is the source of truth in DB-less mode;
+      # to inspect it, see infra/README.md.
+      KONG_ADMIN_LISTEN: 127.0.0.1:8001
+      # Kong Manager (the admin web UI) is useless without a reachable admin API.
+      KONG_ADMIN_GUI_LISTEN: "off"
+      KONG_ANONYMOUS_REPORTS: "off"
+      # How Kong resolves the upstreams' targets, ingest and api (#44, #58).
+      # By default it keeps compose DNS's answer for the record's TTL, which
+      # Docker sets to 600 s, so a scaled-out instance or a recreated
+      # container's new IP went unseen for minutes. Re-resolving every 5 s
+      # finds them within seconds; the health checks take an instance that's
+      # gone out of the rotation sooner.
+      # When a lookup fails because no container has the name (one stopped,
+      # crashed or being recreated), Kong's balancer empties the upstream and
+      # looks again only after a fixed 30 s, even if the container is back.
+      # The newer DNS client (off by default in 3.9) keeps serving its last
+      # answer for KONG_RESOLVER_STALE_TTL past expiry, so a gap of up to
+      # about 5-10 s goes unnoticed; the old client failed on any lookup
+      # during a gap. A longer stale TTL would cover longer gaps but, by
+      # Kong's source, slow down noticing a scaled-out instance.
+      KONG_NEW_DNS_CLIENT: "on"
+      KONG_RESOLVER_VALID_TTL: "5"
+      KONG_RESOLVER_STALE_TTL: "5"
+      # Serves /metrics for Prometheus; only reachable on the compose network.
+      KONG_STATUS_LISTEN: 0.0.0.0:8100
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_ACCESS_LOG: /dev/stdout
+      KONG_ADMIN_ERROR_LOG: /dev/stderr
+    # No published port: clients go through lb, so instances don't clash.
+    volumes:
+      - ./kong:/kong:ro
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    # A crashed instance comes back, so the stack doesn't run on one Kong
+    # unnoticed; CopyMissing warns while one is gone.
+    restart: on-failure
+
+networks:
+  default:
+  # redis-ratelimit's, which only Kong joins (#138); internal, so no route
+  # out of it.
+  ratelimit:
+    internal: true

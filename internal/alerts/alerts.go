@@ -721,7 +721,7 @@ func (c *consumer) commit(ctx context.Context, rs ...*kgo.Record) {
 // and false if ctx is cancelled first.
 //
 // An alert started is finished, so shutdown may take up to a dispatch (see
-// stop_grace_period in infra/docker-compose.yml).
+// stop_grace_period in infra/compose.app.yml).
 func (c *consumer) handle(ctx context.Context, records []*kgo.Record) (handled int, ok bool) {
 	start := time.Now()
 	seen := make(map[string]bool, len(records))

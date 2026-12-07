@@ -1,0 +1,86 @@
+# What an app VM changes in compose.app.yml (#176): `make up PART=app` runs
+#   docker compose -p <project> -f compose.app.yml -f compose.app-vm.yml
+# See "Running the parts on separate hosts" in infra/README.md.
+#
+# The data stores run on the data VM (compose.data-vm.yml). The services
+# keep the names they use on the compose network, which extra_hosts maps to
+# DATA_HOST_IP, the data VM's private address. Those are the names in the
+# data stores' certificates, so TLS is checked as it is locally. Kafka is
+# reached on EXTERNAL, whose port differs per node (INTERNAL's 9092 is the
+# same on all three).
+#
+# One copy of each service and of Kong per VM: two app VMs make the two
+# copies of #136. Each VM has its own redis-ratelimit, on the network only
+# its Kong joins, so the rate limits count per VM: with two app VMs, a client
+# the load balancer spreads over both gets up to twice each limit.
+#
+# There is no lb: Kong publishes its proxy port on APP_BIND_IP, the VM's
+# private address (never 0.0.0.0; make up refuses it), for Google's load
+# balancer, which the VPC's firewall (#180) lets alone reach it.
+
+x-data-hosts: &data-hosts
+  kafka-1: ${DATA_HOST_IP:?set DATA_HOST_IP to the data VM's private address}
+  kafka-2: ${DATA_HOST_IP:?set DATA_HOST_IP to the data VM's private address}
+  kafka-3: ${DATA_HOST_IP:?set DATA_HOST_IP to the data VM's private address}
+  redis.pulsesync.internal: ${DATA_HOST_IP:?set DATA_HOST_IP to the data VM's private address}
+  redis-replica.pulsesync.internal: ${DATA_HOST_IP:?set DATA_HOST_IP to the data VM's private address}
+  redis-sentinel-1.pulsesync.internal: ${DATA_HOST_IP:?set DATA_HOST_IP to the data VM's private address}
+  redis-sentinel-2.pulsesync.internal: ${DATA_HOST_IP:?set DATA_HOST_IP to the data VM's private address}
+  redis-sentinel-3.pulsesync.internal: ${DATA_HOST_IP:?set DATA_HOST_IP to the data VM's private address}
+  timescaledb-1.pulsesync.internal: ${DATA_HOST_IP:?set DATA_HOST_IP to the data VM's private address}
+  timescaledb-2.pulsesync.internal: ${DATA_HOST_IP:?set DATA_HOST_IP to the data VM's private address}
+
+# Each node's EXTERNAL listener, as compose.data-vm.yml publishes it.
+x-kafka-brokers: &kafka-brokers kafka-1:9094,kafka-2:9096,kafka-3:9097
+
+# Every service: one copy, no waiting on data services this project doesn't
+# have, the data VM's names, and Kafka's EXTERNAL listeners.
+services:
+  ingest:
+    deploy:
+      replicas: 1
+    depends_on: !reset {}
+    extra_hosts: *data-hosts
+    environment:
+      KAFKA_BROKERS: *kafka-brokers
+  persist:
+    deploy:
+      replicas: 1
+    depends_on: !reset {}
+    extra_hosts: *data-hosts
+    environment:
+      KAFKA_BROKERS: *kafka-brokers
+  workers:
+    deploy:
+      replicas: 1
+    depends_on: !reset {}
+    extra_hosts: *data-hosts
+    environment:
+      KAFKA_BROKERS: *kafka-brokers
+  alerts:
+    deploy:
+      replicas: 1
+    depends_on: !reset {}
+    extra_hosts: *data-hosts
+    environment:
+      KAFKA_BROKERS: *kafka-brokers
+  api:
+    deploy:
+      replicas: 1
+    depends_on: !reset {}
+    extra_hosts: *data-hosts
+    environment:
+      KAFKA_BROKERS: *kafka-brokers
+
+  kong:
+    deploy:
+      replicas: 1
+    depends_on: !override
+      redis-ratelimit:
+        condition: service_healthy
+    environment:
+      # No lb container to trust (kong/render.sh): only KONG_TRUSTED_IPS,
+      # Google's load balancer ranges (#147).
+      KONG_LB_HOST: ""
+    ports:
+      - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:${KONG_PROXY_HOST_PORT:-8000}:8000"

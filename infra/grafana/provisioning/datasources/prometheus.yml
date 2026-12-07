@@ -10,7 +10,7 @@ datasources:
     editable: false
 
   # Prometheus's alerts and their silences, under Alerting (#110).
-  # Alertmanager's own port isn't published (see docker-compose.yml).
+  # Alertmanager's own port isn't published (see compose.data.yml).
   - name: Alertmanager
     uid: alertmanager
     type: alertmanager

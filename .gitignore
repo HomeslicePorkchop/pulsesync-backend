@@ -64,3 +64,5 @@ gen/dart/pubspec.lock
 /infra/redis-tls/
 # TimescaleDB TLS certificates created by infra/init-env.sh (#167).
 /infra/pg-tls/
+# Python bytecode from infra/check-parts.py (#176).
+/infra/__pycache__/

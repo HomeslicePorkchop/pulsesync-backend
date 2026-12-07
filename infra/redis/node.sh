@@ -87,6 +87,9 @@ done
 only A-Za-z0-9.- "$REDIS_ANNOUNCE_HOST" REDIS_ANNOUNCE_HOST 'letters, digits, dots and hyphens'
 [ -z "${REDIS_REPLICA_OF:-}" ] ||
 	only A-Za-z0-9.- "$REDIS_REPLICA_OF" REDIS_REPLICA_OF 'letters, digits, dots and hyphens'
+# Each server's port (#176): see ports.sh.
+. /etc/redis/pulsesync/ports.sh
+port=$(own_port "$REDIS_ANNOUNCE_HOST")
 # The file holds the passwords this server logs in with.
 umask 077
 conf=/data/redis.conf
@@ -98,7 +101,8 @@ if [ -L "$conf" ] || [ -L /data ]; then
 fi
 if [ ! -f "$conf" ]; then
 	if [ -n "${REDIS_REPLICA_OF:-}" ]; then
-		echo "replicaof $REDIS_REPLICA_OF 6379" >"$conf"
+		primary_port=$(port_of "$REDIS_REPLICA_OF")
+		echo "replicaof $REDIS_REPLICA_OF $primary_port" >"$conf"
 	else
 		: >"$conf"
 	fi
@@ -107,11 +111,12 @@ fi
 # entrypoint passes a loadmodule for each of its modules on every start, and
 # a rewrite saves them too: loaded twice, Redis refuses to start.
 sed -i -E '/^(user|port|tls-[a-z-]+|appendonly|replica-announce-ip|masteruser|masterauth|requirepass|loadmodule) /d' "$conf"
+fix_ports "$conf"
 # This host's own key and certificate, and the CA (#158).
 tls=/etc/redis/tls
 cat >>"$conf" <<EOF
 port 0
-tls-port 6379
+tls-port $port
 tls-cert-file $tls/redis.crt
 tls-key-file $tls/redis.key
 tls-key-file-pass $tls_key_password

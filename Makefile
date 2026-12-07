@@ -1,7 +1,7 @@
 # Keep in sync with the docker job's matrix in .github/workflows/ci.yml.
 SERVICES := ingest persist workers alerts api
 BIN_DIR  := bin
-COMPOSE  := docker compose -f infra/docker-compose.yml
+COMPOSE  = docker compose $(compose_args)
 
 GOTESTFLAGS ?= -race
 
@@ -64,6 +64,65 @@ API_TEST_URL            ?= http://127.0.0.1:$(kong_port)
 # expanded by make, as any make variable is). PROJECT_NAME is set with
 # override, so a PROJECT_NAME given to make can't replace it.
 project_name := $(call env_setting,COMPOSE_PROJECT_NAME,pulsesync)
+
+# Which part of the stack up, seed-sim and the psql targets act on (#176;
+# see "Running the parts on separate hosts" in infra/README.md): empty for
+# the whole local stack, infra/docker-compose.yml; data for a data VM
+# (compose.data.yml with compose.data-vm.yml); app for an app VM
+# (compose.app.yml with compose.app-vm.yml). The part files have no project
+# name of their own, so they're given project_name, through the environment
+# as PULSESYNC_PROJECT_NAME, so a name read from infra/.env is never run.
+# Set with =, not ?=, so only a value on the command line selects a part,
+# never a PART exported for something else; checked here, so no target
+# runs with a part that doesn't exist.
+# One word or none: "data app" or "app " would match no part's checks.
+PART =
+override PART := $(strip $(PART))
+ifneq ($(filter-out data app,$(PART))$(word 2,$(PART)),)
+$(error PART "$(PART)" must be empty (the whole local stack), data or app)
+endif
+# A part's compose files need its addresses: without them compose can't load
+# the files, and then `ps`, `stop` and `exec` don't fail but act on the
+# project infra/.env names, ignoring -p. So no target runs without them.
+ifeq ($(PART),data)
+ifeq ($(call env_setting,DATA_BIND_IP,),)
+$(error PART=data needs DATA_BIND_IP, the data VM's private address, in infra/.env (see infra/README.md))
+endif
+endif
+ifeq ($(PART),app)
+ifeq ($(and $(call env_setting,DATA_HOST_IP,),$(call env_setting,APP_BIND_IP,)),)
+$(error PART=app needs DATA_HOST_IP and APP_BIND_IP, in infra/.env (see infra/README.md))
+endif
+endif
+export PULSESYNC_PROJECT_NAME := $(project_name)
+compose_args_      := -f infra/docker-compose.yml
+compose_args_data  := -p "$$PULSESYNC_PROJECT_NAME" -f infra/compose.data.yml -f infra/compose.data-vm.yml
+compose_args_app   := -p "$$PULSESYNC_PROJECT_NAME" -f infra/compose.app.yml -f infra/compose.app-vm.yml
+compose_args        = $(compose_args_$(PART))
+# The addresses a part publishes on, or reaches the data VM at, found as the
+# host ports are and passed through the environment like the project name.
+# Each must be a private IPv4 address (10/8, 172.16/12, 192.168/16, or
+# 127/8 to try the parts on one machine): never 0.0.0.0, which would publish
+# the data stores, or Kong, on every interface, nor a public address.
+# DATA_HOST_IP may also be host-gateway, compose's name for this host, to try
+# the parts on one machine with Docker Desktop (see infra/README.md).
+check_part = @check_ip() { printf '%s\n' "$$2" | grep -Eqx '(10\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])|192\.168|127\.[0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}' \
+		&& ! printf '%s\n' "$$2" | grep -Eq '(^|\.)(25[6-9]|2[6-9][0-9]|[3-9][0-9]{2}|0[0-9])' \
+		|| { echo "$$1 \"$$2\" must be a private IPv4 address (10/8, 172.16/12, 192.168/16 or 127/8; see infra/README.md)" >&2; exit 2; }; }; \
+	case "$$CHECK_PART" in \
+	"") if [ -n "$$CHECK_DATA_BIND_IP$$CHECK_DATA_HOST_IP$$CHECK_APP_BIND_IP" ]; then \
+		echo "infra/.env sets DATA_BIND_IP, DATA_HOST_IP or APP_BIND_IP, so this is a data or an app VM: use make up PART=data or PART=app (see infra/README.md)" >&2; exit 2; fi;; \
+	data) check_ip DATA_BIND_IP "$$CHECK_DATA_BIND_IP"; \
+		if docker info --format '{{json .SecurityOptions}}' 2>/dev/null | grep -q rootless; then \
+			echo "a data VM needs rootful Docker with its iptables rules (see infra/README.md): rootless Docker hides remote clients' addresses from TimescaleDB" >&2; exit 2; fi;; \
+	app) check_ip APP_BIND_IP "$$CHECK_APP_BIND_IP"; \
+		[ "$$CHECK_DATA_HOST_IP" = host-gateway ] || check_ip DATA_HOST_IP "$$CHECK_DATA_HOST_IP"; \
+		for f in infra/.env infra/kafka-tls/ca.pem infra/redis-tls/ca.pem infra/pg-tls/ca/ca.pem; do \
+			[ -f "$$f" ] || { echo "$$f is missing: an app VM uses the data VM's CAs and its own infra/.env (infra/app-env.sh; see infra/README.md)" >&2; exit 2; }; \
+		done; \
+		sh infra/check-app-vm.sh;; \
+	*) echo "PART \"$$CHECK_PART\" must be empty, data or app" >&2; exit 2;; \
+	esac
 check_project_name = @case "$$PROJECT_NAME" in ""|[-_]*|*[-_]|*[!a-z0-9_-]*) \
 	echo "COMPOSE_PROJECT_NAME \"$$PROJECT_NAME\" is invalid: use lowercase letters, digits, - and _, starting and ending with a letter or digit (see infra/README.md)" >&2; exit 2;; esac
 
@@ -108,10 +167,12 @@ check_images = @if [ -n "$$CHECK_IMAGE_REPO$$CHECK_IMAGE_TAG" ] || { [ -n "$$CHE
 BREAKING_AGAINST ?= main
 
 # The images monitoring-check runs promtool and amtool from: compose's pinned ones.
-PROMETHEUS_IMAGE   := $(shell sed -n 's/^ *image: *\(prom\/prometheus:.*\)$$/\1/p' infra/docker-compose.yml)
-ALERTMANAGER_IMAGE := $(shell sed -n 's/^ *image: *\(prom\/alertmanager:.*\)$$/\1/p' infra/docker-compose.yml)
+PROMETHEUS_IMAGE   := $(shell sed -n 's/^ *image: *\(prom\/prometheus:.*\)$$/\1/p' infra/compose.data.yml)
+ALERTMANAGER_IMAGE := $(shell sed -n 's/^ *image: *\(prom\/alertmanager:.*\)$$/\1/p' infra/compose.data.yml)
+# The image redis-ports-check runs ports.sh in: the Redis servers' pinned one.
+REDIS_IMAGE        := $(shell sed -n 's/^ *image: *\(redis:.*\)$$/\1/p' infra/compose.data.yml | head -n 1)
 
-.PHONY: all build $(SERVICES) test test-integration test-failover test-db-failover db-roles lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking monitoring-check up down seed-sim seed-staff alert-timeline redeploy docker cloud-registry cloud-push clean
+.PHONY: all build $(SERVICES) parts-check redis-ports-check test test-integration test-failover test-db-failover db-roles lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking monitoring-check up down seed-sim seed-staff alert-timeline redeploy docker cloud-registry cloud-push clean
 
 all: build
 
@@ -207,7 +268,7 @@ proto-breaking:
 monitoring-check: AMTOOL = docker run --rm --entrypoint amtool -v "$(CURDIR)/infra/alertmanager:/etc/alertmanager/pulsesync:ro" $(ALERTMANAGER_IMAGE)
 monitoring-check:
 	@test -n "$(PROMETHEUS_IMAGE)" -a -n "$(ALERTMANAGER_IMAGE)" || \
-		{ echo "monitoring-check: couldn't find the prom/prometheus and prom/alertmanager images in infra/docker-compose.yml" >&2; exit 1; }
+		{ echo "monitoring-check: couldn't find the prom/prometheus and prom/alertmanager images in infra/compose.data.yml" >&2; exit 1; }
 	docker run --rm --entrypoint promtool -v "$(CURDIR)/infra/prometheus:/etc/prometheus:ro" $(PROMETHEUS_IMAGE) \
 		check config /etc/prometheus/prometheus.yml
 	docker run --rm --entrypoint promtool -v "$(CURDIR)/infra/prometheus:/etc/prometheus:ro" $(PROMETHEUS_IMAGE) \
@@ -222,15 +283,32 @@ monitoring-check:
 	$(AMTOOL) config routes test --config.file=/etc/alertmanager/pulsesync/alertmanager.yml \
 		--verify.receivers=discord alertname=TargetDown severity=warning
 
-## up: start local infrastructure, create topics, migrate, register the simulated devices, build and start the services, then recreate Kong
+## redis-ports-check: test infra/redis/ports.sh's port lookups and its rewriting of the old ports saved in Redis's volumes, in the pinned Redis image (#176; needs Docker)
+redis-ports-check:
+	@test -n "$(REDIS_IMAGE)" || { echo "redis-ports-check: couldn't find the redis image in infra/compose.data.yml" >&2; exit 1; }
+	docker run --rm --entrypoint sh -v "$(CURDIR)/infra/redis:/t:ro" $(REDIS_IMAGE) /t/ports-test.sh
+
+## parts-check: check the data VM's and app VMs' compose configs fit together and publish only on their private addresses (#176; needs infra/.env, from make up)
+parts-check:
+	python3 -B infra/check-parts.py
+
+## up: start local infrastructure, create topics, migrate, register the simulated devices, build and start the services, then recreate Kong; PART=data or PART=app starts one part on its own VM (see infra/README.md)
 up: override export PROJECT_NAME := $(project_name)
 up: override export CHECK_IMAGE_REPO := $(image_repo)
 up: override export CHECK_IMAGE_TAG := $(image_tag)
 up: override export CHECK_PULL_POLICY := $(pull_policy)
 up: override export CHECK_UP_BUILD := $(UP_BUILD)
+up: override export CHECK_PART := $(PART)
+up: override export CHECK_DATA_BIND_IP := $(call env_setting,DATA_BIND_IP,)
+up: override export CHECK_APP_BIND_IP := $(call env_setting,APP_BIND_IP,)
+up: override export CHECK_DATA_HOST_IP := $(call env_setting,DATA_HOST_IP,)
 up:
 	$(check_project_name)
+	$(check_part)
 	$(check_images)
+ifneq ($(PART),app)
+# An app VM keeps the data VM's settings and CAs instead: generating its own
+# would give it passwords and certificates the data VM doesn't know.
 	@sh infra/init-env.sh
 # Also runs etcd-init, before the TimescaleDB nodes start (#140).
 	$(COMPOSE) up -d --wait --wait-timeout 180
@@ -238,15 +316,22 @@ up:
 	$(COMPOSE) run --rm migrate
 	$(COMPOSE) run --rm db-init
 	$(MAKE) seed-sim
+endif
+ifneq ($(PART),data)
 	$(COMPOSE) --profile app up -d $(UP_BUILD) --wait --wait-timeout 120
+endif
+ifeq ($(PART),)
 # Kong came up above before ingest and api were up (or while they were
 # being replaced). After its lookups for them had failed for minutes, as
 # when the images are built from cold, Kong proxied to them but never
 # reported them healthy (#75; the cause isn't confirmed). Replaced, it
 # starts with every target up. A reload probably isn't enough (untested):
 # nginx keeps the health checker's shared memory across one. Each Kong is
-# replaced in turn (#161), so lb always has one to send to.
+# replaced in turn (#161), so lb always has one to send to. An app VM's
+# Kong starts with the services, in one `up`; it publishes a port, so it
+# can't have a second copy to replace it with.
 	COMPOSE_FILE=infra/docker-compose.yml REDEPLOY_FORCE=1 sh infra/redeploy.sh kong
+endif
 
 ## redeploy: replace the out-of-date copies of the app services and Kong one at a time, so none is ever without a running copy (#161): make redeploy [REDEPLOY_SERVICES="ingest api"] [REDEPLOY_FORCE=1, to replace every copy]
 # Builds the images first, as make up does (UP_BUILD="--no-build" to skip,
@@ -258,8 +343,10 @@ redeploy: override export CHECK_IMAGE_TAG := $(image_tag)
 redeploy: override export CHECK_PULL_POLICY := $(pull_policy)
 redeploy: override export CHECK_UP_BUILD := $(UP_BUILD)
 redeploy: export REDEPLOY_FORCE := $(REDEPLOY_FORCE)
+redeploy: override export CHECK_PART := $(PART)
 redeploy:
 	$(check_project_name)
+	@[ -z "$$CHECK_PART" ] || { echo "make redeploy is for the local stack: on an app VM, make up PART=app replaces the copies (see infra/README.md)" >&2; exit 2; }
 	$(check_images)
 	@sh infra/init-env.sh
 	@case " $(UP_BUILD) " in *" --no-build "*) ;; *) $(COMPOSE) --profile app build $(REDEPLOY_SERVICES);; esac
