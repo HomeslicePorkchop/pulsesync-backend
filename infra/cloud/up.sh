@@ -18,10 +18,11 @@
 #      redirected to HTTPS.
 #
 # Safe to re-run: what exists is kept (firewall rules are set again, so a
-# rule changed by hand is put back; a stopped VM is started), and the stack
+# rule changed by hand is put back, as are the NAT's port settings; a
+# stopped VM is started), and the stack
 # is brought up to the current commit, one app VM at a time, each out of the
 # load balancer while it's replaced. CLOUD_DRY_RUN=1 prints what it would
-# create, and the firewall rules it would set again.
+# create, and the firewall rules and NAT settings it would set again.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=infra/cloud/common.sh
@@ -126,9 +127,15 @@ exists compute networks subnets describe "$SUBNET" --region "$GCP_REGION" ||
 		--range "$SUBNET_RANGE" --enable-private-ip-google-access
 exists compute routers describe "$ROUTER" --region "$GCP_REGION" ||
 	change compute routers create "$ROUTER" --network "$NET" --region "$GCP_REGION"
-exists compute routers nats describe "$NAT" --router "$ROUTER" --region "$GCP_REGION" ||
+# Set again on a re-run, so a NAT created before these settings gets them.
+if exists compute routers nats describe "$NAT" --router "$ROUTER" --region "$GCP_REGION"; then
+	change compute routers nats update "$NAT" --router "$ROUTER" --region "$GCP_REGION" \
+		--enable-dynamic-port-allocation --min-ports-per-vm "$NAT_MIN_PORTS" --max-ports-per-vm "$NAT_MAX_PORTS"
+else
 	change compute routers nats create "$NAT" --router "$ROUTER" --region "$GCP_REGION" \
-		--nat-all-subnet-ip-ranges --auto-allocate-nat-external-ips
+		--nat-all-subnet-ip-ranges --auto-allocate-nat-external-ips \
+		--enable-dynamic-port-allocation --min-ports-per-vm "$NAT_MIN_PORTS" --max-ports-per-vm "$NAT_MAX_PORTS"
+fi
 
 step "Firewall rules (the network denies all other inbound traffic)"
 # rule NAME TARGET_TAG SOURCE_FLAG SOURCES PORTS DESCRIPTION: created, or set

@@ -39,6 +39,12 @@ SUBNET=pulsesync-$GCP_REGION
 SUBNET_RANGE=10.10.0.0/24
 ROUTER=pulsesync-router
 NAT=pulsesync-nat
+# Cloud NAT's ports per VM: by default 64, so a VM can hold only about 64
+# connections to one address at a time, such as the sim VM's simulated
+# devices to the load balancer (pulsesync-sim-bench#9: 5,000 devices timed
+# out). Dynamic allocation gives a VM more as it needs them, up to the max.
+NAT_MIN_PORTS=64
+NAT_MAX_PORTS=16384
 DATA_VM=pulsesync-data
 APP_VMS="pulsesync-app-1 pulsesync-app-2"
 SIM_VM=pulsesync-sim
