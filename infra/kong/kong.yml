@@ -53,9 +53,15 @@ services:
           # Per-fleet limit. It returns 429 with Retry-After when exceeded.
           # Every rate limit's counters live in Redis, so all Kong instances
           # count against the same limit (#138); local counters would let
-          # each instance allow the full limit. Each request takes one script
-          # call (an INCR and an EXPIRE) on redis-ratelimit, a Redis of
-          # their own that only Kong can reach (compose.app.yml). A slow
+          # each instance allow the full limit. They're on redis-ratelimit,
+          # a Redis of their own that only Kong can reach (compose.app.yml).
+          # Each Kong worker counts its requests itself and adds them to
+          # Redis every 0.1 s (sync_rate), then reads the shared count
+          # again, so a limit can be passed by up to about 0.1 s of traffic.
+          # One Redis call per request instead (sync_rate's default) held a
+          # Redis connection per request in flight; each worker keeps only
+          # 100, so at a few thousand requests a second Kong kept opening
+          # new ones, they timed out, and it couldn't keep up (#190). A slow
           # or unreachable Redis lets requests through unlimited
           # (fault_tolerant) after at most the 250 ms timeout, rather than
           # failing them: telemetry matters more than the limits.
@@ -64,6 +70,7 @@ services:
               second: ${SIM_FLEET_RATE_LIMIT}
               limit_by: consumer
               policy: redis
+              sync_rate: 0.1
               fault_tolerant: true
               redis: &shared-counters
                 host: redis-ratelimit
@@ -117,6 +124,7 @@ services:
               minute: ${API_RATE_LIMIT}
               limit_by: ip
               policy: redis
+              sync_rate: 0.1
               fault_tolerant: true
               redis: *shared-counters
 
@@ -149,6 +157,7 @@ services:
               minute: ${API_LIVE_RATE_LIMIT}
               limit_by: ip
               policy: redis
+              sync_rate: 0.1
               fault_tolerant: true
               redis: *shared-counters
 
