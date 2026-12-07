@@ -81,10 +81,11 @@ x-pg-ca: &pg-ca
     create_host_path: false
 
 services:
-  # The counters of Kong's rate limits, which every Kong instance shares
-  # (#138). Apart from the services' Redis, on a network only Kong joins, so
-  # traffic from the internet (every request through Kong makes a call here)
-  # can't slow or fill the Redis the workers and the alert service depend on,
+  # The counters of the API's rate limits, which every Kong instance shares
+  # (#138); Kong counts the fleets' telemetry limit in its own memory (#190).
+  # Apart from the services' Redis, on a network only Kong joins, so
+  # traffic from the internet (every API request through Kong makes a call
+  # here) can't slow or fill the Redis the workers and the alert service depend on,
   # and a compromised Kong can reach nothing else. The counters last at most
   # a minute, so nothing is persisted, and memory is capped: past it, the
   # least recently used counters are evicted, which at worst lets a few
@@ -415,7 +416,7 @@ services:
     deploy:
       replicas: 2
     depends_on:
-      # The rate limits' counters, which both instances share (#138).
+      # The API's rate-limit counters, which both instances share (#138).
       redis-ratelimit:
         condition: service_healthy
       # Behind a load balancer, render.sh trusts lb's address as it finds it
@@ -426,10 +427,10 @@ services:
     # The compose network, and redis-ratelimit's, which only Kong joins.
     networks: [default, ratelimit]
     # nginx's worker_connections defaults to the open-file limit, which
-    # Docker on the GCP VMs leaves at 1,024: 4 workers on an e2-standard-4
-    # app VM then hold only 4,096 connections, and under a 5,000-device load
-    # Google's load balancer opens more, so Kong closes them and the
-    # balancer answers 503 (pulsesync-sim-bench#9). Raised here; Kong caps
+    # Docker on the GCP VMs leaves at 1,024: the 4 workers of an e2-standard-4
+    # app VM (as they were) then held only 4,096 connections, and under a
+    # 5,000-device load Google's load balancer opens more, so Kong closes
+    # them and the balancer answers 503 (pulsesync-sim-bench#9). Raised here; Kong caps
     # each worker's own limit at 16,384 unless told otherwise, so that's set
     # to match below, leaving each worker room beyond its worker_connections
     # for log files, request body buffers and DNS sockets.
@@ -443,6 +444,16 @@ services:
       # see ulimits above.
       KONG_NGINX_EVENTS_WORKER_CONNECTIONS: "16384"
       KONG_NGINX_MAIN_WORKER_RLIMIT_NOFILE: "65536"
+      # Idle connections each worker keeps to each ingest and API address,
+      # to reuse. Kong's default, 512, is fewer than the requests a worker
+      # has in flight under a few thousand frames a second, so each
+      # connection past it was closed after one request and another opened,
+      # taking CPU the app VM didn't have and timing out connects to ingest
+      # (#190). Kong closes an idle one after 30 s, before ingest's 60 s
+      # idle timeout does, so Kong never sends a request on a connection
+      # ingest is closing.
+      KONG_UPSTREAM_KEEPALIVE_POOL_SIZE: "4096"
+      KONG_UPSTREAM_KEEPALIVE_IDLE_TIMEOUT: "30"
       SIM_FLEET_API_KEY: ${SIM_FLEET_API_KEY:?}
       INGEST_GATEWAY_KEY: ${INGEST_GATEWAY_KEY:?}
       SIM_FLEET_RATE_LIMIT: ${SIM_FLEET_RATE_LIMIT:-20000}

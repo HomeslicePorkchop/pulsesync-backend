@@ -145,7 +145,7 @@ GCP_VM_SERVICE_ACCOUNT = pulsesync-alerts@$(GCP_PROJECT).iam.gserviceaccount.com
 # what cloud-up or cloud-down would change instead.
 GCP_ZONE               = $(GCP_REGION)-b
 CLOUD_DATA_MACHINE     = e2-standard-8
-CLOUD_APP_MACHINE      = e2-standard-4
+CLOUD_APP_MACHINE      = e2-standard-8
 CLOUD_SIM_MACHINE      = e2-standard-8
 CLOUD_BUDGET_USD       = 300
 CLOUD_DRY_RUN         ?=

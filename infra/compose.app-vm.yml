@@ -10,9 +10,11 @@
 # same on all three).
 #
 # One copy of each service and of Kong per VM: two app VMs make the two
-# copies of #136. Each VM has its own redis-ratelimit, on the network only
-# its Kong joins, so the rate limits count per VM: with two app VMs, a client
-# the load balancer spreads over both gets up to twice each limit.
+# copies of #136. Each VM's Kong counts the fleets' limit in its own memory
+# (#190), and the API's limits in the VM's own redis-ratelimit, on the
+# network only its Kong joins, so the rate limits count per VM: with two app
+# VMs, a client the load balancer spreads over both gets up to twice each
+# limit.
 #
 # There is no lb: Kong publishes its proxy port on APP_BIND_IP, the VM's
 # private address (never 0.0.0.0; make up refuses it), for Google's load
