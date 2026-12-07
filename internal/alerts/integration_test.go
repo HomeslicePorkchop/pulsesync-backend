@@ -91,7 +91,7 @@ func integrationStackOn(t *testing.T, topic string) stack {
 		t.Fatal("connect to TimescaleDB failed")
 	}
 	t.Cleanup(db.Close)
-	svcDB, err := pgxpool.New(t.Context(), stacktest.PostgresDSN(env, "pulsesync_alerts", setting("POSTGRES_ALERTS_PASSWORD", ""), setting("POSTGRES_DB", "")))
+	svcDB, err := pgxpool.New(t.Context(), stacktest.ServicePoolDSN(env, "pulsesync_alerts", setting("POSTGRES_ALERTS_PASSWORD", ""), setting("POSTGRES_DB", "")))
 	if err != nil {
 		t.Fatal("connect to TimescaleDB as pulsesync_alerts failed")
 	}

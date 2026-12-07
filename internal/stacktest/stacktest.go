@@ -62,6 +62,16 @@ func PostgresDSN(env map[string]string, user, password, db string) string {
 	}).String()
 }
 
+// ServicePoolDSN is PostgresDSN for a pgxpool logged in as a service's user,
+// capped at 2 connections, so the tests stay within the 6 of a user's
+// connections its limit leaves them alongside its service's copies
+// (infra/timescaledb/db-init.sh, #170), with several packages' tests
+// running at once. Only
+// pgxpool reads pool_max_conns; pgx.Connect would send it to the server.
+func ServicePoolDSN(env map[string]string, user, password, db string) string {
+	return PostgresDSN(env, user, password, db) + "&pool_max_conns=2"
+}
+
 // ReadEnvFile reads the settings in the env file at path (infra/.env) as
 // compose does: `export`, spaces around `=` (or `:`), single and double
 // quotes, quoted values over several lines, and comments after

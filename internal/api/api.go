@@ -47,7 +47,15 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 	}
 	m := newMetrics()
 
-	pool, err := pgxpool.New(ctx, string(cfg.DatabaseURL))
+	poolCfg, err := pgxpool.ParseConfig(string(cfg.DatabaseURL))
+	if err != nil {
+		return fmt.Errorf("api: database: %w", err)
+	}
+	// Up to 8 requests query at once; more wait for a connection. Fixed, not
+	// pgx's default of one per CPU, so it stays within its user's connection
+	// limit (#170).
+	poolCfg.MaxConns = 8
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return fmt.Errorf("api: database: %w", err)
 	}

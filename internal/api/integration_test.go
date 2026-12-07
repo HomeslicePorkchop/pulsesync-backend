@@ -100,7 +100,7 @@ func integrationStack(t *testing.T) stack {
 	}
 	t.Cleanup(db.Close)
 	role := func(user, passwordKey string) *pgxpool.Pool {
-		pool, err := pgxpool.New(t.Context(), stacktest.PostgresDSN(env, user, setting(passwordKey, ""), setting("POSTGRES_DB", "")))
+		pool, err := pgxpool.New(t.Context(), stacktest.ServicePoolDSN(env, user, setting(passwordKey, ""), setting("POSTGRES_DB", "")))
 		if err != nil {
 			t.Fatalf("connect to TimescaleDB as %s failed", user)
 		}
