@@ -88,39 +88,58 @@ jobs:
           BREAKING_AGAINST: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: make proto-breaking BREAKING_AGAINST="$BREAKING_AGAINST"
 
-  infra:
-    # Runs on the docker job's images: building all five here, at once on one
-    # runner, took 5-6 of the job's 10-14 minutes (#126).
-    needs: docker
+  # Whether the failover tests need to run (#193): on a pull request, only
+  # when it changes something they could depend on; see
+  # .github/failover-needed.sh. Pushes to main and the weekly run always run
+  # them.
+  changes:
     runs-on: ubuntu-latest
-    # About 14 minutes before the app failover test (#138) added about 6,
-    # and the TimescaleDB failover tests (#140) about 4 more.
-    timeout-minutes: 40
+    timeout-minutes: 5
+    outputs:
+      failover: ${{ steps.paths.outputs.failover }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # A pull request's merge commit and its two parents: the first is
+          # the base it was merged onto, so HEAD^1..HEAD is what the PR
+          # changes.
+          fetch-depth: 2
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
+      - name: test the path filter
+        run: sh .github/failover-needed-test.sh
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: image-*
-          path: images
-          merge-multiple: true
-
-      # A rerun of only this job after the artifacts expire finds none.
-      - name: load the service images
+      # Runs the PR's own script and action unprivileged. Don't switch this
+      # workflow to pull_request_target or workflow_run: they would run them
+      # with the base repository's token and secrets.
+      - name: decide whether to run the failover tests
+        id: paths
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
-          shopt -s nullglob
-          tars=(images/*.tar)
-          if [ ${#tars[@]} -ne 5 ]; then
-            echo "found ${#tars[@]} of the docker job's 5 image artifacts; they may have expired, so re-run all jobs"
-            exit 1
+          if [ "$EVENT" != pull_request ]; then
+            echo "failover=true" | tee -a "$GITHUB_OUTPUT"
+            exit 0
           fi
-          for f in "${tars[@]}"; do docker load -i "$f"; done
+          # --no-renames lists a moved file under both names, so moving a
+          # test into a skipped path (docs/) still runs the tests.
+          git diff --no-renames --name-only HEAD^1 HEAD >"$RUNNER_TEMP/changed"
+          sh .github/failover-needed.sh <"$RUNNER_TEMP/changed" | tee -a "$GITHUB_OUTPUT"
+
+  # The three stack jobs run in parallel, each on its own runner with its
+  # own stack from the docker job's images (#126, #193). Before #193 they
+  # were one job of about 21 minutes: make up 4.8, the integration tests
+  # 2.0, the app failover test (#138) 9.3, the TimescaleDB failover tests
+  # (#140) 2.7.
+  integration:
+    needs: docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # promtool check config (and so the rules), the rules' unit tests, and
       # amtool check-config (#110).
@@ -133,13 +152,7 @@ jobs:
       - name: check Redis's port lookups and the old ports' rewriting
         run: make redis-ports-check
 
-      # Starts every service, waits for all health checks, creates the Kafka
-      # topics, applies the migrations, registers the simulated devices, then
-      # starts the PulseSync services from the loaded images, then recreates
-      # Kong (#75); fails if any step fails. With --pull never, a missing
-      # image fails here rather than being pulled from Docker Hub.
-      - name: make up
-        run: make up UP_BUILD="--no-build --pull never"
+      - uses: ./.github/actions/stack-up
 
       # infra/redeploy.sh compares each copy's config hash with `docker
       # compose config --hash`, which compose before 5.5 (CI's 5.1.3
@@ -236,17 +249,66 @@ jobs:
       - name: integration tests
         run: make test-integration
 
-      # Stops one copy of each app service and of Kong under load (#138),
-      # then kills each Kafka node (#137), in turn: telemetry and alerts must
-      # keep flowing with no false disconnects, and each must rejoin once
-      # started. After the integration tests, which it would disturb.
+      # Also when the job times out, which cancels it rather than failing.
+      - name: service logs
+        if: failure() || cancelled()
+        run: |
+          # The runner's size and what each container uses, as a starved
+          # runner slows every JVM the Kafka checks start (#137).
+          nproc; free -m; docker stats --no-stream || true
+          docker compose -f infra/docker-compose.yml --profile init --profile app logs --no-color --tail 100
+
+      - name: make down
+        if: always()
+        run: make down
+
+  # Stops one copy of each app service and of Kong under load (#138), then
+  # kills each Kafka node (#137), in turn: telemetry and alerts must keep
+  # flowing with no false disconnects, and each must rejoin once started.
+  failover:
+    needs: [docker, changes]
+    if: needs.changes.outputs.failover == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/stack-up
+
       - name: failover
         run: make test-failover
 
-      # Kills, then freezes, the TimescaleDB primary under load: the standby
-      # must take over with nothing stored lost, and the old primary rejoin
-      # (#140). Logs how long writes were unavailable. Then loses etcd's
-      # quorum: the primary must keep taking writes.
+      # Also when the job times out, which cancels it rather than failing.
+      - name: service logs
+        if: failure() || cancelled()
+        run: |
+          # The runner's size and what each container uses, as a starved
+          # runner slows every JVM the Kafka checks start (#137).
+          nproc; free -m; docker stats --no-stream || true
+          docker compose -f infra/docker-compose.yml --profile init --profile app logs --no-color --tail 100
+
+      - name: make down
+        if: always()
+        run: make down
+
+  # Kills, then freezes, the TimescaleDB primary under load: the standby must
+  # take over with nothing stored lost, and the old primary rejoin (#140).
+  # Logs how long writes were unavailable. Then loses etcd's quorum: the
+  # primary must keep taking writes.
+  db-failover:
+    needs: [docker, changes]
+    if: needs.changes.outputs.failover == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/stack-up
+
       - name: TimescaleDB failover
         run: make test-db-failover
 
@@ -263,6 +325,33 @@ jobs:
         if: always()
         run: make down
 
+  # One check for all of the above, under the old job's name, for branch
+  # protection to require: the failover jobs may be skipped only when
+  # changes said so, not because something they need failed.
+  infra:
+    needs: [changes, integration, failover, db-failover]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: check the stack jobs
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          FAILOVER_NEEDED: ${{ needs.changes.outputs.failover }}
+          INTEGRATION: ${{ needs.integration.result }}
+          FAILOVER: ${{ needs.failover.result }}
+          DB_FAILOVER: ${{ needs.db-failover.result }}
+        run: |
+          echo "changes: $CHANGES (failover=$FAILOVER_NEEDED); integration: $INTEGRATION; failover: $FAILOVER; db-failover: $DB_FAILOVER"
+          ok=true
+          [ "$CHANGES" = success ] || ok=false
+          [ "$INTEGRATION" = success ] || ok=false
+          for r in "$FAILOVER" "$DB_FAILOVER"; do
+            if [ "$FAILOVER_NEEDED" = false ] && [ "$r" = skipped ]; then continue; fi
+            [ "$r" = success ] || ok=false
+          done
+          "$ok"
+
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -270,14 +359,16 @@ jobs:
       fail-fast: false
       matrix:
         # Keep in sync with SERVICES in the Makefile, the app profile in
-        # infra/docker-compose.yml and the count in infra's image loading.
+        # infra/docker-compose.yml and the count in
+        # .github/actions/stack-up's image loading.
         service: [ingest, persist, workers, alerts, api]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # Tagged as docker-compose.yml names it, for the infra job to run.
+      # Tagged as docker-compose.yml names it, for the stack jobs
+      # (integration, failover, db-failover) to run.
       - name: docker build
         run: |
           docker build -f cmd/${{ matrix.service }}/Dockerfile -t localhost/pulsesync/${{ matrix.service }}:dev .

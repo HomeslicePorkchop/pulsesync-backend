@@ -1,0 +1,39 @@
+name: Start the stack
+description: >-
+  Load the docker job's service images and run make up from them. Each of
+  ci.yml's stack jobs starts its own stack with this (#193); check out the
+  repository first.
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: image-*
+        path: images
+        merge-multiple: true
+
+    # A rerun of only this job after the artifacts expire finds none.
+    - name: load the service images
+      shell: bash
+      run: |
+        shopt -s nullglob
+        tars=(images/*.tar)
+        if [ ${#tars[@]} -ne 5 ]; then
+          echo "found ${#tars[@]} of the docker job's 5 image artifacts; they may have expired, so re-run all jobs"
+          exit 1
+        fi
+        for f in "${tars[@]}"; do docker load -i "$f"; done
+
+    # Starts every service, waits for all health checks, creates the Kafka
+    # topics, applies the migrations, registers the simulated devices, then
+    # starts the PulseSync services from the loaded images, then recreates
+    # Kong (#75); fails if any step fails. With --pull never, a missing
+    # image fails here rather than being pulled from Docker Hub.
+    - name: make up
+      shell: bash
+      run: make up UP_BUILD="--no-build --pull never"
