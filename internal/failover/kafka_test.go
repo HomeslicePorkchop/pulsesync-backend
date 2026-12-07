@@ -19,12 +19,8 @@ import (
 // adminScript lists, as admin, the partitions of every topic (the internal
 // ones included, which the tests' user can't see) that have fewer in-sync
 // replicas than replicas, or than min.insync.replicas. admin.properties reads
-// admin's password as the nodes' healthcheck does.
+// admin's password from the node's secret (#177).
 const adminScript = `set -eu
-if [ -n "${PULSESYNC_ADMIN_PASSWORD_FILE:-}" ]; then
-	PULSESYNC_ADMIN_PASSWORD=$(cat "$PULSESYNC_ADMIN_PASSWORD_FILE")
-	export PULSESYNC_ADMIN_PASSWORD
-fi
 for check in --under-replicated-partitions --under-min-isr-partitions; do
 	/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9095,kafka-2:9095,kafka-3:9095 \
 		--command-config /etc/kafka/pulsesync/admin.properties --describe "$check"

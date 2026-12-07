@@ -91,8 +91,16 @@ x-kafka-env: &kafka-env
   KAFKA_LISTENER_NAME_CONTROLLER_SASL_ENABLED_MECHANISMS: PLAIN
   KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
   KAFKA_SASL_MECHANISM_CONTROLLER_PROTOCOL: PLAIN
-  KAFKA_LISTENER_NAME_BROKER_PLAIN_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="${KAFKA_ADMIN_PASSWORD:?}" user_admin="${KAFKA_ADMIN_PASSWORD:?}";
-  KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="${KAFKA_ADMIN_PASSWORD:?}" user_admin="${KAFKA_ADMIN_PASSWORD:?}";
+  # admin's password comes from the compose secret kafka_admin_password,
+  # through Kafka's DirectoryConfigProvider, so it isn't in the node's
+  # environment (`docker inspect`, /proc/<pid>/environ; #177). $$ keeps
+  # compose from reading ${dir:...} as a variable.
+  KAFKA_CONFIG_PROVIDERS: dir
+  KAFKA_CONFIG_PROVIDERS_DIR_CLASS: org.apache.kafka.common.config.provider.DirectoryConfigProvider
+  # Only the secrets' directory, so ${dir:...} can't read any other file.
+  KAFKA_CONFIG_PROVIDERS_DIR_PARAM_ALLOWED_PATHS: /run/secrets
+  KAFKA_LISTENER_NAME_BROKER_PLAIN_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="$${dir:/run/secrets:kafka_admin_password}" user_admin="$${dir:/run/secrets:kafka_admin_password}";
+  KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="$${dir:/run/secrets:kafka_admin_password}" user_admin="$${dir:/run/secrets:kafka_admin_password}";
   # Clients must log in again this often, so a changed password, or a user
   # kafka-init removed, ends their sessions within 10 minutes; by default a
   # logged-in connection lasts until it closes (#15). franz-go and Kafka's
@@ -109,9 +117,15 @@ x-kafka-env: &kafka-env
   KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
   KAFKA_SUPER_USERS: User:admin
   KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
-  # For the healthcheck's admin.properties. Not KAFKA_*, which the image
+  # Where admin's password is, for scripts run in the node's container
+  # (admin.properties reads the file itself). Not KAFKA_*, which the image
   # would copy into server.properties.
-  PULSESYNC_ADMIN_PASSWORD: ${KAFKA_ADMIN_PASSWORD:?}
+  PULSESYNC_ADMIN_PASSWORD_FILE: /run/secrets/kafka_admin_password
+  # The password's hash, which init-env.sh keeps in infra/.env, so a changed
+  # password changes the nodes' config and `make up` recreates all three:
+  # compose doesn't recreate a container whose secret alone changed, and
+  # they must all have the new one (#177).
+  PULSESYNC_ADMIN_PASSWORD_SHA256: ${KAFKA_ADMIN_PASSWORD_SHA256:?run make up (infra/init-env.sh sets it)}
   KAFKA_LOG_DIRS: /var/lib/kafka/data
   # The image's default heap is 1 GB per node, too much for three on CI's
   # runner alongside the stack (#137); local load needs far less. Not -Xms,
@@ -138,12 +152,12 @@ x-kafka-env: &kafka-env
 
 x-kafka-node: &kafka-node
   image: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+  secrets: [kafka_admin_password]
   healthcheck:
-    # admin.properties reads admin's password from PULSESYNC_ADMIN_PASSWORD,
-    # or from the file PULSESYNC_ADMIN_PASSWORD_FILE names (README.md), not
-    # both. Checks the node's own BROKER listener; an unreachable other node
-    # is reported but doesn't fail the check.
-    test: ["CMD-SHELL", "if [ -n \"$${PULSESYNC_ADMIN_PASSWORD_FILE:-}\" ]; then if [ -n \"$${PULSESYNC_ADMIN_PASSWORD:-}\" ]; then echo 'set PULSESYNC_ADMIN_PASSWORD or PULSESYNC_ADMIN_PASSWORD_FILE, not both' >&2; exit 1; fi; PULSESYNC_ADMIN_PASSWORD=$$(cat \"$$PULSESYNC_ADMIN_PASSWORD_FILE\") || exit 1; export PULSESYNC_ADMIN_PASSWORD; fi; /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server \"$$PULSESYNC_KAFKA_HOST:9095\" --command-config /etc/kafka/pulsesync/admin.properties >/dev/null 2>&1"]
+    # As admin (admin.properties reads its password from the secret).
+    # Checks the node's own BROKER listener; an unreachable other node is
+    # reported but doesn't fail the check.
+    test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server \"$$PULSESYNC_KAFKA_HOST:9095\" --command-config /etc/kafka/pulsesync/admin.properties >/dev/null 2>&1"]
     # Each check starts a JVM, which three nodes doing every 5 s starved
     # CI's small runner (#137): so every 5 s only until a node first passes
     # (or 3 minutes pass, as long as make up waits), then every 30 s.
@@ -341,7 +355,8 @@ services:
 
   # One-shot jobs (profile "init") are run by `make up` with `docker compose
   # run` after the services are healthy. They aren't part of plain `up`,
-  # because `up --wait` treats any container that exits as a failure.
+  # because `up --wait` treats any container that exits as a failure (one
+  # another service waits for, as etcd-init, is fine).
 
   # Creates the topics, then sets the SCRAM users' passwords and the ACLs
   # (kafka/init.sh), removing any it doesn't list, then exits. Safe to re-run.
@@ -354,16 +369,20 @@ services:
       TELEMETRY_PARTITIONS: ${TELEMETRY_PARTITIONS:-12}
       ALERTS_PARTITIONS: ${ALERTS_PARTITIONS:-12}
       DEVICE_STATUS_PARTITIONS: ${DEVICE_STATUS_PARTITIONS:-12}
-      PULSESYNC_ADMIN_PASSWORD: ${KAFKA_ADMIN_PASSWORD:?}
       KAFKA_INGEST_PASSWORD: ${KAFKA_INGEST_PASSWORD:?}
       KAFKA_PERSIST_PASSWORD: ${KAFKA_PERSIST_PASSWORD:?}
       KAFKA_WORKERS_PASSWORD: ${KAFKA_WORKERS_PASSWORD:?}
       KAFKA_ALERTS_PASSWORD: ${KAFKA_ALERTS_PASSWORD:?}
       KAFKA_API_PASSWORD: ${KAFKA_API_PASSWORD:?}
-      KAFKA_UI_PASSWORD: ${KAFKA_UI_PASSWORD:?}
-      # Empty: no user for the integration tests (#103).
+      # Empty, and refused otherwise, where PULSESYNC_ENV is shared (#177).
+      KAFKA_UI_PASSWORD: ${KAFKA_UI_PASSWORD:-}
+      # Empty: no user for the integration tests (#103). Refused where
+      # PULSESYNC_ENV is shared (#177).
       KAFKA_TESTS_PASSWORD: ${KAFKA_TESTS_PASSWORD:-}
       KAFKA_BENCH_PASSWORD: ${KAFKA_BENCH_PASSWORD:-}
+      PULSESYNC_ENV: ${PULSESYNC_ENV:-dev}
+    # admin's password, which admin.properties reads (#177).
+    secrets: [kafka_admin_password]
     volumes:
       - *kafka-ca
       - *kafka-admin
@@ -1233,12 +1252,17 @@ services:
     image: redpandadata/console:v3.15.0@sha256:aa055a971965606f89c00cc2367e38c95f93f0cb3a4ff96701cbb117af8e23f8
     depends_on:
       <<: *kafka-ready
+    # Starts only where PULSESYNC_ENV is dev (#177), whatever starts it
+    # (`up --no-deps`, `run` included); the image's own entrypoint is
+    # ./console.
+    entrypoint: ["/bin/sh", "-c", "if [ \"$$PULSESYNC_ENV\" != dev ]; then echo \"kafka-ui runs only where PULSESYNC_ENV is dev, not $$PULSESYNC_ENV (#78, #177)\" >&2; exit 1; fi; exec ./console"]
     environment:
       KAFKA_BROKERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
       KAFKA_SASL_ENABLED: "true"
       KAFKA_SASL_MECHANISM: SCRAM-SHA-512
       KAFKA_SASL_USERNAME: kafka-ui
-      KAFKA_SASL_PASSWORD: ${KAFKA_UI_PASSWORD:?}
+      KAFKA_SASL_PASSWORD: ${KAFKA_UI_PASSWORD:-}
+      PULSESYNC_ENV: ${PULSESYNC_ENV:-dev}
       KAFKA_TLS_ENABLED: "true"
       KAFKA_TLS_CAFILEPATH: /etc/kafka/tls/ca.pem
     volumes:
@@ -1251,10 +1275,13 @@ services:
       timeout: 5s
       retries: 12
 
-# The Redis passwords each Redis container logs in with (#158), from
-# infra/.env. Compose copies each into /run/secrets/ in the containers that
-# list it, so none is in a container's environment.
+# The passwords containers log in with, from infra/.env: the Redis ones
+# (#158) and Kafka's admin's (#177). Compose copies each into /run/secrets/
+# in the containers that list it, so none is in a container's environment.
 secrets:
+  # Kafka's super user, for the nodes and kafka-init (#177).
+  kafka_admin_password:
+    environment: KAFKA_ADMIN_PASSWORD
   redis_replication_password:
     environment: REDIS_REPLICATION_PASSWORD
   redis_sentinel_password:

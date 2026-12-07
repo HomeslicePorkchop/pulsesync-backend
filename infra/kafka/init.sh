@@ -35,9 +35,33 @@ secret() {
 	printf '%s' "$value"
 }
 
-# admin.properties reads admin's password from PULSESYNC_ADMIN_PASSWORD.
-PULSESYNC_ADMIN_PASSWORD=$(secret PULSESYNC_ADMIN_PASSWORD)
-export PULSESYNC_ADMIN_PASSWORD
+# admin.properties reads admin's password from the compose secret
+# kafka_admin_password (#177).
+
+# A shared deployment (PULSESYNC_ENV=shared) must not have the integration
+# tests' user, which can write forged telemetry and alerts (#103, #177):
+# refuse to set it up there, rather than create it. (make up's init-env.sh
+# refuses it before Kafka starts; this catches a kafka-init run otherwise.)
+# Nor Kafka UI's, which can read every topic and whose UI doesn't run there:
+# refused likewise. Empty, both users and their ACLs are removed below.
+ui_user=
+case ${PULSESYNC_ENV:-dev} in
+dev) ui_user=required ;;
+shared)
+	if [ -n "${KAFKA_TESTS_PASSWORD:-}${KAFKA_TESTS_PASSWORD_FILE:-}" ]; then
+		echo "init.sh: KAFKA_TESTS_PASSWORD must be empty where PULSESYNC_ENV is shared: the integration tests' user can write to every service topic" >&2
+		exit 1
+	fi
+	if [ -n "${KAFKA_UI_PASSWORD:-}${KAFKA_UI_PASSWORD_FILE:-}" ]; then
+		echo "init.sh: KAFKA_UI_PASSWORD must be empty where PULSESYNC_ENV is shared: Kafka UI's user can read every service topic, and the UI doesn't run there" >&2
+		exit 1
+	fi
+	;;
+*)
+	echo "init.sh: PULSESYNC_ENV must be dev or shared, not \"$PULSESYNC_ENV\"" >&2
+	exit 1
+	;;
+esac
 
 # Every node, so the tools find one that answers. (Compose only starts
 # kafka-init once all three are healthy.)
@@ -189,7 +213,13 @@ allow api topic telemetry,alerts,alert-clears,device-status Read
 # Kafka UI browses the services' topics and groups but can't write or join a
 # group. They're named, so it can't read __consumer_offsets or a topic added
 # later.
-user kafka-ui KAFKA_UI_PASSWORD
+# Required where PULSESYNC_ENV is dev, so a missing password is an error
+# rather than a UI that can't log in; empty (and so removed) where shared.
+if [ "$ui_user" = required ]; then
+	user kafka-ui KAFKA_UI_PASSWORD
+else
+	user kafka-ui KAFKA_UI_PASSWORD optional
+fi
 allow kafka-ui topic telemetry,alerts,alert-clears,device-status Read,DescribeConfigs
 allow kafka-ui group persist,persist-alerts,workers,alerts Describe
 allow kafka-ui cluster kafka-cluster Describe,DescribeConfigs
