@@ -98,5 +98,7 @@ services:
       KONG_LB_HOST: ""
     ports:
       - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:${KONG_PROXY_HOST_PORT:-8000}:8000"
-      # Its status listener's /metrics, for the data VM's Prometheus (#178).
+      # Kong's status listener: /status/ready for Google's load balancer's
+      # health check (#180) and /metrics for the data VM's Prometheus (#178).
+      # The VPC firewall lets only those reach it (infra/cloud/layout.sh).
       - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:8100:8100"

@@ -14,8 +14,10 @@ compose.app-vm.yml, with documentation addresses for the VMs, and checks:
 - each Redis server and Sentinel listens on the port REDIS_PORTS gives it,
   and the local stack's services use those ports too;
 - an app VM runs only Kong, redis-ratelimit and the five services, one copy
-  each, publishes only Kong's proxy and status ports and the services'
-  metrics ports, on APP_BIND_IP, and waits for no data service;
+  each, publishes only Kong's proxy and status ports (the status port for
+  the load balancer's health check, #180, and the data VM's Prometheus) and
+  the services' metrics ports, on APP_BIND_IP, and waits for no data
+  service;
 - the data VM's Prometheus scrapes those ports at app-1 and app-2, which it
   maps to APP_1_IP and APP_2_IP, with the same jobs and ports as the local
   stack's compose-DNS jobs (#178).
@@ -129,6 +131,8 @@ for name, svc in app.items():
         fail(f"app VM: {name} doesn't run one copy")
     pubs = published(svc)
     if name == "kong":
+        # The proxy port, and the status port: the load balancer's health
+        # check (#180) and the data VM's Prometheus (#178).
         if sorted((ip, p, t) for ip, p, t in pubs if t == 8100) != [(APP_IP, 8100, 8100)] or \
                 sorted((ip, t) for ip, _, t in pubs if t != 8100) != [(APP_IP, 8000)]:
             fail(f"app VM: kong publishes {pubs}, not 8000 and 8100 on APP_BIND_IP")
