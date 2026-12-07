@@ -1262,7 +1262,9 @@ services:
       KAFKA_SASL_MECHANISM: SCRAM-SHA-512
       KAFKA_SASL_USERNAME: kafka-ui
       KAFKA_SASL_PASSWORD: ${KAFKA_UI_PASSWORD:-}
-      PULSESYNC_ENV: ${PULSESYNC_ENV:-dev}
+      # Unset means dev; set but empty is refused like any value but dev, so
+      # an empty PULSESYNC_ENV in the shell can't override a shared .env.
+      PULSESYNC_ENV: ${PULSESYNC_ENV-dev}
       KAFKA_TLS_ENABLED: "true"
       KAFKA_TLS_CAFILEPATH: /etc/kafka/tls/ca.pem
     volumes:
