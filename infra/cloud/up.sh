@@ -107,8 +107,9 @@ else
 		echo "(dry run) would create budget \"$BUDGET_NAME\": $CLOUD_BUDGET_USD USD/month on $acct"
 	elif gcloud billing budgets create --billing-account "$acct" --billing-project "$GCP_PROJECT" --display-name "$BUDGET_NAME" \
 		--budget-amount "${CLOUD_BUDGET_USD}USD" --filter-projects "projects/$GCP_PROJECT" \
+		--credit-types-treatment exclude-all-credits \
 		--threshold-rule percent=0.5 --threshold-rule percent=0.9 --threshold-rule percent=1.0 >/dev/null 2>"$tmp/err"; then
-		echo "Created budget \"$BUDGET_NAME\": $CLOUD_BUDGET_USD USD/month, alerts at 50/90/100 %"
+		echo "Created budget \"$BUDGET_NAME\": $CLOUD_BUDGET_USD USD/month before credits, alerts at 50/90/100 %"
 	else
 		echo "WARNING: couldn't create the budget, so no budget alert is set:" >&2
 		cat "$tmp/err" >&2

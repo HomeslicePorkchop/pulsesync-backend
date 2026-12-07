@@ -13,8 +13,10 @@ CLOUD_DATA_MACHINE=${CLOUD_DATA_MACHINE:-e2-standard-8}
 CLOUD_APP_MACHINE=${CLOUD_APP_MACHINE:-e2-standard-4}
 CLOUD_SIM_MACHINE=${CLOUD_SIM_MACHINE:-e2-standard-8}
 # A monthly budget on the project's billing account, in US dollars, with
-# alerts at 50 %, 90 % and 100 % of it; 0 skips it.
-CLOUD_BUDGET_USD=${CLOUD_BUDGET_USD:-50}
+# alerts at 50 %, 90 % and 100 % of it; 0 skips it. It counts spending
+# before credits, so it warns as credits are used up, not only once they're
+# gone.
+CLOUD_BUDGET_USD=${CLOUD_BUDGET_USD:-300}
 
 echo "$GCP_ZONE" | grep -Eqx "$GCP_REGION-[a-z]" ||
 	die "GCP_ZONE \"$GCP_ZONE\" isn't a zone of $GCP_REGION, like $GCP_REGION-b"
