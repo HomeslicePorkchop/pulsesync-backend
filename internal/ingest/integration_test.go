@@ -410,9 +410,6 @@ func TestIntegrationKongCountsTheFleetRateLimit(t *testing.T) {
 // the headers would be missing. The API's per-IP limit, counted per minute,
 // is used: the fleet's is per second, so its count starts again too often.
 // Other tests' requests from this address only make the count fall faster.
-// Each Kong worker adds its count to Redis every 0.1 s (sync_rate, #190) and
-// only then reads the shared count again, so the requests are spaced further
-// apart than that.
 func TestIntegrationKongInstancesShareRateLimits(t *testing.T) {
 	s := integrationStack(t)
 	// A minute's count starts again on the minute, so a sequence that
@@ -420,10 +417,7 @@ func TestIntegrationKongInstancesShareRateLimits(t *testing.T) {
 	var counts []int
 	for range 3 {
 		counts = counts[:0]
-		for i := range 6 {
-			if i > 0 {
-				time.Sleep(250 * time.Millisecond)
-			}
+		for range 6 {
 			// The API answers without a token with 401, after Kong counts it.
 			resp, err := http.Get(s.url + "/v1/me") //nolint:gosec,noctx // test URL from the environment
 			if err != nil {
