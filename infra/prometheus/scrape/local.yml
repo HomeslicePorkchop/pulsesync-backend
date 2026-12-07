@@ -1,0 +1,55 @@
+# The app tier's scrape jobs for the local stack (#178), mounted as
+# /etc/prometheus/scrape/apps.yml (see prometheus.yml): compose DNS returns
+# one A record per container, so every copy of Kong and the services is
+# found, however many there are. scrape/vms.yml is the data VM's.
+scrape_configs:
+  # Every Kong instance (#138), like the services below.
+  - job_name: kong
+    dns_sd_configs:
+      - names: ["kong"]
+        type: A
+        port: 8100
+        refresh_interval: 15s
+
+  # The load balancer in front of Kong (#138): one container, so a static
+  # target, whose up reads 0 when it's stopped.
+  - job_name: lb
+    static_configs:
+      - targets: ["lb:8405"]
+
+  - job_name: ingest
+    dns_sd_configs:
+      - names: ["ingest"]
+        type: A
+        port: 9101
+        refresh_interval: 15s
+
+  # Every instance, if persist or the workers are scaled: compose DNS returns
+  # one A record per container.
+  - job_name: persist
+    dns_sd_configs:
+      - names: ["persist"]
+        type: A
+        port: 9102
+        refresh_interval: 15s
+
+  - job_name: workers
+    dns_sd_configs:
+      - names: ["workers"]
+        type: A
+        port: 9103
+        refresh_interval: 15s
+
+  - job_name: api
+    dns_sd_configs:
+      - names: ["api"]
+        type: A
+        port: 9104
+        refresh_interval: 15s
+
+  - job_name: alerts
+    dns_sd_configs:
+      - names: ["alerts"]
+        type: A
+        port: 9105
+        refresh_interval: 15s

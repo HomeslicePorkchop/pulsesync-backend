@@ -156,6 +156,10 @@ rule "$FW_KAFKA_FROM_SIM" pulsesync-data --source-tags pulsesync-sim "$KAFKA_POR
 	"Kafka's EXTERNAL listener, from the sim VM (bench)"
 rule "$FW_LB" pulsesync-app --source-ranges "$LB_RANGES" "tcp:$KONG_PORT,tcp:$KONG_STATUS_PORT" \
 	"Kong, from Google's load balancer and its health checks only"
+rule "$FW_METRICS_FROM_DATA" pulsesync-app --source-tags pulsesync-data "$METRICS_PORTS" \
+	"The services' and Kong's metrics, from the data VM's Prometheus only (#178)"
+rule "$FW_PROMETHEUS_FROM_SIM" pulsesync-data --source-tags pulsesync-sim "$PROMETHEUS_PORT" \
+	"Prometheus's API, from the sim VM only (#178)"
 # Any other rule on the network was added by hand: up.sh doesn't remove it,
 # but it may let in more than the rules above.
 others=$(gc compute firewall-rules list --filter "network~/networks/$NET\$" --format 'value(name)' 2>/dev/null || true)
@@ -280,7 +284,7 @@ wait_healthy() {
 
 step "Data part on $DATA_VM"
 install_src "$DATA_VM"
-ssh_vm "$DATA_VM" "sudo sh $REMOTE_DIR/infra/cloud/remote.sh data $DATA_IP $IMAGE_REPO $commit $lb_ip"
+ssh_vm "$DATA_VM" "sudo sh $REMOTE_DIR/infra/cloud/remote.sh data $DATA_IP $IMAGE_REPO $commit $lb_ip $APP_IPS"
 
 step "App part on $APP_VMS"
 # The app VMs' settings and the CAs pass through here, readable only by you,

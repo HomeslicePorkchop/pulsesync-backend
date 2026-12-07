@@ -3,7 +3,7 @@
 # (/opt/pulsesync), so the VM runs the same scripts as the machine that
 # started cloud-up. Not for running by hand, though it's safe to re-run.
 #
-#   remote.sh data DATA_IP IMAGE_REPO COMMIT LB_IP
+#   remote.sh data DATA_IP IMAGE_REPO COMMIT LB_IP APP_1_IP APP_2_IP
 #       On the data VM: create infra/.env as a shared deployment if it's
 #       missing (generating the passwords and CAs here, and only here), set
 #       the deployment's settings in it, start the data part, then write the
@@ -39,9 +39,11 @@ ip_ok() { echo "$1" | grep -Eqx '10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}'; }
 
 case "${1:-}" in
 data)
-	[ $# -eq 5 ] || die "usage: remote.sh data DATA_IP IMAGE_REPO COMMIT LB_IP"
-	data_ip=$2 repo=$3 commit=$4 lb_ip=$5
+	[ $# -eq 7 ] || die "usage: remote.sh data DATA_IP IMAGE_REPO COMMIT LB_IP APP_1_IP APP_2_IP"
+	data_ip=$2 repo=$3 commit=$4 lb_ip=$5 app_1_ip=$6 app_2_ip=$7
 	ip_ok "$data_ip" || die "DATA_IP \"$data_ip\" isn't a 10.x address"
+	ip_ok "$app_1_ip" || die "APP_1_IP \"$app_1_ip\" isn't a 10.x address"
+	ip_ok "$app_2_ip" || die "APP_2_IP \"$app_2_ip\" isn't a 10.x address"
 	echo "$repo" | grep -Eqx '[a-z0-9.-]+-docker\.pkg\.dev/[a-z0-9-]+/[a-z0-9-]+' || die "bad IMAGE_REPO \"$repo\""
 	echo "$commit" | grep -Eqx '[0-9a-f]{40}' || die "bad COMMIT \"$commit\""
 	echo "$lb_ip" | grep -Eqx '[0-9]{1,3}(\.[0-9]{1,3}){3}' || die "bad LB_IP \"$lb_ip\""
@@ -50,6 +52,9 @@ data)
 	fi
 	set_env PULSESYNC_ENV shared
 	set_env DATA_BIND_IP "$data_ip"
+	# The app VMs, which its Prometheus scrapes as app-1 and app-2 (#178).
+	set_env APP_1_IP "$app_1_ip"
+	set_env APP_2_IP "$app_2_ip"
 	set_env PULSESYNC_IMAGE_REPO "$repo"
 	set_env PULSESYNC_IMAGE_TAG "$commit"
 	set_env PULSESYNC_PULL_POLICY always

@@ -733,12 +733,27 @@ services:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=7d
+      # Query limits well under the defaults (50M samples, 2 min, 20 at
+      # once), which nothing here needs: on a data VM, Prometheus's API is
+      # published for the sim VM (#178), and a runaway query there mustn't
+      # take the memory the data stores on the same VM use.
+      - --query.max-samples=5000000
+      - --query.timeout=30s
+      - --query.max-concurrency=4
+      # Remote read (/api/v1/read) has limits of its own, which the query
+      # ones don't cover (defaults 50M samples, 10 at once). /federate has
+      # none: the firewall (#180) and the VM's memory are its limits.
+      - --storage.remote.read-sample-limit=5000000
+      - --storage.remote.read-concurrent-limit=2
       # For the links in alert messages.
       - --web.external-url=http://localhost:${PROMETHEUS_HOST_PORT:-9090}
     ports:
       - "127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # The app tier's scrape jobs (#178): the local stack's, found through
+      # compose DNS. compose.data-vm.yml mounts the data VM's instead.
+      - ./prometheus/scrape/local.yml:/etc/prometheus/scrape/apps.yml:ro
       # Alert rules (#110), sent to alertmanager.
       - ./prometheus/rules:/etc/prometheus/rules:ro
       - prometheus-data:/prometheus

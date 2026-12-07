@@ -22,6 +22,7 @@ import (
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/alertsig"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/config"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/health"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/service"
 )
 
 const (
@@ -117,7 +118,7 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 	ops := http.NewServeMux()
 	ops.Handle("GET /metrics", promhttp.HandlerFor(m.reg, promhttp.HandlerOpts{}))
 	ops.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	opsSrv := &http.Server{Addr: cfg.MetricsAddr, Handler: ops, ReadHeaderTimeout: 5 * time.Second}
+	opsSrv := service.OpsServer(cfg.MetricsAddr, ops)
 
 	serveErr := make(chan error, 2)
 	for _, srv := range []*http.Server{apiSrv, opsSrv} {

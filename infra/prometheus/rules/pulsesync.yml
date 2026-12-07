@@ -29,11 +29,15 @@ groups:
 
       # Kong, behind lb, is the only way in for telemetry and the dashboard:
       # without either, every device looks silent.
-      # A stopped service container drops out of compose DNS, so its target
-      # and its up series disappear; lb's target is static, so its up reads
-      # 0. absent(up == 1) catches both. With no workers, every heartbeat
-      # alert below goes quiet too. Each service runs two copies (#138), so
-      # this fires only once every copy is gone.
+      # Locally, a stopped service container drops out of compose DNS, so its
+      # target and its up series disappear; on the GCP VMs (#178) its target
+      # is static, at its app VM, and its up reads 0. absent(up == 1)
+      # catches both. lb runs only locally, where its static target reads 0
+      # when it's stopped; with no lb job (the VMs) there's no up{job="lb"}
+      # at all, so that term never fires there. With no workers, every
+      # heartbeat alert below goes quiet too. Each service runs two copies
+      # (#138; one per app VM in the cloud), so this fires only once every
+      # copy is gone.
       - alert: ServiceDown
         expr: |
           label_replace(absent(up{job="ingest"} == 1), "job", "ingest", "", "")
@@ -42,7 +46,7 @@ groups:
           or label_replace(absent(up{job="api"} == 1), "job", "api", "", "")
           or label_replace(absent(up{job="alerts"} == 1), "job", "alerts", "", "")
           or label_replace(absent(up{job="kong"} == 1), "job", "kong", "", "")
-          or label_replace(absent(up{job="lb"} == 1), "job", "lb", "", "")
+          or max by (job) (up{job="lb"}) == 0
         for: 1m
         labels:
           severity: critical
@@ -50,24 +54,58 @@ groups:
           summary: "No {{ $labels.job }} instance is up"
           description: "Prometheus has scraped no running {{ $labels.job }} instance for a minute."
 
-      # Every service runs two copies (#138), and a stopped or crashed copy
-      # drops out of DNS, so neither ServiceDown nor TargetDown sees one go:
-      # the stack then runs without its spare, and the next failure is an
-      # outage. Fires while a service has one copy up (none is ServiceDown).
-      # A copy restarts by itself within seconds (restart: on-failure), so 2
-      # minutes means it isn't coming back. Scaled to one on purpose, it
-      # fires too.
+      # Every service runs two copies (#138): locally a stopped or crashed copy
+      # drops out of DNS, and on the GCP VMs, one per app VM, its target
+      # reads 0 (#178). Either way, ServiceDown doesn't fire and TargetDown
+      # leaves these jobs out, so this is the one alert for it, as it is
+      # locally: the stack then runs without its spare, and the next failure
+      # is an outage. Fires while a service has fewer than two copies up, or
+      # fewer up than are listed: a copy that's still there but fails its
+      # scrapes (hung, paused) counts as missing too, however many copies a
+      # service is scaled to. None up is ServiceDown. A copy restarts by
+      # itself within seconds (restart: on-failure), so 2 minutes means it
+      # isn't coming back. Scaled to one on purpose, it fires too.
       - alert: CopyMissing
-        expr: count by (job) (up{job=~"ingest|persist|workers|api|alerts|kong"} == 1) < 2
+        expr: |
+          count by (job) (up{job=~"ingest|persist|workers|api|alerts|kong"} == 1) < 2
+          or count by (job) (up{job=~"ingest|persist|workers|api|alerts|kong"} == 1)
+            < count by (job) (up{job=~"ingest|persist|workers|api|alerts|kong"})
         for: 2m
         labels:
           severity: warning
         annotations:
-          summary: "Only one {{ $labels.job }} copy is up"
-          description: "Prometheus has scraped one running {{ $labels.job }} copy for 2 minutes, not two, so losing it would stop the service."
+          summary: "{{ $labels.job }} is missing a copy"
+          description: "Running {{ $labels.job }} copies: {{ $value }}, for 2 minutes, fewer than two or than are listed, so the service is short of its spare."
 
+      # A whole app VM gone (#178): on the GCP VMs, every Kong and service
+      # target at one app VM (instance app-N:port, prometheus/scrape/vms.yml)
+      # reads 0 for a minute: stopped, rebooted, preempted or cut off. The
+      # other VM still serves everything, so like CopyMissing it means the
+      # spare is gone; this names the VM, and Alertmanager holds back the six
+      # CopyMissing alerts it would otherwise cause. Locally no target is an
+      # app-N one, so it never fires.
+      - alert: AppVMDown
+        expr: |
+          max by (vm) (
+            label_replace(
+              up{job=~"ingest|persist|workers|api|alerts|kong", instance=~"app-[0-9]+:[0-9]+"},
+              "vm", "$1", "instance", "(app-[0-9]+):[0-9]+"
+            )
+          ) == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "App VM {{ $labels.vm }} is down"
+          description: "Prometheus has scraped none of {{ $labels.vm }}'s Kong and services for a minute: the VM is down or unreachable, so every service runs on the other app VM alone."
+
+      # Any other target that's listed but can't be scraped. Not the services'
+      # and Kong's copies, which CopyMissing and ServiceDown cover: on the VMs
+      # their targets are static and read 0 when a copy stops, and locally
+      # they vanish instead, so including them would fire a second alert for
+      # a stopped copy in the cloud only (#178).
       - alert: TargetDown
-        expr: up == 0
+        expr: up{job!~"ingest|persist|workers|api|alerts|kong"} == 0
         for: 1m
         labels:
           severity: warning

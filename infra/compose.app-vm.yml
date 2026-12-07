@@ -16,7 +16,8 @@
 #
 # There is no lb: Kong publishes its proxy port on APP_BIND_IP, the VM's
 # private address (never 0.0.0.0; make up refuses it), for Google's load
-# balancer, which the VPC's firewall (#180) lets alone reach it.
+# balancer, which the VPC's firewall (#180) lets alone reach it, and its
+# status port for the data VM's Prometheus.
 
 x-data-hosts: &data-hosts
   kafka-1: ${DATA_HOST_IP:?set DATA_HOST_IP to the data VM's private address}
@@ -34,7 +35,10 @@ x-data-hosts: &data-hosts
 x-kafka-brokers: &kafka-brokers kafka-1:9094,kafka-2:9096,kafka-3:9097
 
 # Every service: one copy, no waiting on data services this project doesn't
-# have, the data VM's names, and Kafka's EXTERNAL listeners.
+# have, the data VM's names, and Kafka's EXTERNAL listeners. Each publishes
+# its metrics port on APP_BIND_IP for the data VM's Prometheus (#178;
+# prometheus/scrape/vms.yml), which the firewall lets alone reach (#180):
+# /metrics has no login.
 services:
   ingest:
     deploy:
@@ -43,6 +47,8 @@ services:
     extra_hosts: *data-hosts
     environment:
       KAFKA_BROKERS: *kafka-brokers
+    ports:
+      - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:9101:9101"
   persist:
     deploy:
       replicas: 1
@@ -50,6 +56,8 @@ services:
     extra_hosts: *data-hosts
     environment:
       KAFKA_BROKERS: *kafka-brokers
+    ports:
+      - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:9102:9102"
   workers:
     deploy:
       replicas: 1
@@ -57,6 +65,8 @@ services:
     extra_hosts: *data-hosts
     environment:
       KAFKA_BROKERS: *kafka-brokers
+    ports:
+      - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:9103:9103"
   alerts:
     deploy:
       replicas: 1
@@ -64,6 +74,8 @@ services:
     extra_hosts: *data-hosts
     environment:
       KAFKA_BROKERS: *kafka-brokers
+    ports:
+      - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:9105:9105"
   api:
     deploy:
       replicas: 1
@@ -71,6 +83,8 @@ services:
     extra_hosts: *data-hosts
     environment:
       KAFKA_BROKERS: *kafka-brokers
+    ports:
+      - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:9104:9104"
 
   kong:
     deploy:
@@ -84,7 +98,7 @@ services:
       KONG_LB_HOST: ""
     ports:
       - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:${KONG_PROXY_HOST_PORT:-8000}:8000"
-      # Kong's status listener, for Google's load balancer's health check
-      # (/status/ready, #180), which the VPC firewall lets only its ranges
-      # reach. It also serves /metrics, which #178 scrapes.
+      # Kong's status listener: /status/ready for Google's load balancer's
+      # health check (#180) and /metrics for the data VM's Prometheus (#178).
+      # The VPC firewall lets only those reach it (infra/cloud/layout.sh).
       - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:8100:8100"

@@ -57,7 +57,9 @@ FW_SSH=pulsesync-allow-iap-ssh
 FW_DATA_FROM_APP=pulsesync-allow-app-to-data
 FW_KAFKA_FROM_SIM=pulsesync-allow-sim-to-kafka
 FW_LB=pulsesync-allow-lb-to-kong
-FIREWALL_RULES="$FW_SSH $FW_DATA_FROM_APP $FW_KAFKA_FROM_SIM $FW_LB"
+FW_METRICS_FROM_DATA=pulsesync-allow-data-to-metrics
+FW_PROMETHEUS_FROM_SIM=pulsesync-allow-sim-to-prometheus
+FIREWALL_RULES="$FW_SSH $FW_DATA_FROM_APP $FW_KAFKA_FROM_SIM $FW_LB $FW_METRICS_FROM_DATA $FW_PROMETHEUS_FROM_SIM"
 
 # Google's ranges: IAP's TCP forwarding, and the global external Application
 # Load Balancer's proxies and health checks (infra/README.md, "Behind a load
@@ -70,6 +72,11 @@ DATA_PORTS=tcp:9094,tcp:9096,tcp:9097,tcp:6379,tcp:6380,tcp:26379-26381,tcp:5432
 KAFKA_PORTS=tcp:9094,tcp:9096,tcp:9097
 KONG_PORT=8000
 KONG_STATUS_PORT=8100
+# What the data VM's Prometheus scrapes on each app VM (#178;
+# infra/prometheus/scrape/vms.yml): the services' metrics ports and Kong's
+# status port. And Prometheus's own port, which the sim VM reads.
+METRICS_PORTS=tcp:9101-9105,tcp:$KONG_STATUS_PORT
+PROMETHEUS_PORT=tcp:9090
 
 # Where the stack lives on each VM, owned by root, which runs docker.
 REMOTE_DIR=/opt/pulsesync

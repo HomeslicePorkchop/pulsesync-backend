@@ -36,6 +36,7 @@ import (
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/health"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/kafkagroup"
 	"github.com/HomeslicePorkchop/pulsesync-backend/internal/recipients"
+	"github.com/HomeslicePorkchop/pulsesync-backend/internal/service"
 )
 
 // Topic is the Kafka topic alerts are consumed from.
@@ -157,7 +158,7 @@ func Run(ctx context.Context, common config.Config, log *slog.Logger) error {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	srv := &http.Server{Addr: cfg.MetricsAddr, Handler: ops, ReadHeaderTimeout: 5 * time.Second}
+	srv := service.OpsServer(cfg.MetricsAddr, ops)
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.MetricsAddr)
 	if err != nil {
 		return fmt.Errorf("alerts: listen on %s: %w", cfg.MetricsAddr, err)

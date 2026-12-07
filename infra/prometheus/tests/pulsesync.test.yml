@@ -39,13 +39,107 @@ tests:
             exp_annotations:
               summary: "No workers instance is up"
               description: "Prometheus has scraped no running workers instance for a minute."
+      # The services' copies are CopyMissing's and ServiceDown's (#178).
+      - eval_time: 2m30s
+        alertname: TargetDown
+        exp_alerts: []
+
+  # Any other target that can't be scraped is TargetDown: Alertmanager's
+  # from 1m15s.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="alertmanager", instance="alertmanager:9093"}'
+        values: '1x4 0x16'
+      - series: 'up{job="grafana", instance="grafana:3000"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: TargetDown
+        exp_alerts: []
       - eval_time: 2m30s
         alertname: TargetDown
         exp_alerts:
-          - exp_labels: { severity: warning, job: workers, instance: "workers:9103" }
+          - exp_labels: { severity: warning, job: alertmanager, instance: "alertmanager:9093" }
             exp_annotations:
-              summary: "workers target workers:9103 is down"
-              description: "Prometheus has failed to scrape workers:9103 for a minute."
+              summary: "alertmanager target alertmanager:9093 is down"
+              description: "Prometheus has failed to scrape alertmanager:9093 for a minute."
+
+  # The GCP VMs (#178): each service and Kong has one static target per app
+  # VM, and there's no lb. app-2's ingest stops at 1m15s: its target stays,
+  # reading 0. As locally, that's CopyMissing alone, after 2 minutes.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="ingest", instance="app-1:9101"}'
+        values: '1x30'
+      - series: 'up{job="ingest", instance="app-2:9101"}'
+        values: '1x4 0x26'
+      - series: 'up{job="persist", instance="app-1:9102"}'
+        values: '1x30'
+      - series: 'up{job="persist", instance="app-2:9102"}'
+        values: '1x30'
+      - series: 'up{job="workers", instance="app-1:9103"}'
+        values: '1x30'
+      - series: 'up{job="workers", instance="app-2:9103"}'
+        values: '1x30'
+      - series: 'up{job="api", instance="app-1:9104"}'
+        values: '1x30'
+      - series: 'up{job="api", instance="app-2:9104"}'
+        values: '1x30'
+      - series: 'up{job="alerts", instance="app-1:9105"}'
+        values: '1x30'
+      - series: 'up{job="alerts", instance="app-2:9105"}'
+        values: '1x30'
+      - series: 'up{job="kong", instance="app-1:8100"}'
+        values: '1x30'
+      - series: 'up{job="kong", instance="app-2:8100"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: CopyMissing
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: CopyMissing
+        exp_alerts:
+          - exp_labels: { severity: warning, job: ingest }
+            exp_annotations:
+              summary: "ingest is missing a copy"
+              description: "Running ingest copies: 1, for 2 minutes, fewer than two or than are listed, so the service is short of its spare."
+      - eval_time: 4m
+        alertname: TargetDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ServiceDown
+        exp_alerts: []
+
+  # The GCP VMs again: both ingest copies stop at 1m15s, which is
+  # ServiceDown. With no lb job there, lb's term stays quiet.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="ingest", instance="app-1:9101"}'
+        values: '1x4 0x16'
+      - series: 'up{job="ingest", instance="app-2:9101"}'
+        values: '1x4 0x16'
+      - series: 'up{job="persist", instance="app-1:9102"}'
+        values: '1x20'
+      - series: 'up{job="workers", instance="app-1:9103"}'
+        values: '1x20'
+      - series: 'up{job="api", instance="app-1:9104"}'
+        values: '1x20'
+      - series: 'up{job="alerts", instance="app-1:9105"}'
+        values: '1x20'
+      - series: 'up{job="kong", instance="app-1:8100"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ServiceDown
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: ServiceDown
+        exp_alerts:
+          - exp_labels: { severity: critical, job: ingest }
+            exp_annotations:
+              summary: "No ingest instance is up"
+              description: "Prometheus has scraped no running ingest instance for a minute."
 
   # A stopped container leaves no target at all: no up series for the workers
   # or the API, while a second ingest instance is down but the first is up.
@@ -133,19 +227,19 @@ tests:
         exp_alerts:
           - exp_labels: { severity: warning, job: ingest }
             exp_annotations:
-              summary: "Only one ingest copy is up"
-              description: "Prometheus has scraped one running ingest copy for 2 minutes, not two, so losing it would stop the service."
+              summary: "ingest is missing a copy"
+              description: "Running ingest copies: 1, for 2 minutes, fewer than two or than are listed, so the service is short of its spare."
       - eval_time: 3m30s
         alertname: CopyMissing
         exp_alerts:
           - exp_labels: { severity: warning, job: ingest }
             exp_annotations:
-              summary: "Only one ingest copy is up"
-              description: "Prometheus has scraped one running ingest copy for 2 minutes, not two, so losing it would stop the service."
+              summary: "ingest is missing a copy"
+              description: "Running ingest copies: 1, for 2 minutes, fewer than two or than are listed, so the service is short of its spare."
           - exp_labels: { severity: warning, job: kong }
             exp_annotations:
-              summary: "Only one kong copy is up"
-              description: "Prometheus has scraped one running kong copy for 2 minutes, not two, so losing it would stop the service."
+              summary: "kong is missing a copy"
+              description: "Running kong copies: 1, for 2 minutes, fewer than two or than are listed, so the service is short of its spare."
 
   # The Watchdog fires whatever the series.
   - interval: 15s
@@ -821,4 +915,88 @@ tests:
     alert_rule_test:
       - eval_time: 3m
         alertname: AlertSignaturesNotChecked
+        exp_alerts: []
+
+  # Scaled to three, one copy still listed but failing its scrapes from
+  # 1m15s (hung or paused, #178): two up is fewer than listed, so
+  # CopyMissing fires, with the count. Three up raises nothing.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="api", instance="api-1:9104"}'
+        values: '1x30'
+      - series: 'up{job="api", instance="api-2:9104"}'
+        values: '1x30'
+      - series: 'up{job="api", instance="api-3:9104"}'
+        values: '1x4 0x26'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: CopyMissing
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: CopyMissing
+        exp_alerts:
+          - exp_labels: { severity: warning, job: api }
+            exp_annotations:
+              summary: "api is missing a copy"
+              description: "Running api copies: 2, for 2 minutes, fewer than two or than are listed, so the service is short of its spare."
+      - eval_time: 4m
+        alertname: TargetDown
+        exp_alerts: []
+
+  # A whole app VM gone (#178): every target at app-2 reads 0 from 1m15s.
+  # AppVMDown names it after a minute; the six CopyMissing alerts it also
+  # causes are held back by Alertmanager (inhibit_rules), not here.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="ingest", instance="app-1:9101"}'
+        values: '1x20'
+      - series: 'up{job="ingest", instance="app-2:9101"}'
+        values: '1x4 0x16'
+      - series: 'up{job="persist", instance="app-1:9102"}'
+        values: '1x20'
+      - series: 'up{job="persist", instance="app-2:9102"}'
+        values: '1x4 0x16'
+      - series: 'up{job="workers", instance="app-1:9103"}'
+        values: '1x20'
+      - series: 'up{job="workers", instance="app-2:9103"}'
+        values: '1x4 0x16'
+      - series: 'up{job="api", instance="app-1:9104"}'
+        values: '1x20'
+      - series: 'up{job="api", instance="app-2:9104"}'
+        values: '1x4 0x16'
+      - series: 'up{job="alerts", instance="app-1:9105"}'
+        values: '1x20'
+      - series: 'up{job="alerts", instance="app-2:9105"}'
+        values: '1x4 0x16'
+      - series: 'up{job="kong", instance="app-1:8100"}'
+        values: '1x20'
+      - series: 'up{job="kong", instance="app-2:8100"}'
+        values: '1x4 0x16'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: AppVMDown
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: AppVMDown
+        exp_alerts:
+          - exp_labels: { severity: warning, vm: app-2 }
+            exp_annotations:
+              summary: "App VM app-2 is down"
+              description: "Prometheus has scraped none of app-2's Kong and services for a minute: the VM is down or unreachable, so every service runs on the other app VM alone."
+
+  # One copy down on app-2 isn't the VM: AppVMDown stays quiet. Nor does it
+  # fire locally, where no target is an app-N one, however many are down.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="ingest", instance="app-2:9101"}'
+        values: '0x20'
+      - series: 'up{job="kong", instance="app-2:8100"}'
+        values: '1x20'
+      - series: 'up{job="ingest", instance="ingest-1:9101"}'
+        values: '0x20'
+      - series: 'up{job="api", instance="api-1:9104"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: AppVMDown
         exp_alerts: []

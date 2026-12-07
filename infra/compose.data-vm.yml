@@ -11,9 +11,9 @@
 #
 # DATA_BIND_IP is this VM's private address, never 0.0.0.0 (make up refuses
 # it): nothing is published on any other interface, and the VPC's firewall
-# (#180) lets only the app VMs, and for Kafka's EXTERNAL the sim VM, reach
-# these ports. Prometheus and Grafana stay on 127.0.0.1, reached through an
-# SSH tunnel.
+# (#180) lets only the app VMs, and for Kafka's EXTERNAL and Prometheus the
+# sim VM, reach these ports. Grafana stays on 127.0.0.1, reached through an
+# SSH tunnel; Alertmanager isn't published at all.
 services:
   kafka-1:
     environment:
@@ -53,3 +53,18 @@ services:
   timescaledb-2:
     ports: !override
       - "${DATA_BIND_IP:?set DATA_BIND_IP to the data VM's private address}:5433:5433"
+
+  # Scrapes the two app VMs (#178): scrape/vms.yml's targets app-1 and
+  # app-2, mapped here to their private addresses, in place of the local
+  # stack's compose-DNS jobs. Published on DATA_BIND_IP for the sim VM,
+  # which reads the experiments' metrics (#15; the firewall lets only it
+  # in). Its API has no login, but its admin and lifecycle endpoints are off
+  # (no --web.enable-admin-api or --web.enable-lifecycle).
+  prometheus:
+    extra_hosts:
+      app-1: ${APP_1_IP:?set APP_1_IP to the first app VM's private address}
+      app-2: ${APP_2_IP:?set APP_2_IP to the second app VM's private address}
+    ports: !override
+      - "${DATA_BIND_IP:?set DATA_BIND_IP to the data VM's private address}:9090:9090"
+    volumes:
+      - ./prometheus/scrape/vms.yml:/etc/prometheus/scrape/apps.yml:ro

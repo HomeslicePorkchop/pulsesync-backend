@@ -85,8 +85,8 @@ endif
 # the files, and then `ps`, `stop` and `exec` don't fail but act on the
 # project infra/.env names, ignoring -p. So no target runs without them.
 ifeq ($(PART),data)
-ifeq ($(call env_setting,DATA_BIND_IP,),)
-$(error PART=data needs DATA_BIND_IP, the data VM's private address, in infra/.env (see infra/README.md))
+ifeq ($(and $(call env_setting,DATA_BIND_IP,),$(call env_setting,APP_1_IP,),$(call env_setting,APP_2_IP,)),)
+$(error PART=data needs DATA_BIND_IP, the data VM's private address, and APP_1_IP and APP_2_IP, the app VMs', in infra/.env (see infra/README.md))
 endif
 endif
 ifeq ($(PART),app)
@@ -104,15 +104,18 @@ compose_args        = $(compose_args_$(PART))
 # Each must be a private IPv4 address (10/8, 172.16/12, 192.168/16, or
 # 127/8 to try the parts on one machine): never 0.0.0.0, which would publish
 # the data stores, or Kong, on every interface, nor a public address.
-# DATA_HOST_IP may also be host-gateway, compose's name for this host, to try
-# the parts on one machine with Docker Desktop (see infra/README.md).
+# DATA_HOST_IP, and the data VM's APP_1_IP and APP_2_IP (the app VMs, which
+# its Prometheus scrapes, #178), may also be host-gateway, compose's name for
+# this host, to try the parts on one machine with Docker Desktop (see
+# infra/README.md).
 check_part = @check_ip() { printf '%s\n' "$$2" | grep -Eqx '(10\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])|192\.168|127\.[0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}' \
 		&& ! printf '%s\n' "$$2" | grep -Eq '(^|\.)(25[6-9]|2[6-9][0-9]|[3-9][0-9]{2}|0[0-9])' \
 		|| { echo "$$1 \"$$2\" must be a private IPv4 address (10/8, 172.16/12, 192.168/16 or 127/8; see infra/README.md)" >&2; exit 2; }; }; \
 	case "$$CHECK_PART" in \
-	"") if [ -n "$$CHECK_DATA_BIND_IP$$CHECK_DATA_HOST_IP$$CHECK_APP_BIND_IP" ]; then \
-		echo "infra/.env sets DATA_BIND_IP, DATA_HOST_IP or APP_BIND_IP, so this is a data or an app VM: use make up PART=data or PART=app (see infra/README.md)" >&2; exit 2; fi;; \
+	"") if [ -n "$$CHECK_DATA_BIND_IP$$CHECK_DATA_HOST_IP$$CHECK_APP_BIND_IP$$CHECK_APP_1_IP$$CHECK_APP_2_IP" ]; then \
+		echo "infra/.env sets DATA_BIND_IP, DATA_HOST_IP, APP_BIND_IP, APP_1_IP or APP_2_IP, so this is a data or an app VM: use make up PART=data or PART=app (see infra/README.md)" >&2; exit 2; fi;; \
 	data) check_ip DATA_BIND_IP "$$CHECK_DATA_BIND_IP"; \
+		for v in APP_1_IP APP_2_IP; do eval "a=\$$CHECK_$$v"; [ "$$a" = host-gateway ] || check_ip "$$v" "$$a"; done; \
 		if docker info --format '{{json .SecurityOptions}}' 2>/dev/null | grep -q rootless; then \
 			echo "a data VM needs rootful Docker with its iptables rules (see infra/README.md): rootless Docker hides remote clients' addresses from TimescaleDB" >&2; exit 2; fi;; \
 	app) check_ip APP_BIND_IP "$$CHECK_APP_BIND_IP"; \
@@ -279,8 +282,13 @@ monitoring-check: AMTOOL = docker run --rm --entrypoint amtool -v "$(CURDIR)/inf
 monitoring-check:
 	@test -n "$(PROMETHEUS_IMAGE)" -a -n "$(ALERTMANAGER_IMAGE)" || \
 		{ echo "monitoring-check: couldn't find the prom/prometheus and prom/alertmanager images in infra/compose.data.yml" >&2; exit 1; }
-	docker run --rm --entrypoint promtool -v "$(CURDIR)/infra/prometheus:/etc/prometheus:ro" $(PROMETHEUS_IMAGE) \
-		check config /etc/prometheus/prometheus.yml
+	@# With each set of app-tier jobs (#178): the local stack's and a data VM's.
+	for f in local vms; do \
+		docker run --rm --entrypoint promtool -v "$(CURDIR)/infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+			-v "$(CURDIR)/infra/prometheus/rules:/etc/prometheus/rules:ro" \
+			-v "$(CURDIR)/infra/prometheus/scrape/$$f.yml:/etc/prometheus/scrape/apps.yml:ro" $(PROMETHEUS_IMAGE) \
+			check config /etc/prometheus/prometheus.yml || exit 1; \
+	done
 	docker run --rm --entrypoint promtool -v "$(CURDIR)/infra/prometheus:/etc/prometheus:ro" $(PROMETHEUS_IMAGE) \
 		test rules /etc/prometheus/tests/pulsesync.test.yml
 	$(AMTOOL) check-config /etc/alertmanager/pulsesync/alertmanager.yml
@@ -292,6 +300,8 @@ monitoring-check:
 		--verify.receivers=discord alertname=AlertDeliveryFailing severity=critical
 	$(AMTOOL) config routes test --config.file=/etc/alertmanager/pulsesync/alertmanager.yml \
 		--verify.receivers=discord alertname=TargetDown severity=warning
+	$(AMTOOL) config routes test --config.file=/etc/alertmanager/pulsesync/alertmanager.yml \
+		--verify.receivers=discord alertname=AppVMDown severity=warning
 
 ## redis-ports-check: test infra/redis/ports.sh's port lookups and its rewriting of the old ports saved in Redis's volumes, in the pinned Redis image (#176; needs Docker)
 redis-ports-check:
@@ -312,6 +322,8 @@ up: override export CHECK_PART := $(PART)
 up: override export CHECK_DATA_BIND_IP := $(call env_setting,DATA_BIND_IP,)
 up: override export CHECK_APP_BIND_IP := $(call env_setting,APP_BIND_IP,)
 up: override export CHECK_DATA_HOST_IP := $(call env_setting,DATA_HOST_IP,)
+up: override export CHECK_APP_1_IP := $(call env_setting,APP_1_IP,)
+up: override export CHECK_APP_2_IP := $(call env_setting,APP_2_IP,)
 up:
 	$(check_project_name)
 	$(check_part)
