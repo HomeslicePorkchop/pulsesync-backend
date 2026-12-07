@@ -3,10 +3,11 @@
 # (/opt/pulsesync), so the VM runs the same scripts as the machine that
 # started cloud-up. Not for running by hand, though it's safe to re-run.
 #
-#   remote.sh data DATA_IP IMAGE_REPO COMMIT LB_IP APP_1_IP APP_2_IP
+#   remote.sh data DATA_IP IMAGE_REPO COMMIT LB_IP APP_1_IP APP_2_IP DASHBOARD_HOSTS
 #       On the data VM: create infra/.env as a shared deployment if it's
 #       missing (generating the passwords and CAs here, and only here), set
-#       the deployment's settings in it, start the data part, then write the
+#       the deployment's settings in it, start the data part, register the
+#       experiments' simulated devices (#179), then write the
 #       app VMs' settings and the three CAs to ~SUDO_USER/pulsesync-app/,
 #       readable only by that user, for up.sh to copy to the app VMs.
 #   remote.sh app DATA_IP APP_IP
@@ -39,8 +40,12 @@ ip_ok() { echo "$1" | grep -Eqx '10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}'; }
 
 case "${1:-}" in
 data)
-	[ $# -eq 7 ] || die "usage: remote.sh data DATA_IP IMAGE_REPO COMMIT LB_IP APP_1_IP APP_2_IP"
-	data_ip=$2 repo=$3 commit=$4 lb_ip=$5 app_1_ip=$6 app_2_ip=$7
+	[ $# -eq 8 ] || die "usage: remote.sh data DATA_IP IMAGE_REPO COMMIT LB_IP APP_1_IP APP_2_IP DASHBOARD_HOSTS"
+	data_ip=$2 repo=$3 commit=$4 lb_ip=$5 app_1_ip=$6 app_2_ip=$7 dashboard_hosts=$8
+	# As layout.sh checks it: case for the whole value, then its shape.
+	case $dashboard_hosts in *[!a-z0-9.,-]* | "") die "bad DASHBOARD_HOSTS \"$dashboard_hosts\"" ;; esac
+	echo "$dashboard_hosts" | grep -Eqx '[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(,[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+)*' ||
+		die "bad DASHBOARD_HOSTS \"$dashboard_hosts\""
 	ip_ok "$data_ip" || die "DATA_IP \"$data_ip\" isn't a 10.x address"
 	ip_ok "$app_1_ip" || die "APP_1_IP \"$app_1_ip\" isn't a 10.x address"
 	ip_ok "$app_2_ip" || die "APP_2_IP \"$app_2_ip\" isn't a 10.x address"
@@ -69,7 +74,33 @@ data)
 	set_env FCM_CREDENTIALS adc
 	# The load balancer's backend and firewall rule are for Kong on 8000.
 	set_env KONG_PROXY_HOST_PORT 8000
+	# The hosted dashboard (pulsesync-dashboard#45), and only it: Kong lets
+	# it call the API (CORS) and the API lets it open the live feed (#179).
+	# With the scheme in both: the API's WebSocket library matches a pattern
+	# with :// against the Origin's scheme and host, so a plain-HTTP page on
+	# those hosts is refused too.
+	origins=
+	for h in $(echo "$dashboard_hosts" | tr , ' '); do origins="$origins,https://$h"; done
+	set_env DASHBOARD_ORIGINS "${origins#,}"
+	set_env API_LIVE_ORIGINS "${origins#,}"
+	# The benchmarks' read-only Kafka user, for pulsesync-sim-bench's alert
+	# recorder on the sim VM (pulsesync-sim-bench#9): generated once, here,
+	# and kept, as the other passwords are. Allowed where PULSESYNC_ENV is
+	# shared (#177); it can read the alerts topic only.
+	# Read as compose reads it (export, = or :, quotes, a trailing comment),
+	# so a hand-edited KAFKA_BENCH_PASSWORD="" counts as empty too.
+	bench=$(tr -d '\r' <infra/.env | sed -nE 's/^[[:space:]]*(export[[:space:]]+)?KAFKA_BENCH_PASSWORD[[:space:]]*[=:][[:space:]]*//p' | tail -n 1 |
+		sed -E "s/^\"([^\"]*)\".*/\1/;t;s/^'([^']*)'.*/\1/;t;s/^#.*//;s/[[:space:]]#.*//;s/[[:space:]]+$//")
+	if [ -z "$bench" ]; then
+		set_env KAFKA_BENCH_PASSWORD "$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)"
+	fi
 	make up PART=data UP_BUILD=--no-build
+	# The devices pulsesync-sim-bench's run.sh sends as, besides the default
+	# sim ones make up registers: eval (5,000) and, for runs split over two
+	# simulator processes, evalb (2,500), in 4 wards each (#179). Safe to
+	# re-run: existing devices are kept.
+	make seed-sim PART=data SIM_PREFIX=eval SIM_DEVICES=5000 SIM_WARDS=4
+	make seed-sim PART=data SIM_PREFIX=evalb SIM_DEVICES=2500 SIM_WARDS=4
 
 	rm -rf "$incoming"
 	mkdir -m 700 "$incoming"
@@ -100,5 +131,5 @@ app)
 	rm -rf "$incoming"
 	make up PART=app UP_BUILD=--no-build
 	;;
-*) die "usage: remote.sh data DATA_IP IMAGE_REPO COMMIT LB_IP | app DATA_IP APP_IP" ;;
+*) die "usage: remote.sh data DATA_IP IMAGE_REPO COMMIT LB_IP APP_1_IP APP_2_IP DASHBOARD_HOSTS | app DATA_IP APP_IP" ;;
 esac

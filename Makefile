@@ -149,6 +149,9 @@ CLOUD_APP_MACHINE      = e2-standard-4
 CLOUD_SIM_MACHINE      = e2-standard-8
 CLOUD_BUDGET_USD       = 300
 CLOUD_DRY_RUN         ?=
+# The hosted dashboard's hosts, the only browser origins the cloud API
+# accepts (#179): Firebase Hosting's two for the project.
+CLOUD_DASHBOARD_HOSTS  = $(GCP_PROJECT).web.app,$(GCP_PROJECT).firebaseapp.com
 
 # The images compose runs (#156), found as the host ports are. Left empty
 # (or only PULSESYNC_PULL_POLICY=never), localhost/<project>/<service>:dev,
@@ -185,7 +188,7 @@ ALERTMANAGER_IMAGE := $(shell sed -n 's/^ *image: *\(prom\/alertmanager:.*\)$$/\
 # The image redis-ports-check runs ports.sh in: the Redis servers' pinned one.
 REDIS_IMAGE        := $(shell sed -n 's/^ *image: *\(redis:.*\)$$/\1/p' infra/compose.data.yml | head -n 1)
 
-.PHONY: all build $(SERVICES) parts-check redis-ports-check test test-integration test-failover test-db-failover db-roles lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking monitoring-check up down seed-sim seed-staff alert-timeline redeploy docker cloud-registry cloud-push cloud-up cloud-down clean
+.PHONY: all build $(SERVICES) parts-check redis-ports-check test test-integration test-failover test-db-failover db-roles lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking monitoring-check up down seed-sim seed-staff alert-timeline redeploy docker cloud-registry cloud-push cloud-up cloud-down cloud-staff clean
 
 all: build
 
@@ -457,10 +460,27 @@ cloud-up cloud-down: export CLOUD_APP_MACHINE := $(CLOUD_APP_MACHINE)
 cloud-up cloud-down: export CLOUD_SIM_MACHINE := $(CLOUD_SIM_MACHINE)
 cloud-up cloud-down: export CLOUD_BUDGET_USD := $(CLOUD_BUDGET_USD)
 cloud-up cloud-down: export CLOUD_DRY_RUN := $(CLOUD_DRY_RUN)
+cloud-up cloud-down: export CLOUD_DASHBOARD_HOSTS := $(CLOUD_DASHBOARD_HOSTS)
 cloud-up:
 	infra/cloud/up.sh
 cloud-down:
 	infra/cloud/down.sh
+
+## cloud-staff: allow a Firebase user to use the cloud deployment's API, or change their role: make cloud-staff STAFF_UID=<Firebase UID> STAFF_EMAIL=<email> STAFF_ROLE=clinician|viewer (required: no default)
+cloud-staff: export GCP_PROJECT := $(GCP_PROJECT)
+cloud-staff: export GCP_REGION := $(GCP_REGION)
+cloud-staff: export GCP_REPOSITORY := $(GCP_REPOSITORY)
+cloud-staff: export GCP_VM_SERVICE_ACCOUNT := $(GCP_VM_SERVICE_ACCOUNT)
+cloud-staff: export GCP_ZONE := $(GCP_ZONE)
+cloud-staff: export CLOUD_DRY_RUN := $(CLOUD_DRY_RUN)
+cloud-staff: export STAFF_UID := $(STAFF_UID)
+cloud-staff: export STAFF_EMAIL := $(STAFF_EMAIL)
+# Not seed-staff's clinician default (STAFF_ROLE ?= above): for the shared
+# deployment the role must be given, so re-running this to fix an email
+# can't quietly promote a viewer.
+cloud-staff: export STAFF_ROLE := $(if $(filter file,$(origin STAFF_ROLE)),,$(STAFF_ROLE))
+cloud-staff:
+	infra/cloud/staff.sh
 
 clean:
 	rm -rf $(BIN_DIR)

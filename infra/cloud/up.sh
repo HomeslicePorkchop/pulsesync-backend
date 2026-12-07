@@ -284,7 +284,7 @@ wait_healthy() {
 
 step "Data part on $DATA_VM"
 install_src "$DATA_VM"
-ssh_vm "$DATA_VM" "sudo sh $REMOTE_DIR/infra/cloud/remote.sh data $DATA_IP $IMAGE_REPO $commit $lb_ip $APP_IPS"
+ssh_vm "$DATA_VM" "sudo sh $REMOTE_DIR/infra/cloud/remote.sh data $DATA_IP $IMAGE_REPO $commit $lb_ip $APP_IPS $CLOUD_DASHBOARD_HOSTS"
 
 step "App part on $APP_VMS"
 # The app VMs' settings and the CAs pass through here, readable only by you,
