@@ -425,9 +425,20 @@ services:
         restart: true
     # The compose network, and redis-ratelimit's, which only Kong joins.
     networks: [default, ratelimit]
+    # nginx's worker_connections defaults to the open-file limit, which
+    # Docker on the GCP VMs leaves at 1,024: 4 workers on an e2-standard-4
+    # app VM then hold only 4,096 connections, and under a 5,000-device load
+    # Google's load balancer opens more, so Kong closes them and the
+    # balancer answers 503 (pulsesync-sim-bench#9). Raised here, with
+    # worker_connections set below to fit within it.
+    ulimits:
+      nofile: {soft: 65536, hard: 65536}
     environment:
       # DB-less: all routes and plugins come from kong.yml (rendered by render.sh).
       KONG_DATABASE: "off"
+      # Connections per nginx worker (clients and upstreams together); see
+      # ulimits above.
+      KONG_NGINX_EVENTS_WORKER_CONNECTIONS: "16384"
       SIM_FLEET_API_KEY: ${SIM_FLEET_API_KEY:?}
       INGEST_GATEWAY_KEY: ${INGEST_GATEWAY_KEY:?}
       SIM_FLEET_RATE_LIMIT: ${SIM_FLEET_RATE_LIMIT:-20000}

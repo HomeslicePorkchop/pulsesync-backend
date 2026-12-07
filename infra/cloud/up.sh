@@ -126,9 +126,15 @@ exists compute networks subnets describe "$SUBNET" --region "$GCP_REGION" ||
 		--range "$SUBNET_RANGE" --enable-private-ip-google-access
 exists compute routers describe "$ROUTER" --region "$GCP_REGION" ||
 	change compute routers create "$ROUTER" --network "$NET" --region "$GCP_REGION"
-exists compute routers nats describe "$NAT" --router "$ROUTER" --region "$GCP_REGION" ||
+# Set again on a re-run, so a NAT created before these settings gets them.
+if exists compute routers nats describe "$NAT" --router "$ROUTER" --region "$GCP_REGION"; then
+	change compute routers nats update "$NAT" --router "$ROUTER" --region "$GCP_REGION" \
+		--enable-dynamic-port-allocation --min-ports-per-vm "$NAT_MIN_PORTS" --max-ports-per-vm "$NAT_MAX_PORTS"
+else
 	change compute routers nats create "$NAT" --router "$ROUTER" --region "$GCP_REGION" \
-		--nat-all-subnet-ip-ranges --auto-allocate-nat-external-ips
+		--nat-all-subnet-ip-ranges --auto-allocate-nat-external-ips \
+		--enable-dynamic-port-allocation --min-ports-per-vm "$NAT_MIN_PORTS" --max-ports-per-vm "$NAT_MAX_PORTS"
+fi
 
 step "Firewall rules (the network denies all other inbound traffic)"
 # rule NAME TARGET_TAG SOURCE_FLAG SOURCES PORTS DESCRIPTION: created, or set
