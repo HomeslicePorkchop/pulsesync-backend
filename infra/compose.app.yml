@@ -485,7 +485,10 @@ services:
       KONG_NEW_DNS_CLIENT: "on"
       KONG_RESOLVER_VALID_TTL: "5"
       KONG_RESOLVER_STALE_TTL: "5"
-      # Serves /metrics for Prometheus; only reachable on the compose network.
+      # Serves /metrics for Prometheus, and /status/ready for lb's and Google's
+      # load balancer's health checks. Only on the compose network locally;
+      # an app VM also publishes it on its private address, for Google's
+      # load balancer only (compose.app-vm.yml, #180).
       KONG_STATUS_LISTEN: 0.0.0.0:8100
       KONG_PROXY_ACCESS_LOG: /dev/stdout
       KONG_PROXY_ERROR_LOG: /dev/stderr

@@ -136,6 +136,16 @@ GCP_PROJECT            = pulsesync-48c25
 GCP_REGION             = us-east1
 GCP_REPOSITORY         = pulsesync
 GCP_VM_SERVICE_ACCOUNT = pulsesync-alerts@$(GCP_PROJECT).iam.gserviceaccount.com
+# The deployment cloud-up creates (#180; infra/cloud/layout.sh): the zone,
+# the VMs' machine types, and the monthly budget alert in US dollars (0 for
+# none). CLOUD_DRY_RUN=1 (on the command line or in the environment) prints
+# what cloud-up or cloud-down would change instead.
+GCP_ZONE               = $(GCP_REGION)-b
+CLOUD_DATA_MACHINE     = e2-standard-8
+CLOUD_APP_MACHINE      = e2-standard-4
+CLOUD_SIM_MACHINE      = e2-standard-8
+CLOUD_BUDGET_USD       = 50
+CLOUD_DRY_RUN         ?=
 
 # The images compose runs (#156), found as the host ports are. Left empty
 # (or only PULSESYNC_PULL_POLICY=never), localhost/<project>/<service>:dev,
@@ -172,7 +182,7 @@ ALERTMANAGER_IMAGE := $(shell sed -n 's/^ *image: *\(prom\/alertmanager:.*\)$$/\
 # The image redis-ports-check runs ports.sh in: the Redis servers' pinned one.
 REDIS_IMAGE        := $(shell sed -n 's/^ *image: *\(redis:.*\)$$/\1/p' infra/compose.data.yml | head -n 1)
 
-.PHONY: all build $(SERVICES) parts-check redis-ports-check test test-integration test-failover test-db-failover db-roles lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking monitoring-check up down seed-sim seed-staff alert-timeline redeploy docker cloud-registry cloud-push clean
+.PHONY: all build $(SERVICES) parts-check redis-ports-check test test-integration test-failover test-db-failover db-roles lint vet vulncheck proto proto-generate proto-check proto-ts-check proto-breaking monitoring-check up down seed-sim seed-staff alert-timeline redeploy docker cloud-registry cloud-push cloud-up cloud-down clean
 
 all: build
 
@@ -422,6 +432,23 @@ cloud-push:
 	commit=$$(infra/cloud/push.sh check) && \
 		GOWORK=off $(cloud_push_make) vulncheck && \
 		infra/cloud/push.sh push "$$commit"
+
+## cloud-up: create (or bring up to date) the GCP deployment from a clean, pushed commit whose images cloud-push pushed: VMs, network, firewall, the stack, and an HTTPS load balancer at https://<ip>.sslip.io (asks first; costs money while it runs; see infra/README.md)
+## cloud-down: delete the GCP deployment, its data included, keeping the static IP, the registry and the budget (asks first)
+cloud-up cloud-down: export GCP_PROJECT := $(GCP_PROJECT)
+cloud-up cloud-down: export GCP_REGION := $(GCP_REGION)
+cloud-up cloud-down: export GCP_REPOSITORY := $(GCP_REPOSITORY)
+cloud-up cloud-down: export GCP_VM_SERVICE_ACCOUNT := $(GCP_VM_SERVICE_ACCOUNT)
+cloud-up cloud-down: export GCP_ZONE := $(GCP_ZONE)
+cloud-up cloud-down: export CLOUD_DATA_MACHINE := $(CLOUD_DATA_MACHINE)
+cloud-up cloud-down: export CLOUD_APP_MACHINE := $(CLOUD_APP_MACHINE)
+cloud-up cloud-down: export CLOUD_SIM_MACHINE := $(CLOUD_SIM_MACHINE)
+cloud-up cloud-down: export CLOUD_BUDGET_USD := $(CLOUD_BUDGET_USD)
+cloud-up cloud-down: export CLOUD_DRY_RUN := $(CLOUD_DRY_RUN)
+cloud-up:
+	infra/cloud/up.sh
+cloud-down:
+	infra/cloud/down.sh
 
 clean:
 	rm -rf $(BIN_DIR)
