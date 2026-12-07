@@ -135,6 +135,32 @@ jobs:
       - name: make up
         run: make up UP_BUILD="--no-build --pull never"
 
+      # infra/redeploy.sh compares each copy's config hash with `docker
+      # compose config --hash`, which compose before 5.5 (CI's 5.1.3
+      # included) computes without the service's env_file, so a service it
+      # replaces that loads one is always taken for out of date (#167). The
+      # services are redeploy.sh's own list.
+      - name: check no service infra/redeploy.sh replaces loads an env_file
+        run: |
+          services=$(sed -n 's/^replicated="\(.*\)"$/\1/p' infra/redeploy.sh)
+          [ -n "$services" ] || { echo "no replicated= list in infra/redeploy.sh"; exit 1; }
+          # --no-env-resolution keeps each service's env_file in the output;
+          # without it, compose merges them into environment and drops the key.
+          config="$RUNNER_TEMP/compose-config.json"
+          docker compose -f infra/docker-compose.yml --profile app config --no-env-resolution --format json >"$config"
+          SERVICES=$services python3 - "$config" <<'EOF'
+          import json, os, sys
+          services = json.load(open(sys.argv[1]))["services"]
+          names = os.environ["SERVICES"].split()
+          missing = [s for s in names if s not in services]
+          if missing:
+              sys.exit("infra/redeploy.sh replaces services the compose file's app profile doesn't have: " + ", ".join(missing))
+          bad = [s for s in names if services[s].get("env_file")]
+          if bad:
+              sys.exit("these load an env_file, which infra/redeploy.sh cannot compare on compose < 5.5: " + ", ".join(bad))
+          print("none of", " ".join(names), "loads an env_file")
+          EOF
+
       - name: check topics and migrations
         run: |
           topics() {

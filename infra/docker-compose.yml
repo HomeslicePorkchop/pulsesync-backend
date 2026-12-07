@@ -18,9 +18,13 @@ name: pulsesync
 # Mounts shared by several services. The source must exist (infra/init-env.sh
 # creates kafka-tls/, redis-tls/ and pg-tls/), so a missing file is an error,
 # not a new directory.
-# The Redis CA, for the services. Whatever mounts it also loads
-# redis-tls/ca.env, the CA's hash, so new certificates make `make up`
-# recreate it: a container keeps the file it was started with.
+# The Redis CA, for the services. Whatever mounts it also sets
+# REDIS_TLS_CA_SHA256, the CA's hash, which init-env.sh keeps in infra/.env,
+# so new certificates make `make up` recreate it: a container keeps the file
+# it was started with. Not loaded with env_file (ca.env, as the Redis
+# containers do): compose before 5.5 leaves env_file out of `config --hash`
+# (docker/compose#14002), so infra/redeploy.sh would take every copy of a
+# service with one for out of date (#167).
 x-redis-ca: &redis-ca
   type: bind
   source: ./redis-tls/ca.pem
@@ -236,6 +240,8 @@ x-timescaledb-env: &timescaledb-env
   PATRONI_REPLICATION_SSLROOTCERT: /home/postgres/tls/ca.pem
   PATRONI_SUPERUSER_SSLMODE: verify-full
   PATRONI_SUPERUSER_SSLROOTCERT: /home/postgres/tls/ca.pem
+  # The CA's hash (see x-pg-ca), so new certificates recreate the nodes.
+  POSTGRES_TLS_CA_SHA256: ${POSTGRES_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
   # Patroni's REST API listens only on dbctl, at each node's dbctl-only alias
   # (PATRONI_RESTAPI_LISTEN), so the services can't reach it. Reading it
   # (health, roles) needs no password; changing anything (switchover,
@@ -273,20 +279,19 @@ x-timescaledb-ready: &timescaledb-ready
 # (sslmode=verify-full). Each spells out its DATABASE_URL, as only the user
 # and password differ.
 #
-# The TimescaleDB CA, for the services, migrate and db-init. Whatever mounts
-# it also loads pg-tls/ca.env (*pg-ca-env), the CA's hash, so new
-# certificates make `make up` recreate it: a container keeps the file it was
-# started with.
+# The TimescaleDB CA, for the services, migrate and db-init: the directory
+# pg-tls/ca/, which holds only ca.pem, so a container sees a replaced CA
+# when it next starts (a mounted file would stay the one it was started
+# with). The services, and the nodes, also set POSTGRES_TLS_CA_SHA256, the
+# CA's hash, which init-env.sh keeps in infra/.env, so new certificates make
+# `make up` recreate them, as for the Redis CA above (#167).
 x-pg-ca: &pg-ca
   type: bind
-  source: ./pg-tls/ca.pem
-  target: /etc/pg-tls/ca.pem
+  source: ./pg-tls/ca
+  target: /etc/pg-tls
   read_only: true
   bind:
     create_host_path: false
-x-pg-ca-env: &pg-ca-env
-  path: ./pg-tls/ca.env
-  required: true
 
 services:
   # The Kafka cluster: three nodes, alike but for their ID, name and host
@@ -639,8 +644,6 @@ services:
       PATRONI_RESTAPI_LISTEN: timescaledb-1-ctl:8008
       PATRONI_RESTAPI_CONNECT_ADDRESS: timescaledb-1-ctl:8008
       PATRONI_POSTGRESQL_CONNECT_ADDRESS: timescaledb-1.pulsesync.internal:5432
-    env_file:
-      - *pg-ca-env
     ports:
       - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
@@ -674,8 +677,6 @@ services:
       PATRONI_RESTAPI_LISTEN: timescaledb-2-ctl:8008
       PATRONI_RESTAPI_CONNECT_ADDRESS: timescaledb-2-ctl:8008
       PATRONI_POSTGRESQL_CONNECT_ADDRESS: timescaledb-2.pulsesync.internal:5432
-    env_file:
-      - *pg-ca-env
     ports:
       - "127.0.0.1:${POSTGRES_2_HOST_PORT:-5433}:5432"
     volumes:
@@ -704,8 +705,6 @@ services:
     image: migrate/migrate:v4.20.1@sha256:76cc2074cb6642631f34a898ced71e6aeaa6b1a4d78c4daa743275a22e0c5be7
     depends_on:
       <<: *timescaledb-ready
-    env_file:
-      - *pg-ca-env
     volumes:
       - ../migrations:/migrations:ro
       - *pg-ca
@@ -728,8 +727,6 @@ services:
     depends_on:
       <<: *timescaledb-ready
     entrypoint: ["sh", "/etc/patroni/db-init.sh"]
-    env_file:
-      - *pg-ca-env
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
@@ -776,11 +773,10 @@ services:
       KAFKA_SASL_PASSWORD: ${KAFKA_INGEST_PASSWORD:?}
       KAFKA_TLS_CA_FILE: /etc/kafka/tls/ca.pem
       DATABASE_URL: postgres://pulsesync_ingest:${POSTGRES_INGEST_PASSWORD:?}@timescaledb-1.pulsesync.internal:5432,timescaledb-2.pulsesync.internal:5432/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/etc/pg-tls/ca.pem&target_session_attrs=read-write&connect_timeout=5
+      POSTGRES_TLS_CA_SHA256: ${POSTGRES_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
       # Kong adds it to every request it forwards; any other caller on the
       # compose network gets 403 (#80).
       INGEST_GATEWAY_KEY: ${INGEST_GATEWAY_KEY:?}
-    env_file:
-      - *pg-ca-env
     volumes:
       - *kafka-ca
       - *pg-ca
@@ -826,8 +822,7 @@ services:
       KAFKA_SASL_PASSWORD: ${KAFKA_PERSIST_PASSWORD:?}
       KAFKA_TLS_CA_FILE: /etc/kafka/tls/ca.pem
       DATABASE_URL: postgres://pulsesync_persist:${POSTGRES_PERSIST_PASSWORD:?}@timescaledb-1.pulsesync.internal:5432,timescaledb-2.pulsesync.internal:5432/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/etc/pg-tls/ca.pem&target_session_attrs=read-write&connect_timeout=5
-    env_file:
-      - *pg-ca-env
+      POSTGRES_TLS_CA_SHA256: ${POSTGRES_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
     volumes:
       - *kafka-ca
       - *pg-ca
@@ -866,11 +861,6 @@ services:
         condition: service_healthy
       redis-sentinel-3:
         condition: service_healthy
-    # The Redis CA's hash and the TimescaleDB CA's (see *redis-ca, *pg-ca).
-    env_file:
-      - path: ./redis-tls/ca.env
-        required: true
-      - *pg-ca-env
     environment:
       LOG_LEVEL: ${WORKERS_LOG_LEVEL:-info}
       # Must match ingest's, or the workers drop frames ingest accepted.
@@ -891,6 +881,8 @@ services:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?}
       # Thresholds are read from here (#7).
       DATABASE_URL: postgres://pulsesync_workers:${POSTGRES_WORKERS_PASSWORD:?}@timescaledb-1.pulsesync.internal:5432,timescaledb-2.pulsesync.internal:5432/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/etc/pg-tls/ca.pem&target_session_attrs=read-write&connect_timeout=5
+      POSTGRES_TLS_CA_SHA256: ${POSTGRES_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
+      REDIS_TLS_CA_SHA256: ${REDIS_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
       WORKERS_ALERT_MAX_AGE: ${WORKERS_ALERT_MAX_AGE:-30s}
       WORKERS_ALERT_CLEAR_AFTER: ${WORKERS_ALERT_CLEAR_AFTER:-60s}
       WORKERS_ALERT_RENOTIFY: ${WORKERS_ALERT_RENOTIFY:-5m}
@@ -936,11 +928,6 @@ services:
         condition: service_healthy
       redis-sentinel-3:
         condition: service_healthy
-    # The Redis CA's hash and the TimescaleDB CA's (see *redis-ca, *pg-ca).
-    env_file:
-      - path: ./redis-tls/ca.env
-        required: true
-      - *pg-ca-env
     environment:
       LOG_LEVEL: ${ALERTS_LOG_LEVEL:-info}
       LOG_HASH_KEY: ${LOG_HASH_KEY:-}
@@ -958,6 +945,8 @@ services:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?}
       # Recipients are read from here (#9).
       DATABASE_URL: postgres://pulsesync_alerts:${POSTGRES_ALERTS_PASSWORD:?}@timescaledb-1.pulsesync.internal:5432,timescaledb-2.pulsesync.internal:5432/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/etc/pg-tls/ca.pem&target_session_attrs=read-write&connect_timeout=5
+      POSTGRES_TLS_CA_SHA256: ${POSTGRES_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
+      REDIS_TLS_CA_SHA256: ${REDIS_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
       FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-pulsesync-48c25}
       # The key mounted below; an empty file (no key set) means dry run.
       FCM_CREDENTIALS_FILE: /run/secrets/fcm-service-account.json
@@ -1026,14 +1015,13 @@ services:
       KAFKA_SASL_PASSWORD: ${KAFKA_API_PASSWORD:?}
       KAFKA_TLS_CA_FILE: /etc/kafka/tls/ca.pem
       DATABASE_URL: postgres://pulsesync_api:${POSTGRES_API_PASSWORD:?}@timescaledb-1.pulsesync.internal:5432,timescaledb-2.pulsesync.internal:5432/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/etc/pg-tls/ca.pem&target_session_attrs=read-write&connect_timeout=5
+      POSTGRES_TLS_CA_SHA256: ${POSTGRES_TLS_CA_SHA256:?run make up (infra/init-env.sh sets it)}
       FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-pulsesync-48c25}
       API_LIVE_ORIGINS: ${API_LIVE_ORIGINS:-localhost:5173,127.0.0.1:5173}
       # Must match the workers', so the live feed finds every alert condition
       # still open when the API starts (#36).
       API_ALERT_CLEAR_AFTER: ${WORKERS_ALERT_CLEAR_AFTER:-60s}
       API_ALERT_RENOTIFY: ${WORKERS_ALERT_RENOTIFY:-5m}
-    env_file:
-      - *pg-ca-env
     volumes:
       - *kafka-ca
       - *pg-ca
