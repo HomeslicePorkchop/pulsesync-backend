@@ -55,7 +55,7 @@ services:
           # count against the same limit (#138); local counters would let
           # each instance allow the full limit. Each request takes one script
           # call (an INCR and an EXPIRE) on redis-ratelimit, a Redis of
-          # their own that only Kong can reach (docker-compose.yml). A slow
+          # their own that only Kong can reach (compose.app.yml). A slow
           # or unreachable Redis lets requests through unlimited
           # (fault_tolerant) after at most the 250 ms timeout, rather than
           # failing them: telemetry matters more than the limits.
@@ -156,7 +156,7 @@ services:
 # name, which Kong resolves to one address per container, so
 # `docker compose --profile app up -d --scale ingest=N` adds instances
 # without editing this file. Kong re-resolves every 5 s
-# (KONG_RESOLVER_VALID_TTL in docker-compose.yml), with answers up to about
+# (KONG_RESOLVER_VALID_TTL in compose.app.yml), with answers up to about
 # 10 s old. The services above name these upstreams as hosts.
 upstreams:
   - name: ingest.upstream
@@ -199,7 +199,7 @@ upstreams:
       - target: api:8082
 
 # One consumer per device fleet. To add a fleet, add a consumer with its own
-# key variable here and in render.sh, .env.example and docker-compose.yml.
+# key variable here and in render.sh, .env.example and compose.app.yml.
 consumers:
   - username: sim
     custom_id: pulsesync-sim-bench

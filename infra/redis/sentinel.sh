@@ -84,6 +84,10 @@ done
 for v in SENTINEL_ANNOUNCE_HOST REDIS_MASTER_NAME REDIS_PRIMARY_HOST; do
 	eval "only A-Za-z0-9.- \"\$$v\" $v 'letters, digits, dots and hyphens'"
 done
+# Each Sentinel's and server's port (#176): see ports.sh.
+. /etc/redis/pulsesync/ports.sh
+port=$(own_port "$SENTINEL_ANNOUNCE_HOST")
+primary_port=$(port_of "$REDIS_PRIMARY_HOST")
 # The file holds the passwords this Sentinel logs in with.
 umask 077
 conf=/data/sentinel.conf
@@ -101,7 +105,7 @@ if [ ! -f "$conf" ]; then
 sentinel resolve-hostnames yes
 sentinel announce-hostnames yes
 sentinel announce-ip $SENTINEL_ANNOUNCE_HOST
-sentinel monitor $REDIS_MASTER_NAME $REDIS_PRIMARY_HOST 6379 2
+sentinel monitor $REDIS_MASTER_NAME $REDIS_PRIMARY_HOST $primary_port 2
 sentinel down-after-milliseconds $REDIS_MASTER_NAME 5000
 sentinel failover-timeout $REDIS_MASTER_NAME 60000
 sentinel parallel-syncs $REDIS_MASTER_NAME 1
@@ -109,12 +113,13 @@ EOF
 fi
 sed -i -E -e '/^(user|port|tls-[a-z-]+|requirepass) /d' \
 	-e '/^sentinel (auth-user|auth-pass|sentinel-user|sentinel-pass) /d' "$conf"
+fix_ports "$conf"
 # tls-replication makes the Sentinel use TLS to the servers and to the other
 # Sentinels. This host's own key and certificate, and the CA (#158).
 tls=/etc/redis/tls
 cat >>"$conf" <<EOF
 port 0
-tls-port 26379
+tls-port $port
 tls-cert-file $tls/redis.crt
 tls-key-file $tls/redis.key
 tls-key-file-pass $tls_key_password

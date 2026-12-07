@@ -1,4 +1,4 @@
-# kafka-init's script (see docker-compose.yml): creates the topics, then sets
+# kafka-init's script (see compose.data.yml): creates the topics, then sets
 # each service's SCRAM password and ACLs (#79). Safe to re-run: existing
 # topics are kept, and the users and ACLs are made to match this file
 # (#103): passwords are replaced with the ones in infra/.env, missing ACLs are

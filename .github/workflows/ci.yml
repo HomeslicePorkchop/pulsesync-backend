@@ -127,6 +127,12 @@ jobs:
       - name: check Prometheus's rules and Alertmanager's config
         run: make monitoring-check
 
+      # infra/redis/ports.sh (#176), which rewrites the old ports saved in
+      # existing Redis volumes: fresh volumes, as make up creates below,
+      # never exercise that.
+      - name: check Redis's port lookups and the old ports' rewriting
+        run: make redis-ports-check
+
       # Starts every service, waits for all health checks, creates the Kafka
       # topics, applies the migrations, registers the simulated devices, then
       # starts the PulseSync services from the loaded images, then recreates
@@ -160,6 +166,12 @@ jobs:
               sys.exit("these load an env_file, which infra/redeploy.sh cannot compare on compose < 5.5: " + ", ".join(bad))
           print("none of", " ".join(names), "loads an env_file")
           EOF
+
+      # The data VM's and app VMs' configs (#176): published only on their
+      # private addresses, and the names and ports the app VMs use are where
+      # the data VM publishes them.
+      - name: check the data and app parts fit together
+        run: make parts-check
 
       - name: check topics and migrations
         run: |

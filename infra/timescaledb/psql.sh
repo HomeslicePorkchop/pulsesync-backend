@@ -8,4 +8,4 @@
 # checking the node's certificate (#167).
 set -eu
 export PGUSER="$POSTGRES_USER" PGDATABASE="$POSTGRES_DB" PGPASSWORD="$POSTGRES_PASSWORD"
-exec psql "host=timescaledb-1.pulsesync.internal,timescaledb-2.pulsesync.internal port=5432 sslmode=verify-full sslrootcert=/home/postgres/tls/ca.pem target_session_attrs=read-write connect_timeout=5" "$@"
+exec psql "host=timescaledb-1.pulsesync.internal,timescaledb-2.pulsesync.internal port=5432,5433 sslmode=verify-full sslrootcert=/home/postgres/tls/ca.pem target_session_attrs=read-write connect_timeout=5" "$@"

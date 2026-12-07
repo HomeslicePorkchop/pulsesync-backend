@@ -1,0 +1,55 @@
+# What a data VM changes in compose.data.yml (#176): `make up PART=data` runs
+#   docker compose -p <project> -f compose.data.yml -f compose.data-vm.yml
+# See "Running the parts on separate hosts" in infra/README.md.
+#
+# The app VMs reach every data store by the same name and port as on the
+# compose network, mapped to this VM's private address (compose.app-vm.yml),
+# so each is published here at that port: every Redis server and Sentinel,
+# and both TimescaleDB nodes, listen on a port of their own. Kafka's INTERNAL
+# listener is 9092 on all three nodes, so the app VMs use EXTERNAL instead,
+# whose published port differs per node, advertised as kafka-N.
+#
+# DATA_BIND_IP is this VM's private address, never 0.0.0.0 (make up refuses
+# it): nothing is published on any other interface, and the VPC's firewall
+# (#180) lets only the app VMs, and for Kafka's EXTERNAL the sim VM, reach
+# these ports. Prometheus and Grafana stay on 127.0.0.1, reached through an
+# SSH tunnel.
+services:
+  kafka-1:
+    environment:
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-1:9092,EXTERNAL://kafka-1:9094,BROKER://kafka-1:9095
+    ports: !override
+      - "${DATA_BIND_IP:?set DATA_BIND_IP to the data VM's private address}:9094:9094"
+  kafka-2:
+    environment:
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:9092,EXTERNAL://kafka-2:9096,BROKER://kafka-2:9095
+    ports: !override
+      - "${DATA_BIND_IP:?set DATA_BIND_IP to the data VM's private address}:9096:9094"
+  kafka-3:
+    environment:
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:9092,EXTERNAL://kafka-3:9097,BROKER://kafka-3:9095
+    ports: !override
+      - "${DATA_BIND_IP:?set DATA_BIND_IP to the data VM's private address}:9097:9094"
+
+  redis:
+    ports: !override
+      - "${DATA_BIND_IP:?set DATA_BIND_IP to the data VM's private address}:6379:6379"
+  redis-replica:
+    ports: !override
+      - "${DATA_BIND_IP:?set DATA_BIND_IP to the data VM's private address}:6380:6380"
+  redis-sentinel-1:
+    ports:
+      - "${DATA_BIND_IP:?set DATA_BIND_IP to the data VM's private address}:26379:26379"
+  redis-sentinel-2:
+    ports:
+      - "${DATA_BIND_IP:?set DATA_BIND_IP to the data VM's private address}:26380:26380"
+  redis-sentinel-3:
+    ports:
+      - "${DATA_BIND_IP:?set DATA_BIND_IP to the data VM's private address}:26381:26381"
+
+  timescaledb-1:
+    ports: !override
+      - "${DATA_BIND_IP:?set DATA_BIND_IP to the data VM's private address}:5432:5432"
+  timescaledb-2:
+    ports: !override
+      - "${DATA_BIND_IP:?set DATA_BIND_IP to the data VM's private address}:5433:5433"

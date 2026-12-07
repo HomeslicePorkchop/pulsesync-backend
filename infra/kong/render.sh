@@ -118,10 +118,20 @@ if [ -n "${KONG_TRUSTED_IPS:-}" ]; then
 	# userland proxy would arrive from it, and could then pick its IP. If lb
 	# is recreated with a new address, Kong counts every request by it, as
 	# one client, until Kong is recreated too (`make up` does).
-	lb=$(getent ahostsv4 lb | awk 'NR == 1 { print $1 }')
-	printf '%s\n' "$lb" | grep -Eqx '([0-9]{1,3}\.){3}[0-9]{1,3}' ||
-		fail "can't find lb's address (got \"$lb\") to trust it: is lb running?"
-	export KONG_TRUSTED_IPS="$KONG_TRUSTED_IPS,$lb"
+	#
+	# On an app VM (#176) there is no lb: KONG_LB_HOST is empty, Kong
+	# publishes its port to Google's load balancer, which connects to it
+	# directly, and only KONG_TRUSTED_IPS (Google's ranges) is trusted.
+	lb_host=${KONG_LB_HOST-lb}
+	if [ -n "$lb_host" ]; then
+		case "$lb_host" in
+		*[!A-Za-z0-9.-]* | -*) fail "KONG_LB_HOST must be a host name, got \"$lb_host\"" ;;
+		esac
+		lb=$(getent ahostsv4 "$lb_host" | awk 'NR == 1 { print $1 }')
+		printf '%s\n' "$lb" | grep -Eqx '([0-9]{1,3}\.){3}[0-9]{1,3}' ||
+			fail "can't find $lb_host's address (got \"$lb\") to trust it: is it running?"
+		export KONG_TRUSTED_IPS="$KONG_TRUSTED_IPS,$lb"
+	fi
 elif [ -n "${KONG_REAL_IP_HEADER:-}${KONG_REAL_IP_RECURSIVE:-}" ]; then
 	fail "KONG_REAL_IP_HEADER and KONG_REAL_IP_RECURSIVE do nothing without KONG_TRUSTED_IPS"
 fi

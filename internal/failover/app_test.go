@@ -20,7 +20,7 @@ import (
 )
 
 // appTargets are the services compose runs two copies of (#138), each with
-// its stop_grace_period in docker-compose.yml: how long stopping a copy may
+// its stop_grace_period in compose.app.yml: how long stopping a copy may
 // take. lb, the one load balancer in front of Kong, isn't among them: it's a
 // single point of failure locally (infra/README.md).
 var appTargets = []struct {
