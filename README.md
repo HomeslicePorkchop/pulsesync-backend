@@ -20,7 +20,7 @@ Each service has a multi-stage `Dockerfile` in its `cmd/<service>/` directory.
 
 ## Development
 
-Requires Go 1.27.4+ (go.mod's version; older toolchains download it), [golangci-lint](https://golangci-lint.run) v2, [buf](https://buf.build) and Docker.
+Requires Go 1.27.5+ (go.mod's version; older toolchains download it), [golangci-lint](https://golangci-lint.run) v2, [buf](https://buf.build) and Docker.
 
 ```sh
 make build   # build every service into bin/
