@@ -136,6 +136,27 @@ elif [ -n "${KONG_REAL_IP_HEADER:-}${KONG_REAL_IP_RECURSIVE:-}" ]; then
 	fail "KONG_REAL_IP_HEADER and KONG_REAL_IP_RECURSIVE do nothing without KONG_TRUSTED_IPS"
 fi
 
+# KONG_PEER_HOST (#198): the other app VM's private address, set on the GCP
+# app VMs only (compose.app-vm.yml). Its ingest and API become extra,
+# low-weight targets of this Kong's upstreams, so if this VM's ingest or API
+# stops, Kong sends their traffic there instead of answering 503 while the
+# load balancer, which only checks Kong, keeps sending this VM requests.
+# Weight 1 against the local target's default 100: normally about 1% crosses
+# to the other VM, and all of it once the local copy fails its health checks.
+if [ -n "${KONG_PEER_HOST:-}" ]; then
+	# Characters first, as for the values above: grep -x checks each line on
+	# its own, so a value with a newline could pass it and carry YAML in.
+	case "$KONG_PEER_HOST" in
+	*[!0-9.]* | .* | *. | *..*) fail "KONG_PEER_HOST must be an IPv4 address, got \"$KONG_PEER_HOST\"" ;;
+	esac
+	octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+	printf '%s\n' "$KONG_PEER_HOST" | grep -Eqx "($octet\\.){3}$octet" ||
+		fail "KONG_PEER_HOST must be an IPv4 address, got \"$KONG_PEER_HOST\""
+	export KONG_PEER_HOST
+else
+	unset KONG_PEER_HOST
+fi
+
 umask 077
 awk '{
 	gsub(/\$\{SIM_FLEET_API_KEY\}/, ENVIRON["SIM_FLEET_API_KEY"])
@@ -146,9 +167,28 @@ awk '{
 	gsub(/\$\{API_LIVE_RATE_LIMIT\}/, ENVIRON["API_LIVE_RATE_LIMIT"])
 	gsub(/\$\{DASHBOARD_ORIGINS\}/, ENVIRON["DASHBOARD_ORIGINS_YAML"])
 	print
+	# After each local target, the same port on the other app VM (#198).
+	peer = ENVIRON["KONG_PEER_HOST"]
+	if (peer != "" && match($0, /^ *- target: (ingest:8081|api:8082)$/)) {
+		indent = substr($0, 1, index($0, "-") - 1)
+		port = $0
+		sub(/^.*:/, "", port)
+		print indent "- target: " peer ":" port
+		print indent "  weight: 1"
+	}
 }' /kong/kong.yml >/tmp/kong.yml
 if grep -q '\${' /tmp/kong.yml; then
 	fail "kong.yml has a \${...} placeholder that render.sh doesn't fill in"
+fi
+# The fallback must not vanish quietly if kong.yml's targets change shape:
+# one peer target for each of ingest.upstream, api.upstream, api-live.upstream.
+if [ -n "${KONG_PEER_HOST:-}" ]; then
+	# The address's dots escaped, so they match only dots; compared as a
+	# string, so a failed grep (no count) fails the check too.
+	peer_re=$(printf '%s' "$KONG_PEER_HOST" | sed 's/\./\\./g')
+	peers=$(grep -cEx " *- target: $peer_re:808[12]" /tmp/kong.yml || true)
+	[ "$peers" = 3 ] ||
+		fail "couldn't add KONG_PEER_HOST to ingest's and the API's upstreams (#198): have kong.yml's targets changed?"
 fi
 
 export KONG_DECLARATIVE_CONFIG=/tmp/kong.yml

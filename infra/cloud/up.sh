@@ -167,6 +167,8 @@ rule "$FW_METRICS_FROM_DATA" pulsesync-app --source-tags pulsesync-data "$METRIC
 	"The services' and Kong's metrics, from the data VM's Prometheus only (#178)"
 rule "$FW_PROMETHEUS_FROM_SIM" pulsesync-data --source-tags pulsesync-sim "$PROMETHEUS_PORT" \
 	"Prometheus's API, from the sim VM only (#178)"
+rule "$FW_APP_TO_APP" pulsesync-app --source-tags pulsesync-app "$APP_SERVICE_PORTS" \
+	"Ingest's and the API's proxy ports, from the other app VM's Kong only (#198)"
 # Any other rule on the network was added by hand: up.sh doesn't remove it,
 # but it may let in more than the rules above.
 others=$(gc compute firewall-rules list --filter "network~/networks/$NET\$" --format 'value(name)' 2>/dev/null || true)
@@ -320,7 +322,11 @@ for v in $APP_VMS; do
 	for f in app.env kafka-ca.pem redis-ca.pem pg-ca.pem; do
 		scp_to "$v" "$tmp/app/$f" "pulsesync-app/$f"
 	done
-	ssh_vm "$v" "sudo sh $REMOTE_DIR/infra/cloud/remote.sh app $DATA_IP $1"
+	# The other app VM's address, whose ingest and API this one's Kong falls
+	# back to (#198).
+	peer=
+	for ip in $APP_IPS; do [ "$ip" = "$1" ] || peer=$ip; done
+	ssh_vm "$v" "sudo sh $REMOTE_DIR/infra/cloud/remote.sh app $DATA_IP $1 $peer"
 	if [ -n "$in_group" ]; then
 		gc compute instance-groups unmanaged add-instances "$GROUP" --zone "$GCP_ZONE" --instances "$v"
 		echo "$v: back in the load balancer; waiting for its health check"

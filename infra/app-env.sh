@@ -5,7 +5,7 @@
 # name. None of the data tier's secrets are among them, which `make up
 # PART=app` checks (check-app-vm.sh). OUT is created readable only by you,
 # and never through an existing file or link. Left out, as they're the app
-# VM's own: DATA_HOST_IP and APP_BIND_IP, which you add to it, and
+# VM's own: DATA_HOST_IP, APP_BIND_IP and APP_PEER_IP, which you add to it, and
 # FCM_CREDENTIALS_FILE, a path on this host (copy the key over and set it,
 # or use FCM_CREDENTIALS=adc with the VM's service account, #146).
 set -eu
@@ -18,7 +18,7 @@ here=$(dirname "$0")
 keys=$({
 	echo COMPOSE_PROJECT_NAME
 	grep -ohE '\$\{[A-Z0-9_]+' "$here/compose.app.yml" "$here/compose.app-vm.yml" | cut -c3-
-} | sort -u | grep -vxE 'DATA_HOST_IP|APP_BIND_IP|FCM_CREDENTIALS_FILE')
+} | sort -u | grep -vxE 'DATA_HOST_IP|APP_BIND_IP|APP_PEER_IP|FCM_CREDENTIALS_FILE')
 umask 077
 # noclobber: refuse OUT if it appeared since the check above, or is a link.
 set -C
@@ -29,4 +29,4 @@ set -C
 		grep -E "^[[:space:]]*(export[[:space:]]+)?$k[[:space:]]*[=:]" "$here/.env" | tail -n 1 || true
 	done
 } >"$out"
-echo "wrote $out: set DATA_HOST_IP and APP_BIND_IP in it for the app VM, and copy it the CAs (infra/README.md)" >&2
+echo "wrote $out: set DATA_HOST_IP, APP_BIND_IP and APP_PEER_IP in it for the app VM, and copy it the CAs (infra/README.md)" >&2
