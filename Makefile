@@ -90,8 +90,8 @@ $(error PART=data needs DATA_BIND_IP, the data VM's private address, and APP_1_I
 endif
 endif
 ifeq ($(PART),app)
-ifeq ($(and $(call env_setting,DATA_HOST_IP,),$(call env_setting,APP_BIND_IP,)),)
-$(error PART=app needs DATA_HOST_IP and APP_BIND_IP, in infra/.env (see infra/README.md))
+ifeq ($(and $(call env_setting,DATA_HOST_IP,),$(call env_setting,APP_BIND_IP,),$(call env_setting,APP_PEER_IP,)),)
+$(error PART=app needs DATA_HOST_IP, APP_BIND_IP and APP_PEER_IP (the other app VM's address, #198), in infra/.env (see infra/README.md))
 endif
 endif
 export PULSESYNC_PROJECT_NAME := $(project_name)
@@ -119,6 +119,7 @@ check_part = @check_ip() { printf '%s\n' "$$2" | grep -Eqx '(10\.[0-9]{1,3}|172\
 		if docker info --format '{{json .SecurityOptions}}' 2>/dev/null | grep -q rootless; then \
 			echo "a data VM needs rootful Docker with its iptables rules (see infra/README.md): rootless Docker hides remote clients' addresses from TimescaleDB" >&2; exit 2; fi;; \
 	app) check_ip APP_BIND_IP "$$CHECK_APP_BIND_IP"; \
+		check_ip APP_PEER_IP "$$CHECK_APP_PEER_IP"; \
 		[ "$$CHECK_DATA_HOST_IP" = host-gateway ] || check_ip DATA_HOST_IP "$$CHECK_DATA_HOST_IP"; \
 		for f in infra/.env infra/kafka-tls/ca.pem infra/redis-tls/ca.pem infra/pg-tls/ca/ca.pem; do \
 			[ -f "$$f" ] || { echo "$$f is missing: an app VM uses the data VM's CAs and its own infra/.env (infra/app-env.sh; see infra/README.md)" >&2; exit 2; }; \
@@ -324,6 +325,7 @@ up: override export CHECK_UP_BUILD := $(UP_BUILD)
 up: override export CHECK_PART := $(PART)
 up: override export CHECK_DATA_BIND_IP := $(call env_setting,DATA_BIND_IP,)
 up: override export CHECK_APP_BIND_IP := $(call env_setting,APP_BIND_IP,)
+up: override export CHECK_APP_PEER_IP := $(call env_setting,APP_PEER_IP,)
 up: override export CHECK_DATA_HOST_IP := $(call env_setting,DATA_HOST_IP,)
 up: override export CHECK_APP_1_IP := $(call env_setting,APP_1_IP,)
 up: override export CHECK_APP_2_IP := $(call env_setting,APP_2_IP,)

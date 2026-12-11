@@ -15,9 +15,10 @@ compose.app-vm.yml, with documentation addresses for the VMs, and checks:
   and the local stack's services use those ports too;
 - an app VM runs only Kong, redis-ratelimit and the five services, one copy
   each, publishes only Kong's proxy and status ports (the status port for
-  the load balancer's health check, #180, and the data VM's Prometheus) and
-  the services' metrics ports, on APP_BIND_IP, and waits for no data
-  service;
+  the load balancer's health check, #180, and the data VM's Prometheus),
+  the services' metrics ports, and ingest's and the API's proxy ports for
+  the other app VM's Kong (#198), on APP_BIND_IP; gives Kong the other app
+  VM's address; and waits for no data service;
 - the data VM's Prometheus scrapes those ports at app-1 and app-2, which it
   maps to APP_1_IP and APP_2_IP, with the same jobs and ports as the local
   stack's compose-DNS jobs (#178).
@@ -34,8 +35,11 @@ from urllib.parse import urlsplit
 INFRA = os.path.dirname(os.path.abspath(__file__))
 DATA_IP = "192.0.2.10"
 APP_IP = "192.0.2.20"
+PEER_IP = "192.0.2.21"
 APP_1_IP, APP_2_IP = "192.0.2.21", "192.0.2.22"
 APP_SERVICES = {"ingest", "persist", "workers", "alerts", "api"}
+# The proxy ports the other app VM's Kong reaches (#198).
+PEER_PORTS = {"ingest": 8081, "api": 8082}
 errors = []
 
 
@@ -75,7 +79,7 @@ def hostport(addr):
 local = render(["docker-compose.yml"], ["app", "init"], {})
 data = render(["compose.data.yml", "compose.data-vm.yml"], ["init"],
               {"DATA_BIND_IP": DATA_IP, "APP_1_IP": APP_1_IP, "APP_2_IP": APP_2_IP})
-app = render(["compose.app.yml", "compose.app-vm.yml"], ["app"], {"DATA_HOST_IP": DATA_IP, "APP_BIND_IP": APP_IP})
+app = render(["compose.app.yml", "compose.app-vm.yml"], ["app"], {"DATA_HOST_IP": DATA_IP, "APP_BIND_IP": APP_IP, "APP_PEER_IP": PEER_IP})
 
 # What the data VM may publish: (service, address, container port). Only the
 # data stores the app VMs use, at the ports they listen on (Kafka's EXTERNAL
@@ -138,9 +142,17 @@ for name, svc in app.items():
             fail(f"app VM: kong publishes {pubs}, not 8000 and 8100 on APP_BIND_IP")
         if (svc.get("environment") or {}).get("KONG_LB_HOST") != "":
             fail("app VM: kong still trusts an lb container")
+        # The other app VM, whose ingest and API it falls back to (#198).
+        if (svc.get("environment") or {}).get("KONG_PEER_HOST") != PEER_IP:
+            fail("app VM: kong isn't given the other app VM's address as KONG_PEER_HOST")
     elif name in APP_SERVICES:
-        if len(pubs) != 1 or pubs[0][0] != APP_IP or pubs[0][1] != pubs[0][2]:
-            fail(f"app VM: {name} publishes {pubs}, not just its metrics port on APP_BIND_IP")
+        # Its metrics port, and for ingest and the API their proxy port, for
+        # the other app VM's Kong (#198); all on APP_BIND_IP, unmoved.
+        want = 1 + (name in PEER_PORTS)
+        if len(pubs) != want or any(ip != APP_IP or p != t for ip, p, t in pubs) or \
+                (name in PEER_PORTS and PEER_PORTS[name] not in [t for _, _, t in pubs]):
+            fail(f"app VM: {name} publishes {pubs}, not just its metrics port"
+                 f"{' and ' + str(PEER_PORTS[name]) if name in PEER_PORTS else ''} on APP_BIND_IP")
     elif pubs:
         fail(f"app VM: {name} publishes {pubs}")
     if name not in APP_SERVICES:

@@ -51,6 +51,11 @@ services:
       KAFKA_BROKERS: *kafka-brokers
     ports:
       - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:9101:9101"
+      # Its proxy port, for the other app VM's Kong as well as this one's
+      # (#198): if this VM's ingest stops, its Kong sends the frames to the
+      # other VM's. The firewall lets only the app VMs reach it, and ingest
+      # refuses anything without Kong's INGEST_GATEWAY_KEY.
+      - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:8081:8081"
   persist:
     deploy:
       replicas: 1
@@ -87,6 +92,9 @@ services:
       KAFKA_BROKERS: *kafka-brokers
     ports:
       - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:9104:9104"
+      # Its proxy port, for the other app VM's Kong too, as ingest's (#198).
+      # The API checks every request's Firebase ID token itself.
+      - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:8082:8082"
 
   kong:
     deploy:
@@ -98,6 +106,9 @@ services:
       # No lb container to trust (kong/render.sh): only KONG_TRUSTED_IPS,
       # Google's load balancer ranges (#147).
       KONG_LB_HOST: ""
+      # The other app VM's private address: Kong adds its ingest and API as
+      # low-weight targets behind this VM's own (#198, kong/render.sh).
+      KONG_PEER_HOST: ${APP_PEER_IP:?set APP_PEER_IP to the other app VM's private address}
     ports:
       - "${APP_BIND_IP:?set APP_BIND_IP to this app VM's private address}:${KONG_PROXY_HOST_PORT:-8000}:8000"
       # Kong's status listener: /status/ready for Google's load balancer's

@@ -10,10 +10,11 @@
 #       experiments' simulated devices (#179), then write the
 #       app VMs' settings and the three CAs to ~SUDO_USER/pulsesync-app/,
 #       readable only by that user, for up.sh to copy to the app VMs.
-#   remote.sh app DATA_IP APP_IP
+#   remote.sh app DATA_IP APP_IP PEER_IP
 #       On an app VM: take the settings and CAs up.sh copied to
-#       ~SUDO_USER/pulsesync-app/, add the VM's addresses, and start the app
-#       part.
+#       ~SUDO_USER/pulsesync-app/, add the VM's addresses and the other app
+#       VM's (PEER_IP, whose ingest and API its Kong falls back to, #198),
+#       and start the app part.
 set -eu
 cd "$(dirname "$0")/../.."
 die() {
@@ -111,9 +112,10 @@ data)
 	chown -R "$user" "$incoming"
 	;;
 app)
-	[ $# -eq 3 ] || die "usage: remote.sh app DATA_IP APP_IP"
-	data_ip=$2 app_ip=$3
-	if ! ip_ok "$data_ip" || ! ip_ok "$app_ip"; then die "DATA_IP and APP_IP must be 10.x addresses"; fi
+	[ $# -eq 4 ] || die "usage: remote.sh app DATA_IP APP_IP PEER_IP"
+	data_ip=$2 app_ip=$3 peer_ip=$4
+	if ! ip_ok "$data_ip" || ! ip_ok "$app_ip" || ! ip_ok "$peer_ip"; then die "DATA_IP, APP_IP and PEER_IP must be 10.x addresses"; fi
+	[ "$peer_ip" != "$app_ip" ] || die "PEER_IP must be the other app VM's address, not this one's"
 	for f in app.env kafka-ca.pem redis-ca.pem pg-ca.pem; do
 		[ -f "$incoming/$f" ] && [ ! -L "$incoming/$f" ] || die "$incoming/$f is missing (up.sh copies it)"
 	done
@@ -124,6 +126,7 @@ app)
 	chmod 600 infra/.env
 	set_env DATA_HOST_IP "$data_ip"
 	set_env APP_BIND_IP "$app_ip"
+	set_env APP_PEER_IP "$peer_ip"
 	mkdir -p infra/kafka-tls infra/redis-tls infra/pg-tls/ca
 	install -m 644 "$incoming/kafka-ca.pem" infra/kafka-tls/ca.pem
 	install -m 644 "$incoming/redis-ca.pem" infra/redis-tls/ca.pem
@@ -131,5 +134,5 @@ app)
 	rm -rf "$incoming"
 	make up PART=app UP_BUILD=--no-build
 	;;
-*) die "usage: remote.sh data DATA_IP IMAGE_REPO COMMIT LB_IP APP_1_IP APP_2_IP DASHBOARD_HOSTS | app DATA_IP APP_IP" ;;
+*) die "usage: remote.sh data DATA_IP IMAGE_REPO COMMIT LB_IP APP_1_IP APP_2_IP DASHBOARD_HOSTS | app DATA_IP APP_IP PEER_IP" ;;
 esac
