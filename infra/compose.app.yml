@@ -410,7 +410,7 @@ services:
   # Two instances (#138), behind lb. Like the app services, `--scale kong=N`
   # changes how many (lb finds up to four).
   kong:
-    image: kong:3.9.5@sha256:e9b87ddd0e6087792586e2cbba5ce91eadcbdd3d3673249aa4606f7207408c0d
+    image: kong:3.9.5@sha256:68befe568d7fa6b97106cce18c619659529a065c6ae9d7717b77e906bf216e9e
     # Renders kong.yml with the API keys from infra/.env, then starts Kong.
     entrypoint: ["/bin/sh", "/kong/render.sh"]
     deploy:
