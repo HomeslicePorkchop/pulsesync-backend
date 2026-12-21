@@ -168,7 +168,7 @@ x-kafka-ready: &kafka-ready
 # etcd, so it survives losing any one etcd node. See the "TimescaleDB
 # failover" section of infra/README.md.
 x-etcd-node: &etcd-node
-  image: quay.io/coreos/etcd:v3.7.4@sha256:641c8cb2492aedf4c693b20029a56f325f9b18754bb7dc9f6eac22c99786228c
+  image: quay.io/coreos/etcd:v3.7.5@sha256:9d4c55d4ff7ba40f5571860249f505982eedbc35e8e652bc3e986d6e2cb09275
   healthcheck:
     # The image has no shell. Once etcd-init has turned authentication on,
     # etcd refuses anonymous requests, so the check logs in as healthcheck
@@ -397,7 +397,7 @@ services:
   # Sentinel hands out work from an app VM too (see redis/ports.sh).
   redis:
     <<: &redis-node
-      image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+      image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
       entrypoint: ["/bin/sh", "-e", "/etc/redis/pulsesync/node.sh"]
       healthcheck:
         test: ["CMD-SHELL", "REDISCLI_AUTH=$$(cat /run/secrets/redis_healthcheck_password) redis-cli --tls --cacert /etc/redis/tls/ca.pem --tls-expected-peer-name \"$$REDIS_ANNOUNCE_HOST\" -p \"$$REDIS_PORT\" --user healthcheck ping | grep -q PONG"]
@@ -464,7 +464,7 @@ services:
   # Each Sentinel's state is in its config file, in its volume.
   redis-sentinel-1:
     <<: &redis-sentinel
-      image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+      image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
       entrypoint: ["/bin/sh", "-e", "/etc/redis/pulsesync/sentinel.sh"]
       healthcheck:
         test: ["CMD-SHELL", "REDISCLI_AUTH=$$(cat /run/secrets/redis_healthcheck_password) redis-cli --tls --cacert /etc/redis/tls/ca.pem --tls-expected-peer-name \"$$SENTINEL_ANNOUNCE_HOST\" -p \"$$REDIS_PORT\" --user healthcheck ping | grep -q PONG"]
@@ -728,7 +728,7 @@ services:
     restart: "no"
 
   prometheus:
-    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
@@ -791,7 +791,7 @@ services:
       retries: 12
 
   grafana:
-    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
+    image: grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2
     depends_on:
       prometheus:
         condition: service_healthy
