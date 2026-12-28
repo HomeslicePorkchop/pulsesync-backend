@@ -40,7 +40,7 @@ services:
   # failure itself; in the cloud, Google's load balancer takes its place
   # (#15).
   lb:
-    image: haproxy:3.4-alpine@sha256:ffa84b4c5b27c1d120340a90d2c1f4aa67c0fe4751903863d7253ef6249d4947
+    image: haproxy:3.5-alpine@sha256:41d4b184a81d499ecd2fbb5cd3e268a7c93d7c0a4398c26133e1efada4766cd4
     environment:
       # The most connections one client address may hold at once (#138):
       # above the simulator's, which opens one per device (up to 10,000 in
